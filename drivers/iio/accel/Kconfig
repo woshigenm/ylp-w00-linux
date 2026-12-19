@@ -710,4 +710,12 @@ config STK8BA50
 	  Choosing M will build the driver as a module. If so, the module
 	  will be called stk8ba50.
 
+config YLP_QSH
+	tristate "Honor YLP-W00 QSH sensors"
+	depends on m && QCOM_QMI_HELPERS && QRTR && IIO_BUFFER && IIO_KFIFO_BUF
+	help
+	  Receive accelerometer, gyroscope, Hall and ambient light events
+	  through the ADSP QSH service. Load ylp_qsh with an explicit
+	  subscription mask (accel=1 gyro=2 hall=4 ambient_light=8).
+
 endmenu
