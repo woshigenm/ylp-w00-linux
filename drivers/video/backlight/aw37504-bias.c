@@ -85,7 +85,7 @@ static int aw37504_probe(struct i2c_client *client)
 	ret = aw37504_read(client, 0x03, &val);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to read reg 3\n");
-	dev_info(dev, "display bias enabled: reg03=0x%02x\n", val);
+	dev_dbg(dev, "display bias enabled: reg03=0x%02x\n", val);
 
 	return 0;
 }

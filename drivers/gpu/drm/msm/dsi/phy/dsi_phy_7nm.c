@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/iopoll.h>
+#include <linux/of.h>
 
 #include "dsi_phy.h"
 #include "dsi.xml.h"
@@ -112,6 +113,12 @@ static struct dsi_pll_7nm *pll_7nm_list[DSI_MAX];
 
 static void dsi_pll_enable_pll_bias(struct dsi_pll_7nm *pll);
 static void dsi_pll_disable_pll_bias(struct dsi_pll_7nm *pll);
+
+static bool dsi_7nm_phy_is_ylp_w00(struct msm_dsi_phy *phy)
+{
+	return phy->cfg == &dsi_phy_3nm_kaanapali_cfgs &&
+	       of_machine_is_compatible("honor,ylp-w00");
+}
 
 static void dsi_pll_setup_config(struct dsi_pll_config *config)
 {
@@ -496,7 +503,7 @@ static void dsi_pll_7nm_copy_slave_clk_cfg(struct dsi_pll_7nm *pll)
 	struct dsi_pll_7nm *slave = pll->slave;
 	u32 master_cfg0, master_cfg1, slave_cfg0, slave_cfg1;
 
-	if (!slave)
+	if (!slave || !dsi_7nm_phy_is_ylp_w00(pll->phy))
 		return;
 
 	master_cfg0 = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG0);
@@ -510,7 +517,6 @@ static void dsi_pll_7nm_copy_slave_clk_cfg(struct dsi_pll_7nm *pll)
 	slave_cfg1 &= ~DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK;
 	slave_cfg1 |= master_cfg1 & DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK;
 	writel(slave_cfg1, slave->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG1);
-
 }
 
 static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
@@ -1015,7 +1021,7 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	 * Match the panel's stock C-PHY timing table on SM8850:
 	 * hs_exit=35, clk_pre=35, clk_prepare=8, clk_post=25, hs_rqst=8.
 	 */
-	if (phy->cphy_mode && (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V7_2)) {
+	if (phy->cphy_mode && dsi_7nm_phy_is_ylp_w00(phy)) {
 		timing->hs_exit = 35;
 		timing->clk_prepare = 8;
 		timing->hs_rqst = 8;
@@ -1065,12 +1071,12 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 
 	if ((phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V7_2)) {
 		if (phy->cphy_mode) {
-			if (phy->id == 0) {
-				vreg_ctrl_0 = 0x57;
-				vreg_ctrl_1 = 0x41;
-			} else {
+			if (phy->id != 0 && dsi_7nm_phy_is_ylp_w00(phy)) {
 				vreg_ctrl_0 = 0x44;
 				vreg_ctrl_1 = 0x42;
+			} else {
+				vreg_ctrl_0 = 0x57;
+				vreg_ctrl_1 = 0x41;
 			}
 			glbl_rescode_top_ctrl = 0x3d;
 			glbl_rescode_bot_ctrl = 0x38;

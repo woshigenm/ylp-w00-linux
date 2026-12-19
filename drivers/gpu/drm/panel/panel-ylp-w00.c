@@ -163,7 +163,7 @@ static int ylp_panel_prepare(struct drm_panel *panel)
 		goto err_out;
 	}
 
-	dev_info(panel->dev, "ylp panel prepare done\n");
+	dev_dbg(panel->dev, "ylp panel prepare done\n");
 	return 0;
 
 err_out:

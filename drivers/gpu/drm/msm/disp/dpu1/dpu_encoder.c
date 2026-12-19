@@ -11,6 +11,7 @@
 #include <linux/debugfs.h>
 #include <linux/kthread.h>
 #include <linux/math.h>
+#include <linux/of.h>
 #include <linux/seq_file.h>
 
 #include <drm/drm_atomic.h>
@@ -1339,7 +1340,7 @@ out:
 #define DPU_PPB_BUF_MAX_LINES 4
 
 /*
- * DPU 12.0+ programs the pingpong latency buffer (PPB) FIFO size per-PP; a
+ * DPU 13.0+ programs the pingpong latency buffer (PPB) FIFO size per-PP; a
  * zero-sized PPB never feeds the DSC/INTF, so it must be set at enable time.
  */
 static void dpu_encoder_update_ppb_size(struct dpu_encoder_virt *dpu_enc,
@@ -1839,8 +1840,12 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 		if (phys->split_role != ENC_ROLE_SLAVE)
 			set_bit(i, dpu_enc->frame_busy_mask);
 
-		/* command mode's wait is on the kickoff count */
-		if (ctl == flushed_ctl) {
+		/*
+		 * YLP-W00's bonded video encoders share a CTL; flush it once and
+		 * only bump the second encoder's pending count.
+		 */
+		if (ctl == flushed_ctl &&
+		    of_machine_is_compatible("honor,ylp-w00")) {
 			dpu_encoder_phys_inc_pending(phys);
 			continue;
 		}

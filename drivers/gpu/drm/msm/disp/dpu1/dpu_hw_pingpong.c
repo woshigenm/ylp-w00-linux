@@ -35,7 +35,7 @@
 #define PP_DCE_DATA_OUT_SWAP            0x0c8
 
 /*
- * DPU 12.0+: the pingpong latency buffer (PPB) size is programmed per-PP at
+ * DPU 13.0+: the pingpong latency buffer (PPB) size is programmed per-PP at
  * this offset (which on DPU 7+ overlays the legacy PP tear PP_START_POS, since
  * tear check moved to the separate PP_TE block). One FIFO entry holds 4 pixels.
  */
@@ -337,7 +337,7 @@ struct dpu_hw_pingpong *dpu_hw_pingpong_init(struct drm_device *dev,
 		c->ops.disable_dsc = dpu_hw_pp_dsc_disable;
 	}
 
-	if (mdss_rev->core_major_ver >= 12)
+	if (mdss_rev->core_major_ver >= 13)
 		c->ops.setup_ppb_fifo_size = dpu_hw_pp_setup_ppb_fifo_size;
 
 	if (mdss_rev->core_major_ver >= 3)

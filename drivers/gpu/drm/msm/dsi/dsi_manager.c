@@ -3,7 +3,6 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
-
 #include "drm/drm_bridge_connector.h"
 
 #include "msm_kms.h"

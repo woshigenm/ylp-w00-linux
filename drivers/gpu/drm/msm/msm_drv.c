@@ -9,6 +9,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/uaccess.h>
 
@@ -940,7 +941,8 @@ static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
  */
 static long msm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	if (cmd == DRM_IOCTL_MSM_GET_PID) {
+	if (cmd == DRM_IOCTL_MSM_GET_PID &&
+	    of_machine_is_compatible("honor,ylp-w00")) {
 		struct drm_msm_get_pid args;
 		int ret;
 
@@ -1002,6 +1004,29 @@ static const struct drm_driver msm_driver = {
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
 	.fops               = &fops,
+	.name               = "msm",
+	.desc               = "MSM Snapdragon DRM",
+	.major              = MSM_VERSION_MAJOR,
+	.minor              = MSM_VERSION_MINOR,
+	.patchlevel         = MSM_VERSION_PATCHLEVEL,
+};
+
+static const struct drm_driver msm_ylp_driver = {
+	.driver_features    = DRIVER_FEATURES_GPU | DRIVER_FEATURES_KMS,
+	.open               = msm_open,
+	.postclose          = msm_postclose,
+	.dumb_create        = msm_gem_dumb_create,
+	.dumb_map_offset    = drm_gem_dumb_map_offset,
+	.gem_prime_import   = msm_gem_prime_import,
+	.gem_prime_import_sg_table = msm_gem_prime_import_sg_table,
+#ifdef CONFIG_DEBUG_FS
+	.debugfs_init       = msm_debugfs_init,
+#endif
+	MSM_FBDEV_DRIVER_OPS,
+	.show_fdinfo        = msm_show_fdinfo,
+	.ioctls             = msm_ioctls,
+	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
+	.fops               = &fops,
 	.name               = "msm_drm",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
@@ -1022,7 +1047,7 @@ static const struct drm_driver msm_kms_driver = {
 	MSM_FBDEV_DRIVER_OPS,
 	.show_fdinfo        = msm_show_fdinfo,
 	.fops               = &fops,
-	.name               = "msm_drm",
+	.name               = "msm-kms",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,
@@ -1041,7 +1066,7 @@ static const struct drm_driver msm_gpu_driver = {
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
 	.fops               = &fops,
-	.name               = "msm_drm",
+	.name               = "msm",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,
@@ -1191,6 +1216,8 @@ static int msm_drm_bind(struct device *dev)
 		drv = &msm_gpu_driver;
 	else if (msm_separate_gpu_kms_components())
 		drv = &msm_kms_driver;
+	else if (of_machine_is_compatible("honor,ylp-w00"))
+		drv = &msm_ylp_driver;
 	else
 		drv = &msm_driver;
 

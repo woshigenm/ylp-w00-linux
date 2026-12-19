@@ -8,6 +8,7 @@
 #include <linux/file.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -649,6 +650,9 @@ int msm_sde_compat_init_plane(struct drm_plane *plane,
 	if (!dev || !plane)
 		return -EINVAL;
 
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return 0;
+
 	ret = msm_sde_compat_ensure_props(dev);
 	if (ret)
 		return ret;
@@ -677,7 +681,7 @@ int msm_sde_compat_init_plane(struct drm_plane *plane,
 		drm_object_attach_property(&plane->base, c->plane_csc_v1, 0);
 	}
 
-	DRM_INFO("sde-compat: plane %s type=%d vig=%d cursor=%d pipe_idx=%d formats=%u\n",
+	DRM_DEBUG_KMS("sde-compat: plane %s type=%d vig=%d cursor=%d pipe_idx=%d formats=%u\n",
 		 plane->name, plane->type, is_vig, is_cursor, pipe_idx,
 		 num_formats);
 	return 0;
@@ -692,6 +696,9 @@ int msm_sde_compat_init_crtc(struct drm_crtc *crtc)
 
 	if (!dev || !crtc)
 		return -EINVAL;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return 0;
 
 	ret = msm_sde_compat_ensure_props(dev);
 	if (ret)
@@ -724,7 +731,7 @@ int msm_sde_compat_init_crtc(struct drm_crtc *crtc)
 	drm_object_attach_property(&crtc->base, c->crtc_output_fence, 0);
 	drm_object_attach_property(&crtc->base, c->crtc_cache_state, 0);
 
-	DRM_INFO("sde-compat: crtc %s\n", crtc->name);
+	DRM_DEBUG_KMS("sde-compat: crtc %s\n", crtc->name);
 	return 0;
 }
 
@@ -815,6 +822,9 @@ int msm_sde_compat_init_connector(struct drm_connector *connector)
 	if (!dev || !connector)
 		return -EINVAL;
 
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return 0;
+
 	ret = msm_sde_compat_ensure_props(dev);
 	if (ret)
 		return ret;
@@ -870,7 +880,7 @@ int msm_sde_compat_init_connector(struct drm_connector *connector)
 				   c->conn_sv_bl_scale, 0);
 	drm_object_attach_property(&connector->base, c->conn_brightness, 0);
 
-	DRM_INFO("sde-compat: connector %s type=%d\n",
+	DRM_DEBUG_KMS("sde-compat: connector %s type=%d\n",
 		 connector->name, connector->connector_type);
 	return 0;
 }

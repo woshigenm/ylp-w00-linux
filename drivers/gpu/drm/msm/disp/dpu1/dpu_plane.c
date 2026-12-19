@@ -1801,6 +1801,21 @@ static int dpu_plane_atomic_set_property(struct drm_plane *plane,
 					 struct drm_property *property,
 					 uint64_t val)
 {
+	/*
+	 * DRM core only handles hotspot_x/y after calling ->atomic_set_property,
+	 * so the compat wrapper must pass the cursor hotspot properties through.
+	 */
+	if (property == plane->hotspot_x_property ||
+	    property == plane->hotspot_y_property) {
+		if (plane->type != DRM_PLANE_TYPE_CURSOR)
+			return -EINVAL;
+		if (property == plane->hotspot_x_property)
+			state->hotspot_x = val;
+		else
+			state->hotspot_y = val;
+		return 0;
+	}
+
 	return msm_sde_compat_plane_set_property(plane, state, property, val);
 }
 
@@ -1809,6 +1824,15 @@ static int dpu_plane_atomic_get_property(struct drm_plane *plane,
 					 struct drm_property *property,
 					 uint64_t *val)
 {
+	if (property == plane->hotspot_x_property) {
+		*val = state->hotspot_x;
+		return 0;
+	}
+	if (property == plane->hotspot_y_property) {
+		*val = state->hotspot_y;
+		return 0;
+	}
+
 	return msm_sde_compat_plane_get_property(plane, state, property, val);
 }
 

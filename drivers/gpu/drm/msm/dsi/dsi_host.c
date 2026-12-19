@@ -815,6 +815,12 @@ static bool msm_dsi_host_version_geq(struct msm_dsi_host *msm_host,
 	       msm_host->cfg_hnd->minor >= minor);
 }
 
+static bool msm_dsi_host_is_ylp_w00(struct msm_dsi_host *msm_host)
+{
+	return msm_host->cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
+	       of_machine_is_compatible("honor,ylp-w00");
+}
+
 bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
@@ -856,8 +862,9 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 		/* Do not swap RGB colors */
 		data = DSI_VID_CFG1_RGB_SWAP(SWAP_RGB);
 		dsi_write(msm_host, REG_DSI_VID_CFG1, 0);
-		/* Match stock: no timing double-buffering for video mode. */
-		dsi_write(msm_host, REG_DSI_DSI_TIMING_DB_MODE, 0);
+		/* Match the YLP-W00 stock host: no video timing double-buffering. */
+		if (msm_dsi_host_is_ylp_w00(msm_host))
+			dsi_write(msm_host, REG_DSI_DSI_TIMING_DB_MODE, 0);
 	} else {
 		/* Do not swap RGB colors */
 		data = DSI_CMD_CFG0_RGB_SWAP(SWAP_RGB);
@@ -939,7 +946,7 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 			lane_ctrl | DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST);
 	}
 
-	if (flags & MIPI_DSI_MODE_VIDEO) {
+	if ((flags & MIPI_DSI_MODE_VIDEO) && msm_dsi_host_is_ylp_w00(msm_host)) {
 		dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL, 0x3fd08);
 		dsi_write(msm_host, REG_DSI_MISR_VIDEO_CTRL, 0x10100);
 		dsi_write(msm_host, REG_DSI_DSI_TIMING_FLUSH, 1);
@@ -1936,9 +1943,13 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 
 	/*
 	 * Match stock DSC 1.2 RGB444 RC parameters used by the YLP-W00 panel
-	 * (vendor sde_dsc_helper.c uses the 1.2 444 table).
+	 * (vendor sde_dsc_helper.c uses the 1.2 444 table); keep the legacy
+	 * table for all other widgets.
 	 */
-	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_2_444);
+	ret = drm_dsc_setup_rc_params(dsc,
+		(of_machine_is_compatible("honor,ylp-w00") &&
+		 dsc->dsc_version_minor >= 2) ?
+		DRM_DSC_1_2_444 : DRM_DSC_1_1_PRE_SCR);
 	if (ret) {
 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
 		return ret;
