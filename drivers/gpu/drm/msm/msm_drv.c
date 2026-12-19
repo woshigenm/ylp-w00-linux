@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/uaccess.h>
 
@@ -174,7 +175,7 @@ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_op
 	return 0;
 }
 
-static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
+static int msm_drm_init(struct device *dev, struct drm_driver *drv,
 			const struct component_ops *gpu_ops)
 {
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
@@ -183,6 +184,9 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 
 	if (drm_firmware_drivers_only())
 		return -ENODEV;
+
+	if (of_machine_is_compatible("honor,ylp-w00"))
+		drv->name = "msm_drm";
 
 	ddev = drm_dev_alloc(drv, dev);
 	if (IS_ERR(ddev)) {
@@ -931,7 +935,8 @@ static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
  */
 static long msm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	if (cmd == DRM_IOCTL_MSM_GET_PID) {
+	if (cmd == DRM_IOCTL_MSM_GET_PID &&
+	    of_machine_is_compatible("honor,ylp-w00")) {
 		struct drm_msm_get_pid args;
 		int ret;
 
@@ -977,7 +982,7 @@ static const struct file_operations fops = {
 		DRIVER_MODESET | \
 		0 )
 
-static const struct drm_driver msm_driver = {
+static struct drm_driver msm_driver = {
 	.driver_features    = DRIVER_FEATURES_GPU | DRIVER_FEATURES_KMS,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
@@ -993,14 +998,14 @@ static const struct drm_driver msm_driver = {
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
 	.fops               = &fops,
-	.name               = "msm_drm",
+	.name               = "msm",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,
 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
 };
 
-static const struct drm_driver msm_kms_driver = {
+static struct drm_driver msm_kms_driver = {
 	.driver_features    = DRIVER_FEATURES_KMS,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
@@ -1013,14 +1018,14 @@ static const struct drm_driver msm_kms_driver = {
 	MSM_FBDEV_DRIVER_OPS,
 	.show_fdinfo        = msm_show_fdinfo,
 	.fops               = &fops,
-	.name               = "msm_drm",
+	.name               = "msm-kms",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,
 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
 };
 
-static const struct drm_driver msm_gpu_driver = {
+static struct drm_driver msm_gpu_driver = {
 	.driver_features    = DRIVER_FEATURES_GPU,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
@@ -1032,7 +1037,7 @@ static const struct drm_driver msm_gpu_driver = {
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
 	.fops               = &fops,
-	.name               = "msm_drm",
+	.name               = "msm",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,

@@ -93,7 +93,7 @@ struct dpu_hw_pingpong_ops {
 	int (*setup_dsc)(struct dpu_hw_pingpong *pp);
 
 	/**
-	 * @setup_ppb_fifo_size: set the pingpong latency buffer size (DPU 12.0+)
+	 * @setup_ppb_fifo_size: set the pingpong latency buffer size (DPU 13.0+)
 	 */
 	void (*setup_ppb_fifo_size)(struct dpu_hw_pingpong *pp, u32 pixels);
 };
