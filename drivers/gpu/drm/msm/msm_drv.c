@@ -877,6 +877,24 @@ static int msm_ioctl_submitqueue_close(struct drm_device *dev, void *data,
 	return msm_submitqueue_remove(file->driver_priv, id);
 }
 
+static int msm_ioctl_sde_noop(struct drm_device *dev, void *data,
+			      struct drm_file *file)
+{
+	return 0;
+}
+
+static int msm_ioctl_get_pid(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct drm_msm_get_pid *args = data;
+	u32 pid = task_tgid_nr(current);
+
+	args->crtc_pid[0] = pid;
+	args->crtc_pid[1] = pid;
+	args->hidl_pid = pid;
+	return 0;
+}
+
 static const struct drm_ioctl_desc msm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_GET_PARAM,    msm_ioctl_get_param,    DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_SET_PARAM,    msm_ioctl_set_param,    DRM_RENDER_ALLOW),
@@ -892,6 +910,13 @@ static const struct drm_ioctl_desc msm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_SUBMITQUEUE_QUERY, msm_ioctl_submitqueue_query, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_VM_BIND,      msm_ioctl_vm_bind,      DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_PERFCNTR_CONFIG,   msm_ioctl_perfcntr_config,    DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_REGISTER_EVENT,   msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_DEREGISTER_EVENT, msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_RMFB2,           msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_POWER_CTRL,      msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_DISPLAY_HINT,    msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_EARLY_EPT,       msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_GET_PID,         msm_ioctl_get_pid,      DRM_RENDER_ALLOW),
 };
 
 static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
@@ -907,9 +932,44 @@ static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
 	drm_show_memory_stats(p, file);
 }
 
+/*
+ * DRM_IOCTL_MSM_GET_PID encodes nr 0xa1, which the generic DRM core treats as
+ * the core MODE_GETCRTC ioctl (same type/nr, different size/direction).  The
+ * vendor SDM userspace calls the exact 0x800c64a1 command, so intercept it
+ * here before drm_ioctl() routes it to the core table.
+ */
+static long msm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	if (cmd == DRM_IOCTL_MSM_GET_PID) {
+		struct drm_msm_get_pid args;
+		int ret;
+
+		if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
+			return -EFAULT;
+		ret = drm_ioctl_kernel(filp, msm_ioctl_get_pid, &args,
+				       DRM_RENDER_ALLOW);
+		if (ret)
+			return ret;
+		if (copy_to_user((void __user *)arg, &args, sizeof(args)))
+			return -EFAULT;
+		return 0;
+	}
+
+	return drm_ioctl(filp, cmd, arg);
+}
+
 static const struct file_operations fops = {
 	.owner = THIS_MODULE,
-	DRM_GEM_FOPS,
+	.open = drm_open,
+	.release = drm_release,
+	.unlocked_ioctl = msm_ioctl,
+	.compat_ioctl = drm_compat_ioctl,
+	.poll = drm_poll,
+	.read = drm_read,
+	.llseek = noop_llseek,
+	.get_unmapped_area = drm_gem_get_unmapped_area,
+	.mmap = drm_gem_mmap,
+	.fop_flags = FOP_UNSIGNED_OFFSET,
 	.show_fdinfo = drm_show_fdinfo,
 };
 
@@ -942,7 +1002,7 @@ static const struct drm_driver msm_driver = {
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
 	.fops               = &fops,
-	.name               = "msm",
+	.name               = "msm_drm",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,
@@ -962,7 +1022,7 @@ static const struct drm_driver msm_kms_driver = {
 	MSM_FBDEV_DRIVER_OPS,
 	.show_fdinfo        = msm_show_fdinfo,
 	.fops               = &fops,
-	.name               = "msm-kms",
+	.name               = "msm_drm",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,
@@ -981,7 +1041,7 @@ static const struct drm_driver msm_gpu_driver = {
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
 	.fops               = &fops,
-	.name               = "msm",
+	.name               = "msm_drm",
 	.desc               = "MSM Snapdragon DRM",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,

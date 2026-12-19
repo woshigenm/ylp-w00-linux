@@ -38,6 +38,7 @@
 #include "dpu_plane.h"
 #include "dpu_vbif.h"
 #include "dpu_writeback.h"
+#include "msm_sde_compat.h"
 
 #define CREATE_TRACE_POINTS
 #include "dpu_trace.h"
@@ -861,6 +862,29 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 			DPU_ERROR("dpu_plane_init failed\n");
 			ret = PTR_ERR(plane);
 			return ret;
+		}
+
+		{
+			const struct dpu_sspp_cfg *sspp = &catalog->sspp[i];
+			bool is_cursor = (type == DRM_PLANE_TYPE_CURSOR);
+			bool is_vig = (sspp->type == SSPP_TYPE_VIG);
+			int pipe_idx = 0;
+
+			if (sspp->id >= SSPP_VIG0 && sspp->id <= SSPP_VIG3)
+				pipe_idx = sspp->id - SSPP_VIG0;
+			else if (sspp->id >= SSPP_DMA0 && sspp->id <= SSPP_DMA5)
+				pipe_idx = sspp->id - SSPP_DMA0;
+
+			ret = msm_sde_compat_init_plane(plane,
+							sspp->sblk->format_list,
+							sspp->sblk->num_formats,
+							is_vig, is_cursor,
+							pipe_idx);
+			if (ret) {
+				DPU_ERROR("failed to init sde compat plane, rc = %d\n",
+					  ret);
+				return ret;
+			}
 		}
 
 		if (type == DRM_PLANE_TYPE_CURSOR)

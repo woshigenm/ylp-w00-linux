@@ -60,6 +60,38 @@ static void dpu_hw_setup_split_pipe(struct dpu_hw_mdp *mdp,
 	DPU_REG_WRITE(c, SPLIT_DISPLAY_EN, cfg->en & 0x1);
 }
 
+/*
+ * Newer DPU targets (e.g. DPU 13.x / Kaanapali) removed the legacy periph
+ * top block and must not program the legacy SW_TRG_MUX bits for video mode.
+ * Match vendor sde_hw_setup_split_pipe() behavior for SDE_MDP_PERIPH_TOP_0_REMOVED.
+ */
+static void dpu_hw_setup_split_pipe_new(struct dpu_hw_mdp *mdp,
+		struct split_pipe_cfg *cfg)
+{
+	struct dpu_hw_blk_reg_map *c;
+	u32 upper_pipe = 0;
+	u32 lower_pipe = 0;
+
+	if (!mdp || !cfg)
+		return;
+
+	c = &mdp->hw;
+
+	if (cfg->en && cfg->mode == INTF_MODE_CMD) {
+		lower_pipe = FLD_SPLIT_DISPLAY_CMD;
+		if (cfg->intf == INTF_2)
+			lower_pipe |= FLD_INTF_1_SW_TRG_MUX;
+		else
+			lower_pipe |= FLD_INTF_2_SW_TRG_MUX;
+		upper_pipe = lower_pipe;
+	}
+
+	DPU_REG_WRITE(c, SSPP_SPARE, cfg->split_flush_en ? 0x1 : 0x0);
+	DPU_REG_WRITE(c, SPLIT_DISPLAY_LOWER_PIPE_CTRL, lower_pipe);
+	DPU_REG_WRITE(c, SPLIT_DISPLAY_UPPER_PIPE_CTRL, upper_pipe);
+	DPU_REG_WRITE(c, SPLIT_DISPLAY_EN, cfg->en & 0x1);
+}
+
 static bool dpu_hw_setup_clk_force_ctrl(struct dpu_hw_mdp *mdp,
 		enum dpu_clk_ctrl_type clk_ctrl, bool enable)
 {
@@ -259,7 +291,10 @@ static void dpu_hw_dp_phy_intf_sel(struct dpu_hw_mdp *mdp,
 static void _setup_mdp_ops(struct dpu_hw_mdp_ops *ops,
 			   const struct dpu_mdss_version *mdss_rev)
 {
-	ops->setup_split_pipe = dpu_hw_setup_split_pipe;
+	if (mdss_rev->core_major_ver >= 13)
+		ops->setup_split_pipe = dpu_hw_setup_split_pipe_new;
+	else
+		ops->setup_split_pipe = dpu_hw_setup_split_pipe;
 	ops->setup_clk_force_ctrl = dpu_hw_setup_clk_force_ctrl;
 	ops->get_danger_status = dpu_hw_get_danger_status;
 

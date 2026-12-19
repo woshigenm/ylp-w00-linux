@@ -491,6 +491,28 @@ static void dsi_pll_phy_dig_reset(struct dsi_pll_7nm *pll)
 	wmb(); /* Ensure that the reset is deasserted */
 }
 
+static void dsi_pll_7nm_copy_slave_clk_cfg(struct dsi_pll_7nm *pll)
+{
+	struct dsi_pll_7nm *slave = pll->slave;
+	u32 master_cfg0, master_cfg1, slave_cfg0, slave_cfg1;
+
+	if (!slave)
+		return;
+
+	master_cfg0 = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG0);
+	slave_cfg0 = readl(slave->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG0);
+	slave_cfg0 &= ~DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_7_4__MASK;
+	slave_cfg0 |= master_cfg0 & DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_7_4__MASK;
+	writel(slave_cfg0, slave->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG0);
+
+	master_cfg1 = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG1);
+	slave_cfg1 = readl(slave->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG1);
+	slave_cfg1 &= ~DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK;
+	slave_cfg1 |= master_cfg1 & DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK;
+	writel(slave_cfg1, slave->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG1);
+
+}
+
 static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
@@ -524,8 +546,10 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	 * to be done before enabling the global clk.
 	 */
 	dsi_pll_phy_dig_reset(pll_7nm);
-	if (pll_7nm->slave)
+	if (pll_7nm->slave) {
 		dsi_pll_phy_dig_reset(pll_7nm->slave);
+		dsi_pll_7nm_copy_slave_clk_cfg(pll_7nm);
+	}
 
 	dsi_pll_enable_global_clk(pll_7nm);
 	if (pll_7nm->slave)
@@ -969,7 +993,7 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	void __iomem *base = phy->base;
 	bool less_than_1500_mhz;
 	unsigned long flags;
-	u32 vreg_ctrl_0, vreg_ctrl_1, lane_ctrl0;
+	u32 vreg_ctrl_0, vreg_ctrl_1, lane_ctrl0, lane_cfg0, lane_cfg1;
 	u32 glbl_pemph_ctrl_0;
 	u32 glbl_str_swi_cal_sel_ctrl, glbl_hstx_str_ctrl_0;
 	u32 glbl_rescode_top_ctrl, glbl_rescode_bot_ctrl;
@@ -985,6 +1009,18 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		DRM_DEV_ERROR(&phy->pdev->dev,
 			      "%s: PHY timing calculation failed\n", __func__);
 		return -EINVAL;
+	}
+
+	/*
+	 * Match the panel's stock C-PHY timing table on SM8850:
+	 * hs_exit=35, clk_pre=35, clk_prepare=8, clk_post=25, hs_rqst=8.
+	 */
+	if (phy->cphy_mode && (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V7_2)) {
+		timing->hs_exit = 35;
+		timing->clk_prepare = 8;
+		timing->hs_rqst = 8;
+		timing->shared_timings.clk_pre = 35;
+		timing->shared_timings.clk_post = 25;
 	}
 
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
@@ -1029,9 +1065,13 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 
 	if ((phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V7_2)) {
 		if (phy->cphy_mode) {
-			/* TODO: different for second phy */
-			vreg_ctrl_0 = 0x57;
-			vreg_ctrl_1 = 0x41;
+			if (phy->id == 0) {
+				vreg_ctrl_0 = 0x57;
+				vreg_ctrl_1 = 0x41;
+			} else {
+				vreg_ctrl_0 = 0x44;
+				vreg_ctrl_1 = 0x42;
+			}
 			glbl_rescode_top_ctrl = 0x3d;
 			glbl_rescode_bot_ctrl = 0x38;
 		} else {
@@ -1099,6 +1139,18 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	writel(0xc0, pll->phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
 	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
 
+	/*
+	 * pll_enable_cnt is set above, so the later PLL prepare skips
+	 * dsi_pll_enable_pll_bias(), the only other place that programs
+	 * PLL_SYSTEM_MUXES.  clk_set_rate leaves this mux cleared, so program
+	 * it explicitly for both C-PHY PHYs (master and clock slave).
+	 */
+	if (phy->cphy_mode && (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V7_2)) {
+		writel(0xc0, phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+		dev_dbg(&phy->pdev->dev, "cphy PLL_SYSTEM_MUXES=0x%x\n",
+			readl(phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES));
+	}
+
 	/* Assert PLL core reset */
 	writel(0x00, base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
 
@@ -1111,9 +1163,34 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	    (readl(base + REG_DSI_7nm_PHY_CMN_REVISION_ID0) & (0xf0)) == 0x20)
 		writel(0x04, base + REG_DSI_7nm_PHY_CMN_CTRL_4);
 
-	/* Configure PHY lane swap (TODO: we need to calculate this) */
-	writel(0x21, base + REG_DSI_7nm_PHY_CMN_LANE_CFG0);
-	writel(0x84, base + REG_DSI_7nm_PHY_CMN_LANE_CFG1);
+	/*
+	 * LANE_CFG0/1: one nibble per logical lane, nibble = BIT(physical
+	 * lane) from data-lanes.  Keep the stock identity mapping for any
+	 * logical lane not listed in data-lanes (the hardware still decodes
+	 * all four nibbles even when fewer lanes are enabled).
+	 */
+	lane_cfg0 = BIT(clk_req->num_data_lanes > 0 ? clk_req->data_lanes[0] : 0);
+	lane_cfg1 = 0;
+	if (clk_req->num_data_lanes > 1)
+		lane_cfg0 |= BIT(clk_req->data_lanes[1]) << 4;
+	else
+		lane_cfg0 |= BIT(1) << 4;
+	if (clk_req->num_data_lanes > 2)
+		lane_cfg1 |= BIT(clk_req->data_lanes[2]);
+	else
+		lane_cfg1 |= BIT(2);
+	if (clk_req->num_data_lanes > 3)
+		lane_cfg1 |= BIT(clk_req->data_lanes[3]) << 4;
+	else
+		lane_cfg1 |= BIT(3) << 4;
+
+	writel(lane_cfg0, base + REG_DSI_7nm_PHY_CMN_LANE_CFG0);
+	writel(lane_cfg1, base + REG_DSI_7nm_PHY_CMN_LANE_CFG1);
+	dev_dbg(&phy->pdev->dev,
+		"lane cfg: n=%u lanes=%u,%u,%u,%u cfg0=0x%x cfg1=0x%x cphy=%d\n",
+		clk_req->num_data_lanes, clk_req->data_lanes[0],
+		clk_req->data_lanes[1], clk_req->data_lanes[2],
+		clk_req->data_lanes[3], lane_cfg0, lane_cfg1, phy->cphy_mode);
 
 	if (phy->cphy_mode)
 		writel(BIT(6), base + REG_DSI_7nm_PHY_CMN_GLBL_CTRL);

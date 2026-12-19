@@ -207,6 +207,20 @@ config BACKLIGHT_KTZ8866
 		Say Y to enable the backlight driver for the Kinetic KTZ8866
 		found in Xiaomi Mi Pad 5 series.
 
+config BACKLIGHT_RT4539
+	tristate "Backlight Driver for Richtek RT4539"
+	depends on I2C
+	help
+	  Say Y to enable the backlight driver for the Richtek RT4539
+	  backlight controller.
+
+config BACKLIGHT_AW37504
+	tristate "Display bias initializer for Awinic AW37504"
+	depends on I2C
+	help
+	  Say Y to enable the display bias initializer for the Awinic
+	  AW37504 bias regulator.
+
 config BACKLIGHT_SY7758
 	tristate "Backlight Driver for Silergy SY7758"
 	depends on I2C

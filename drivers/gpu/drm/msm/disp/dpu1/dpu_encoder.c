@@ -10,6 +10,7 @@
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/debugfs.h>
 #include <linux/kthread.h>
+#include <linux/math.h>
 #include <linux/seq_file.h>
 
 #include <drm/drm_atomic.h>
@@ -1334,6 +1335,33 @@ out:
 	mutex_unlock(&dpu_enc->enc_lock);
 }
 
+/* pixel latency lines buffered by each PPB; used to size the per-PP PPB FIFO */
+#define DPU_PPB_BUF_MAX_LINES 4
+
+/*
+ * DPU 12.0+ programs the pingpong latency buffer (PPB) FIFO size per-PP; a
+ * zero-sized PPB never feeds the DSC/INTF, so it must be set at enable time.
+ */
+static void dpu_encoder_update_ppb_size(struct dpu_encoder_virt *dpu_enc,
+					const struct drm_display_mode *mode)
+{
+	u32 num_pp = 0, pixels_per_pp;
+	int i;
+
+	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++)
+		if (dpu_enc->hw_pp[i])
+			num_pp++;
+
+	if (!num_pp || !dpu_enc->hw_pp[0]->ops.setup_ppb_fifo_size)
+		return;
+
+	pixels_per_pp = mult_frac(mode->hdisplay, DPU_PPB_BUF_MAX_LINES, num_pp);
+
+	for (i = 0; i < num_pp; i++)
+		dpu_enc->hw_pp[i]->ops.setup_ppb_fifo_size(dpu_enc->hw_pp[i],
+							   pixels_per_pp);
+}
+
 static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 					struct drm_atomic_commit *state)
 {
@@ -1355,6 +1383,8 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 	cur_mode = &dpu_enc->base.crtc->state->adjusted_mode;
 
 	dpu_enc->wide_bus_en = dpu_encoder_is_widebus_enabled(drm_enc);
+
+	dpu_encoder_update_ppb_size(dpu_enc, cur_mode);
 
 	trace_dpu_enc_enable(DRMID(drm_enc), cur_mode->hdisplay,
 			     cur_mode->vdisplay);
@@ -1783,7 +1813,7 @@ static void dpu_encoder_helper_hw_reset(struct dpu_encoder_phys *phys_enc)
  */
 static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 {
-	struct dpu_hw_ctl *ctl;
+	struct dpu_hw_ctl *ctl, *flushed_ctl = NULL;
 	uint32_t i, pending_flush;
 	unsigned long lock_flags;
 
@@ -1808,6 +1838,13 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 		 */
 		if (phys->split_role != ENC_ROLE_SLAVE)
 			set_bit(i, dpu_enc->frame_busy_mask);
+
+		/* command mode's wait is on the kickoff count */
+		if (ctl == flushed_ctl) {
+			dpu_encoder_phys_inc_pending(phys);
+			continue;
+		}
+		flushed_ctl = ctl;
 
 		if (!phys->ops.needs_single_flush ||
 				!phys->ops.needs_single_flush(phys))
@@ -1962,6 +1999,70 @@ int dpu_encoder_vsync_time(struct drm_encoder *drm_enc, ktime_t *wakeup_time)
 }
 
 static u32
+dpu_encoder_dsc_initial_line_calc_v13(struct drm_dsc_config *dsc,
+				      u32 common_mode)
+{
+	int rtl_max_bpc = 10;
+	int rtl_output_data_width = 64;
+	int pipeline_latency = 28;
+	int max_muxword_size, max_se_size, max_ssm_delay, mux_word_size;
+	int compress_bpp_group, obuf_latency, input_ssm_out_latency;
+	int base_hs_latency, chunk_bits, ob_data_width;
+	int output_rate_ratio_complement, output_rate_extra_budget_bits;
+	int multi_hs_extra_budget_bits, multi_hs_extra_latency;
+	int ob_data_width_4comps, ob_data_width_3comps;
+	int rtl_num_components, multi_hs_c, multi_hs_d;
+	int container_slice_width, num_active_ss_per_enc;
+	int bpc = dsc->bits_per_component;
+	int bpp = dsc->bits_per_pixel >> 4;
+	bool native_422 = dsc->native_422;
+	bool native_420 = dsc->native_420;
+	bool split_panel = common_mode & DSC_MODE_SPLIT_PANEL;
+	bool multiplex = common_mode & DSC_MODE_MULTIPLEX;
+
+	num_active_ss_per_enc = dsc->slice_count;
+	if (multiplex)
+		num_active_ss_per_enc /= 2;
+
+	container_slice_width = native_422 ?
+		dsc->slice_width / 2 : dsc->slice_width;
+	max_muxword_size = (rtl_max_bpc >= 12) ? 64 : 48;
+	max_se_size = 4 * (rtl_max_bpc + 1);
+	max_ssm_delay = max_se_size + max_muxword_size - 1;
+	mux_word_size = (bpc >= 12) ? 64 : 48;
+	compress_bpp_group = native_422 ? (2 * bpp) : bpp;
+	input_ssm_out_latency = pipeline_latency +
+		3 * (max_ssm_delay + 2) * num_active_ss_per_enc;
+	rtl_num_components = (native_420 || native_422) ? 4 : 3;
+	ob_data_width_4comps =
+		(rtl_output_data_width >= (2 * max_muxword_size)) ?
+		rtl_output_data_width : (2 * rtl_output_data_width);
+	ob_data_width_3comps =
+		(rtl_output_data_width >= max_muxword_size) ?
+		rtl_output_data_width : 2 * rtl_output_data_width;
+	ob_data_width = (rtl_num_components == 4) ?
+		ob_data_width_4comps : ob_data_width_3comps;
+	obuf_latency = DIV_ROUND_UP(9 * ob_data_width + mux_word_size,
+				    compress_bpp_group) + 1;
+	base_hs_latency = dsc->initial_xmit_delay + input_ssm_out_latency +
+		obuf_latency;
+	chunk_bits = 8 * dsc->slice_chunk_size;
+	output_rate_ratio_complement = ob_data_width - compress_bpp_group;
+	output_rate_extra_budget_bits =
+		(output_rate_ratio_complement * chunk_bits) >>
+		((ob_data_width == 128) ? 7 : 6);
+	multi_hs_c = split_panel * multiplex;
+	multi_hs_d = (num_active_ss_per_enc > 1) &&
+		(ob_data_width > compress_bpp_group);
+	multi_hs_extra_budget_bits = multi_hs_c ? chunk_bits :
+		(multi_hs_d ? chunk_bits : output_rate_extra_budget_bits);
+	multi_hs_extra_latency = DIV_ROUND_UP(multi_hs_extra_budget_bits,
+					      compress_bpp_group);
+	return DIV_ROUND_UP(base_hs_latency + multi_hs_extra_latency,
+			    container_slice_width);
+}
+
+static u32
 dpu_encoder_dsc_initial_line_calc(struct drm_dsc_config *dsc,
 				  u32 enc_ip_width)
 {
@@ -2024,6 +2125,7 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 	int dsc_common_mode;
 	int pic_width;
 	u32 initial_lines;
+	int core_major_ver;
 	int num_dsc = 0;
 	int i;
 
@@ -2051,7 +2153,13 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 	intf_ip_w = this_frame_slices * dsc->slice_width;
 
 	enc_ip_w = intf_ip_w / num_dsc;
-	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+	core_major_ver = enc_master->dpu_kms->catalog->mdss_ver->core_major_ver;
+	if (core_major_ver >= 13)
+		initial_lines = dpu_encoder_dsc_initial_line_calc_v13(dsc,
+							      dsc_common_mode);
+	else
+		initial_lines = dpu_encoder_dsc_initial_line_calc(dsc,
+								  enc_ip_w);
 
 	for (i = 0; i < num_dsc; i++)
 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
