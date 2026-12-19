@@ -7,6 +7,7 @@
 
 #include "iris_hfi_gen2.h"
 #include "iris_hfi_gen2_packet.h"
+#include "iris_resources.h"
 
 #define UNSPECIFIED_COLOR_FORMAT 5
 #define NUM_SYS_INIT_PACKETS 8
@@ -1154,7 +1155,16 @@ static int iris_hfi_gen2_session_stop(struct iris_inst *inst, u32 plane)
 	if (ret)
 		return ret;
 
-	return iris_wait_for_session_response(inst, false);
+	/* The response wait drops inst->lock, allowing buffers to be returned. */
+	if (plane == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		inst_hfi_gen2->output_stopping = true;
+
+	ret = iris_wait_for_session_response(inst, false);
+
+	if (plane == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		inst_hfi_gen2->output_stopping = false;
+
+	return ret;
 }
 
 static int iris_hfi_gen2_session_pause(struct iris_inst *inst, u32 plane)
@@ -1287,9 +1297,12 @@ static int iris_hfi_gen2_set_num_comv(struct iris_inst *inst)
 						  &num_comv, sizeof(u32));
 }
 
-static void iris_hfi_gen2_get_buffer(u32 domain, struct iris_buffer *buffer,
+static void iris_hfi_gen2_get_buffer(struct iris_inst *inst, struct iris_buffer *buffer,
 				     struct iris_hfi_buffer *buf)
 {
+	struct iris_core *core = inst->core;
+	u32 domain = inst->domain;
+
 	memset(buf, 0, sizeof(*buf));
 	buf->type = iris_hfi_gen2_buf_type_from_driver(domain, buffer->type);
 	buf->index = buffer->index;
@@ -1303,7 +1316,14 @@ static void iris_hfi_gen2_get_buffer(u32 domain, struct iris_buffer *buffer,
 	buf->data_size = buffer->data_size;
 	if (buffer->attr & BUF_ATTR_PENDING_RELEASE)
 		buf->flags |= HFI_BUF_HOST_FLAG_RELEASE;
-	buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE;
+
+	/* Queue and release must identify the same address space as the DMA mapping. */
+	if (core->iris_platform_data->has_pixel_cb_flag && core->p_dev &&
+	    iris_get_cb_dev(inst, buffer->type) == core->p_dev)
+		buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE_PIXEL;
+	else
+		buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE;
+
 	buf->timestamp = buffer->timestamp;
 }
 
@@ -1314,7 +1334,7 @@ static int iris_hfi_gen2_session_queue_buffer(struct iris_inst *inst, struct iri
 	u32 port;
 	int ret;
 
-	iris_hfi_gen2_get_buffer(inst->domain, buffer, &hfi_buffer);
+	iris_hfi_gen2_get_buffer(inst, buffer, &hfi_buffer);
 	if (buffer->type == BUF_COMV) {
 		ret = iris_hfi_gen2_set_num_comv(inst);
 		if (ret)
@@ -1341,7 +1361,7 @@ static int iris_hfi_gen2_session_release_buffer(struct iris_inst *inst, struct i
 	struct iris_hfi_buffer hfi_buffer;
 	u32 port;
 
-	iris_hfi_gen2_get_buffer(inst->domain, buffer, &hfi_buffer);
+	iris_hfi_gen2_get_buffer(inst, buffer, &hfi_buffer);
 	hfi_buffer.flags |= HFI_BUF_HOST_FLAG_RELEASE;
 	port = iris_hfi_gen2_get_port_from_buf_type(inst, buffer->type);
 

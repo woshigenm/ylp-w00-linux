@@ -29,6 +29,9 @@ void iris_core_deinit(struct iris_core *core)
 	}
 	mutex_unlock(&core->lock);
 
+	/* let a handler that was waiting for core->lock finish */
+	synchronize_irq(core->irq);
+
 	if (!ret)
 		pm_runtime_put_sync(core->dev);
 }
@@ -56,6 +59,11 @@ int iris_core_init(struct iris_core *core)
 	int ret;
 
 	mutex_lock(&core->lock);
+	if (core->removing) {
+		ret = -ENODEV;
+		goto exit;
+	}
+
 	if (core->state == IRIS_CORE_INIT) {
 		ret = 0;
 		goto exit;
