@@ -14,7 +14,7 @@
 			thermal-sensors = <&pmh0110_d_e0_temp_alarm>;
 
 			trips {
-				trip0 {
+				pmh0110_d_trip0: trip0 {
 					temperature = <95000>;
 					hysteresis = <0>;
 					type = "passive";
@@ -40,7 +40,7 @@
 			thermal-sensors = <&pmh0110_f_e0_temp_alarm>;
 
 			trips {
-				trip0 {
+				pmh0110_f_trip0: trip0 {
 					temperature = <95000>;
 					hysteresis = <0>;
 					type = "passive";
@@ -66,7 +66,7 @@
 			thermal-sensors = <&pmh0110_g_e0_temp_alarm>;
 
 			trips {
-				trip0 {
+				pmh0110_g_trip0: trip0 {
 					temperature = <95000>;
 					hysteresis = <0>;
 					type = "passive";
@@ -92,7 +92,7 @@
 			thermal-sensors = <&pmh0110_i_e0_temp_alarm>;
 
 			trips {
-				trip0 {
+				pmh0110_i_trip0: trip0 {
 					temperature = <95000>;
 					hysteresis = <0>;
 					type = "passive";

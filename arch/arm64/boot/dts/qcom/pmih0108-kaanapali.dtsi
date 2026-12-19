@@ -13,7 +13,7 @@
 			thermal-sensors = <&pmih0108_e1_temp_alarm>;
 
 			trips {
-				trip0 {
+				pmih0108_trip0: trip0 {
 					temperature = <95000>;
 					hysteresis = <0>;
 					type = "passive";
