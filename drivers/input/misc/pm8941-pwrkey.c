@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 
 #define PON_REV2			0x01
 
@@ -82,6 +83,9 @@ struct pm8941_pwrkey {
 	ktime_t sw_debounce_end_time;
 	bool last_status;
 	const struct pm8941_data *data;
+
+	bool pmic_wdt;
+	struct delayed_work pmic_wdt_work;
 };
 
 static int pm8941_reboot_notify(struct notifier_block *nb,
@@ -220,6 +224,92 @@ static int pm8941_pwrkey_sw_debounce_init(struct pm8941_pwrkey *pwrkey)
 	return 0;
 }
 
+/*
+ * PMK8850 PON watchdog.  The bootloader leaves it running with a short
+ * timeout, so the kernel has to take it over and pet it while awake.
+ * Disable it across system suspend because the pet work cannot run while
+ * tasks are frozen (notably in s2idle).
+ */
+#define PMIC_WDT_EN_CTL1		0x1515
+#define PMIC_WDT_EN_CTL2		0x1546
+#define PMIC_WDT_PET_REG		0x1547
+#define PMIC_WDT_PET_VAL		0x80
+#define PMIC_WDT_PET_INTERVAL_MS	2000
+
+static int pmic_wdt_set_enable(struct pm8941_pwrkey *pwrkey, bool enable)
+{
+	int error;
+
+	error = regmap_update_bits(pwrkey->regmap, PMIC_WDT_EN_CTL1, BIT(1),
+				   enable ? BIT(1) : 0);
+	if (error)
+		return error;
+
+	return regmap_update_bits(pwrkey->regmap, PMIC_WDT_EN_CTL2, BIT(7),
+				  enable ? BIT(7) : 0);
+}
+
+static int pmic_wdt_pet(struct pm8941_pwrkey *pwrkey)
+{
+	return regmap_write(pwrkey->regmap, PMIC_WDT_PET_REG,
+			    PMIC_WDT_PET_VAL);
+}
+
+static int pmic_wdt_init(struct pm8941_pwrkey *pwrkey)
+{
+	int error;
+
+	error = pmic_wdt_set_enable(pwrkey, false);
+	if (error)
+		return error;
+
+	error = regmap_update_bits(pwrkey->regmap, 0x1511, BIT(1), BIT(1));
+	if (error)
+		return error;
+	error = regmap_update_bits(pwrkey->regmap, 0x1512, BIT(1), BIT(1));
+	if (error)
+		return error;
+	error = regmap_update_bits(pwrkey->regmap, 0x1513, BIT(1), 0);
+	if (error)
+		return error;
+	error = regmap_update_bits(pwrkey->regmap, 0x1514, BIT(1), BIT(1));
+	if (error)
+		return error;
+
+	/* Same timeout/configuration sequence as the vendor PON driver. */
+	error = regmap_write(pwrkey->regmap, 0x154b, 0xea);
+	if (error)
+		return error;
+	error = regmap_write(pwrkey->regmap, 0x154a, 0x60);
+	if (error)
+		return error;
+	error = regmap_write(pwrkey->regmap, 0x1550, 0x07);
+	if (error)
+		return error;
+
+	error = pmic_wdt_set_enable(pwrkey, true);
+	if (error)
+		return error;
+
+	return pmic_wdt_pet(pwrkey);
+}
+
+static void pmic_wdt_pet_work(struct work_struct *work)
+{
+	struct pm8941_pwrkey *pwrkey = container_of(to_delayed_work(work),
+						    struct pm8941_pwrkey,
+						    pmic_wdt_work);
+	int error;
+
+	error = pmic_wdt_pet(pwrkey);
+	if (error)
+		dev_err_once(pwrkey->dev, "PMIC watchdog pet failed: %d\n",
+			     error);
+
+	schedule_delayed_work(&pwrkey->pmic_wdt_work,
+			      msecs_to_jiffies(PMIC_WDT_PET_INTERVAL_MS));
+}
+
 static int pm8941_pwrkey_suspend(struct device *dev)
 {
 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
@@ -227,12 +317,36 @@ static int pm8941_pwrkey_suspend(struct device *dev)
 	if (device_may_wakeup(dev))
 		enable_irq_wake(pwrkey->irq);
 
+	if (pwrkey->pmic_wdt) {
+		int error;
+
+		cancel_delayed_work_sync(&pwrkey->pmic_wdt_work);
+		pmic_wdt_pet(pwrkey);
+		error = pmic_wdt_set_enable(pwrkey, false);
+		if (error)
+			dev_err(pwrkey->dev,
+				"failed to disable PMIC watchdog: %d\n", error);
+	}
+
 	return 0;
 }
 
 static int pm8941_pwrkey_resume(struct device *dev)
 {
 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+
+	if (pwrkey->pmic_wdt) {
+		int error;
+
+		error = pmic_wdt_set_enable(pwrkey, true);
+		if (error)
+			dev_err(pwrkey->dev,
+				"failed to re-enable PMIC watchdog: %d\n", error);
+		else
+			pmic_wdt_pet(pwrkey);
+		schedule_delayed_work(&pwrkey->pmic_wdt_work,
+				      msecs_to_jiffies(PMIC_WDT_PET_INTERVAL_MS));
+	}
 
 	if (device_may_wakeup(dev))
 		disable_irq_wake(pwrkey->irq);
@@ -409,6 +523,19 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, pwrkey);
 	device_init_wakeup(&pdev->dev, wakeup);
 
+	if (!strcmp(pwrkey->data->name, "pmic_pwrkey")) {
+		INIT_DELAYED_WORK(&pwrkey->pmic_wdt_work, pmic_wdt_pet_work);
+		error = pmic_wdt_init(pwrkey);
+		if (error) {
+			dev_err(&pdev->dev,
+				"failed to initialize PMIC watchdog: %d\n", error);
+		} else {
+			pwrkey->pmic_wdt = true;
+			schedule_delayed_work(&pwrkey->pmic_wdt_work,
+					      msecs_to_jiffies(PMIC_WDT_PET_INTERVAL_MS));
+		}
+	}
+
 	return 0;
 }
 
@@ -416,6 +543,8 @@ static void pm8941_pwrkey_remove(struct platform_device *pdev)
 {
 	struct pm8941_pwrkey *pwrkey = platform_get_drvdata(pdev);
 
+	if (pwrkey->pmic_wdt)
+		cancel_delayed_work_sync(&pwrkey->pmic_wdt_work);
 	if (pwrkey->data->supports_ps_hold_poff_config)
 		unregister_reboot_notifier(&pwrkey->reboot_notifier);
 }

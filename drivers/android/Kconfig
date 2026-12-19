@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0
 menu "Android"
 
+config ASHMEM
+	bool "Enable the Anonymous Shared Memory Subsystem"
+	depends on SHMEM
+	help
+	  The ashmem subsystem is a new shared memory allocator, similar to
+	  POSIX SHM but with different behavior and sporting a simpler
+	  file-based API.
+
 config ANDROID_BINDER_IPC_RUST
 	bool "Android Binder IPC Driver"
 	depends on MMU
@@ -26,5 +34,15 @@ config ANDROID_BINDER_DEVICES
 	  that specifies the names of the binder device nodes that will be
 	  created. Each binder device has its own context manager, and is
 	  therefore logically separated from the other devices.
+
+config ADBD_ROOT_NOOP
+	bool "Skip adbd privilege-dropping syscalls (DANGEROUS, development only)"
+	default n
+	help
+	  When enabled, credential and capability changes issued by a process
+	  named "adbd" are reported as successful but leave its credentials
+	  unchanged.  This lets an initramfs-launched adbd stay uid 0 on an
+	  Android user build for debugging.  It is a deliberate privilege
+	  escalation backdoor and must never be enabled in production kernels.
 
 endmenu

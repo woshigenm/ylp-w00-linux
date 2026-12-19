@@ -150,6 +150,18 @@ config USB_LIBCOMPOSITE
 config USB_F_ACM
 	tristate
 
+config USB_F_ACM_RECOVERY_BREAK
+	bool "ACM SEND_BREAK triggers a panic (development only)"
+	depends on USB_F_ACM
+	help
+	  Development-only recovery hook for USB debug consoles.  A host
+	  CDC ACM SEND_BREAK request with a non-zero duration schedules a
+	  kernel panic on the gadget.  Combined with the panic= parameter
+	  and an ABL bootonce command this returns a wedged bring-up
+	  device to fastboot without needing a working shell.
+
+	  Do not enable this in production kernels.
+
 config USB_F_SS_LB
 	tristate
 

@@ -19,8 +19,25 @@
 #include <linux/err.h>
 
 #include <linux/usb/gadget.h>
+#include <linux/workqueue.h>
 
 #include "u_serial.h"
+
+#ifdef CONFIG_USB_F_ACM_RECOVERY_BREAK
+/*
+ * Development-only recovery path: a SEND_BREAK request from the host is
+ * handled outside of the shell, so it still works when the debug console
+ * has no live reader.  Run the panic from a work item: the control request
+ * is handled under the UDC lock and must not try to print to a console
+ * backed by the same UDC.
+ */
+static void acm_recovery_break_work(struct work_struct *work)
+{
+	panic("USB ACM recovery break received\n");
+}
+
+static DECLARE_WORK(acm_recovery_work, acm_recovery_break_work);
+#endif
 
 
 /*
@@ -140,7 +157,11 @@ static struct usb_cdc_acm_descriptor acm_descriptor = {
 	.bLength =		sizeof(acm_descriptor),
 	.bDescriptorType =	USB_DT_CS_INTERFACE,
 	.bDescriptorSubType =	USB_CDC_ACM_TYPE,
+#ifdef CONFIG_USB_F_ACM_RECOVERY_BREAK
+	.bmCapabilities =	USB_CDC_CAP_LINE | USB_CDC_CAP_BRK,
+#else
 	.bmCapabilities =	USB_CDC_CAP_LINE,
+#endif
 };
 
 static struct usb_cdc_union_desc acm_union_desc = {
@@ -392,6 +413,13 @@ static int acm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
 		if (w_index != acm->ctrl_id)
 			goto invalid;
 
+#ifdef CONFIG_USB_F_ACM_RECOVERY_BREAK
+		if (w_value) {
+			schedule_work(&acm_recovery_work);
+			value = 0;
+			break;
+		}
+#endif
 		acm_send_break(&acm->port, w_value);
 		break;
 

@@ -44,6 +44,7 @@
 #include <linux/version.h>
 #include <linux/ctype.h>
 #include <linux/syscall_user_dispatch.h>
+#include <linux/adbd_noop.h>
 
 #include <linux/compat.h>
 #include <linux/syscalls.h>
@@ -418,6 +419,9 @@ long __sys_setregid(gid_t rgid, gid_t egid)
 	int retval;
 	kgid_t krgid, kegid;
 
+	if (adbd_noop_priv_change())
+		return 0;
+
 	krgid = make_kgid(ns, rgid);
 	kegid = make_kgid(ns, egid);
 
@@ -483,6 +487,9 @@ long __sys_setgid(gid_t gid)
 	struct cred *new;
 	int retval;
 	kgid_t kgid;
+
+	if (adbd_noop_priv_change())
+		return 0;
 
 	kgid = make_kgid(ns, gid);
 	if (!gid_valid(kgid))
@@ -575,6 +582,9 @@ long __sys_setreuid(uid_t ruid, uid_t euid)
 	int retval;
 	kuid_t kruid, keuid;
 
+	if (adbd_noop_priv_change())
+		return 0;
+
 	kruid = make_kuid(ns, ruid);
 	keuid = make_kuid(ns, euid);
 
@@ -656,6 +666,9 @@ long __sys_setuid(uid_t uid)
 	int retval;
 	kuid_t kuid;
 
+	if (adbd_noop_priv_change())
+		return 0;
+
 	kuid = make_kuid(ns, uid);
 	if (!uid_valid(kuid))
 		return -EINVAL;
@@ -713,6 +726,9 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
 	int retval;
 	kuid_t kruid, keuid, ksuid;
 	bool ruid_new, euid_new, suid_new;
+
+	if (adbd_noop_priv_change())
+		return 0;
 
 	kruid = make_kuid(ns, ruid);
 	keuid = make_kuid(ns, euid);
@@ -815,6 +831,9 @@ long __sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid)
 	int retval;
 	kgid_t krgid, kegid, ksgid;
 	bool rgid_new, egid_new, sgid_new;
+
+	if (adbd_noop_priv_change())
+		return 0;
 
 	krgid = make_kgid(ns, rgid);
 	kegid = make_kgid(ns, egid);

@@ -100,7 +100,14 @@
  */
 #define QUEUE_SIZE		16
 #define WRITE_BUF_SIZE		8192		/* TX only */
-#define GS_CONSOLE_BUF_SIZE	8192
+/*
+ * The gadget serial console is registered fairly late and register_console()
+ * replays the whole printk ring buffer at once.  The original 8 KiB FIFO
+ * overflowed while the USB host was still attaching (dropping >100 KiB of
+ * early boot logs), and Android init bursts could overflow it again.
+ * Keep a 1 MiB FIFO so replay and short bursts are never truncated.
+ */
+#define GS_CONSOLE_BUF_SIZE	(1024 * 1024)
 
 /* Prevents race conditions while accessing gser->ioport */
 static DEFINE_SPINLOCK(serial_port_lock);
@@ -1148,6 +1155,7 @@ static void gs_console_disconnect(struct gs_port *port)
 static int gs_console_init(struct gs_port *port)
 {
 	struct gs_console *cons;
+	void *buf;
 	int err;
 
 	if (port->console)
@@ -1166,9 +1174,19 @@ static int gs_console_init(struct gs_port *port)
 	INIT_WORK(&cons->work, gs_console_work);
 	spin_lock_init(&cons->lock);
 
-	err = kfifo_alloc(&cons->buf, GS_CONSOLE_BUF_SIZE, GFP_KERNEL);
-	if (err) {
+	/*
+	 * kfifo_alloc() uses kmalloc; a 1 MiB contiguous allocation can fail
+	 * late in boot.  Use kvmalloc and attach the buffer with kfifo_init().
+	 */
+	buf = kvmalloc(GS_CONSOLE_BUF_SIZE, GFP_KERNEL);
+	if (!buf) {
 		pr_err("ttyGS%d: allocate console buffer failed\n", port->port_num);
+		kfree(cons);
+		return -ENOMEM;
+	}
+	err = kfifo_init(&cons->buf, buf, GS_CONSOLE_BUF_SIZE);
+	if (err) {
+		kvfree(buf);
 		kfree(cons);
 		return err;
 	}
@@ -1199,7 +1217,7 @@ static void gs_console_exit(struct gs_port *port)
 	spin_unlock_irq(&port->port_lock);
 
 	cancel_work_sync(&cons->work);
-	kfifo_free(&cons->buf);
+	kvfree(cons->buf.kfifo.data);
 	kfree(cons);
 	port->console = NULL;
 }

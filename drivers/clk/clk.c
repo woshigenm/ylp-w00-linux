@@ -3957,9 +3957,25 @@ static void clk_core_reparent_orphans_nolock(void)
 		 * are enabled during init but might not have a parent yet.
 		 */
 		if (parent) {
+			unsigned long flags = orphan->flags;
+
+			/*
+			 * Orphan reparenting only updates the software topology
+			 * from the hardware's current parent; no ->set_parent()
+			 * callback is invoked.  Do not prepare/enable the new
+			 * parent just because CLK_OPS_PARENT_ENABLE is set,
+			 * since that can try to start an unconfigured PLL (e.g.
+			 * DSI PHY PLL) and then warn while undoing the failed
+			 * prepare.
+			 */
+			orphan->flags &= ~CLK_OPS_PARENT_ENABLE;
+
 			/* update the clk tree topology */
 			__clk_set_parent_before(orphan, parent);
 			__clk_set_parent_after(orphan, parent, NULL);
+
+			orphan->flags = flags;
+
 			__clk_recalc_accuracies(orphan);
 			__clk_recalc_rates(orphan, true, 0);
 

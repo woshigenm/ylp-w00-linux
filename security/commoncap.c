@@ -25,6 +25,7 @@
 #include <linux/binfmts.h>
 #include <linux/personality.h>
 #include <linux/mnt_idmapping.h>
+#include <linux/adbd_noop.h>
 #include <uapi/linux/lsm.h>
 
 #define CREATE_TRACE_POINTS
@@ -1331,6 +1332,8 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 		return !!cap_raised(old->cap_bset, arg2);
 
 	case PR_CAPBSET_DROP:
+		if (adbd_noop_priv_change())
+			return 0;
 		return cap_prctl_drop(arg2);
 
 	/*
@@ -1353,6 +1356,8 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 	 * capability-based-privilege environment.
 	 */
 	case PR_SET_SECUREBITS:
+		if (adbd_noop_priv_change())
+			return 0;
 		if ((((old->securebits & SECURE_ALL_LOCKS) >> 1)
 		     & (old->securebits ^ arg2))			/*[1]*/
 		    || ((old->securebits & SECURE_ALL_LOCKS & ~arg2))	/*[2]*/
@@ -1398,6 +1403,8 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 		return commit_creds(new);
 
 	case PR_CAP_AMBIENT:
+		if (adbd_noop_priv_change())
+			return 0;
 		if (arg2 == PR_CAP_AMBIENT_CLEAR_ALL) {
 			if (arg3 | arg4 | arg5)
 				return -EINVAL;

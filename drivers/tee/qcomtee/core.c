@@ -462,6 +462,17 @@ static int qcomtee_prepare_msg(struct qcomtee_object_invoke_ctx *oic,
 	/* Set object, operation, and argument counts. */
 	qcomtee_msg_init(msg, object_id, op, ib, ob, io, oo);
 
+	if (qcomtee_debug_io) {
+		int n = ib + (ob - ib) + (io - ob) + (oo - io);
+		int j;
+
+		pr_err("prep cxt=0x%x op=%u counts=0x%x ids=",
+		       msg->cxt, msg->op, msg->counts);
+		for (j = 0; j < n; j++)
+			pr_cont("%s0x%x", j ? "," : "", msg->args[j].o);
+		pr_cont("\n");
+	}
+
 	return 0;
 }
 
@@ -627,6 +638,10 @@ static void qcomtee_cb_object_invoke(struct qcomtee_object_invoke_ctx *oic,
 	unsigned int object_id = msg->cxt;
 	struct qcomtee_object *object;
 
+	if (qcomtee_debug_io)
+		pr_err("cb_req cxt=0x%x op=%u counts=0x%x result=%u\n",
+		       object_id, msg->op, msg->counts, msg->result);
+
 	/* QTEE cannot invoke a NULL object or objects it hosts. */
 	if (qcomtee_object_type(object_id) == QCOMTEE_OBJECT_TYPE_NULL ||
 	    qcomtee_object_type(object_id) == QCOMTEE_OBJECT_TYPE_TEE) {
@@ -677,6 +692,9 @@ static void qcomtee_cb_object_invoke(struct qcomtee_object_invoke_ctx *oic,
 out:
 
 	oic->errno = errno;
+	if (qcomtee_debug_io)
+		pr_err("cb_done cxt=0x%x op=%u counts=0x%x errno=%d\n",
+		       object_id, op, msg->counts, errno);
 }
 
 static int
@@ -703,6 +721,11 @@ qcomtee_object_invoke_ctx_invoke(struct qcomtee_object_invoke_ctx *oic,
 		pr_err("QTEE returned with %d.\n", ret);
 	else
 		*result = (int)res;
+
+	if (qcomtee_debug_io)
+		pr_err("scm ret=%d res=0x%llx res_type=%llu busy=%d\n",
+		       ret, res, res_type,
+		       !!(oic->flags & QCOMTEE_OIC_FLAG_BUSY));
 
 	return ret;
 }

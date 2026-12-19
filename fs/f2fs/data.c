@@ -567,19 +567,35 @@ static struct bio *__bio_alloc(struct f2fs_io_info *fio, int npages)
 	return bio;
 }
 
+static bool f2fs_should_skip_dm_default_key(struct f2fs_io_info *fio)
+{
+	if (!fio || fio->type != DATA || !fio->folio)
+		return false;
+	return fscrypt_needs_contents_encryption(fio_inode(fio));
+}
+
 static void f2fs_set_bio_crypt_ctx(struct bio *bio, const struct inode *inode,
 				  pgoff_t first_idx,
 				  const struct f2fs_io_info *fio,
 				  gfp_t gfp_mask)
 {
 	/*
-	 * The f2fs garbage collector sets ->encrypted_page when it wants to
-	 * read/write raw data without encryption.
+	 * The f2fs garbage collector sets ->encrypted_page (or is_cache for
+	 * the cached-block path) when it wants to read/write raw data without
+	 * encryption.  Such bios must also bypass dm-default-key's metadata
+	 * encryption, otherwise the raw FBE ciphertext would be encrypted a
+	 * second time with the metadata key when moved to a new physical
+	 * block, making the file unreadable.
 	 */
-	if (!fio || (!fio->encrypted_page && !fio->is_cache))
+	if (!fio || (!fio->encrypted_page && !fio->is_cache)) {
 		fscrypt_set_bio_crypt_ctx(bio, inode,
 				(loff_t)first_idx << inode->i_blkbits,
 				gfp_mask);
+		return;
+	}
+
+	if (fscrypt_needs_contents_encryption(inode))
+		bio_set_flag(bio, BIO_SKIP_DM_DEFAULT_KEY);
 }
 
 static bool f2fs_crypt_mergeable_bio(struct bio *bio, const struct inode *inode,
@@ -1222,7 +1238,9 @@ next:
 	    (!io_is_mergeable(sbi, io->bio, io, fio, io->last_block_in_bio,
 			      fio->new_blkaddr) ||
 	     !f2fs_crypt_mergeable_bio(io->bio, fio_inode(fio),
-				bio_folio->index, fio)))
+				bio_folio->index, fio) ||
+	     f2fs_should_skip_dm_default_key(fio) !=
+			bio_flagged(io->bio, BIO_SKIP_DM_DEFAULT_KEY)))
 		__submit_merged_bio(io);
 alloc_new:
 	if (io->bio == NULL) {
@@ -1283,6 +1301,9 @@ int f2fs_submit_cache_read(struct f2fs_io_info *fio)
 		return -EFSCORRUPTED;
 
 	bio = __bio_alloc(fio, 1);
+	if (fio->type == DATA && fio->folio)
+		f2fs_set_bio_crypt_ctx(bio, fio_inode(fio),
+				fio->folio->index, fio, GFP_NOFS);
 
 	bio_add_virt_nofail(bio, cache_address(entry), sbi->blocksize);
 	f2fs_bio_add_cache(fio, bio);
@@ -1326,11 +1347,16 @@ next:
 
 	if (io->bio &&
 	    (!io_is_mergeable(sbi, io->bio, io, fio, io->last_block_in_bio,
-			      fio->new_blkaddr)))
+			      fio->new_blkaddr) ||
+	     f2fs_should_skip_dm_default_key(fio) !=
+			bio_flagged(io->bio, BIO_SKIP_DM_DEFAULT_KEY)))
 		__submit_merged_bio(io);
 alloc_new:
 	if (io->bio == NULL) {
 		io->bio = __bio_alloc(fio, BIO_MAX_VECS);
+		if (fio->type == DATA && fio->folio)
+			f2fs_set_bio_crypt_ctx(io->bio, fio_inode(fio),
+					fio->folio->index, fio, GFP_NOIO);
 		io->fio = *fio;
 	}
 

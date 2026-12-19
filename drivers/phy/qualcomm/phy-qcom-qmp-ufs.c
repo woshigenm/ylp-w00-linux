@@ -1292,6 +1292,13 @@ static const struct regulator_bulk_data sm8750_ufsphy_vreg_l[] = {
 	{ .supply = "vdda-pll", .init_load_uA = 18300 },
 };
 
+static const struct regulator_bulk_data kaanapali_ufsphy_vreg_l[] = {
+	{ .supply = "vdda-phy", .init_load_uA = 250220 },
+	{ .supply = "vdda-pll", .init_load_uA = 20840 },
+	{ .supply = "vdda-qref", .init_load_uA = 659720 },
+	{ .supply = "vdda-refgen", .init_load_uA = 883100 },
+};
+
 static const struct regulator_bulk_data hawi_ufsphy_vreg_l[] = {
 	{ .supply = "vdda-phy", .init_load_uA = 324000 },
 	{ .supply = "vdda-pll", .init_load_uA = 27000 },
@@ -1840,6 +1847,45 @@ static const struct qmp_phy_cfg sm8750_ufsphy_cfg = {
 
 	.vreg_list		= sm8750_ufsphy_vreg_l,
 	.num_vregs		= ARRAY_SIZE(sm8750_ufsphy_vreg_l),
+	.regs			= ufsphy_v6_regs_layout,
+
+};
+
+static const struct qmp_phy_cfg kaanapali_ufsphy_cfg = {
+	.lanes			= 2,
+
+	.offsets		= &qmp_ufs_offsets_v6,
+	.max_supported_gear	= UFS_HS_G5,
+
+	.tbls = {
+		.serdes		= sm8750_ufsphy_serdes,
+		.serdes_num	= ARRAY_SIZE(sm8750_ufsphy_serdes),
+		.tx		= sm8750_ufsphy_tx,
+		.tx_num		= ARRAY_SIZE(sm8750_ufsphy_tx),
+		.rx		= sm8750_ufsphy_rx,
+		.rx_num		= ARRAY_SIZE(sm8750_ufsphy_rx),
+		.pcs		= sm8750_ufsphy_pcs,
+		.pcs_num	= ARRAY_SIZE(sm8750_ufsphy_pcs),
+	},
+
+	.tbls_hs_b = {
+		.pcs		= sm8750_ufsphy_hs_b_pcs,
+		.pcs_num	= ARRAY_SIZE(sm8750_ufsphy_hs_b_pcs),
+	},
+
+	.tbls_hs_overlay[0] = {
+		.pcs		= sm8750_ufsphy_g4_pcs,
+		.pcs_num	= ARRAY_SIZE(sm8750_ufsphy_g4_pcs),
+		.max_gear	= UFS_HS_G4,
+	},
+	.tbls_hs_overlay[1] = {
+		.pcs		= sm8650_ufsphy_g5_pcs,
+		.pcs_num	= ARRAY_SIZE(sm8650_ufsphy_g5_pcs),
+		.max_gear	= UFS_HS_G5,
+	},
+
+	.vreg_list		= kaanapali_ufsphy_vreg_l,
+	.num_vregs		= ARRAY_SIZE(kaanapali_ufsphy_vreg_l),
 	.regs			= ufsphy_v6_regs_layout,
 
 };
@@ -2432,6 +2478,9 @@ static const struct of_device_id qmp_ufs_of_match_table[] = {
 	}, {
 		.compatible = "qcom,sm8650-qmp-ufs-phy",
 		.data = &sm8650_ufsphy_cfg,
+	}, {
+		.compatible = "qcom,kaanapali-qmp-ufs-phy",
+		.data = &kaanapali_ufsphy_cfg,
 	}, {
 		.compatible = "qcom,sm8750-qmp-ufs-phy",
 		.data = &sm8750_ufsphy_cfg,

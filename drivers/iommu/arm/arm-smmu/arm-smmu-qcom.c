@@ -219,6 +219,7 @@ static void qcom_adreno_smmu_set_prr_addr(const void *cookie, phys_addr_t page_a
 }
 
 #define QCOM_ADRENO_SMMU_GPU_SID 0
+#define QCOM_ADRENO_SMMU_LPAC_SID 1
 
 static bool qcom_adreno_smmu_is_gpu_device(struct device *dev)
 {
@@ -229,10 +230,34 @@ static bool qcom_adreno_smmu_is_gpu_device(struct device *dev)
 	 * The GPU will always use SID 0 so that is a handy way to uniquely
 	 * identify it and configure it for per-instance pagetables
 	 */
+	if (!fwspec)
+		return false;
+
 	for (i = 0; i < fwspec->num_ids; i++) {
 		u16 sid = FIELD_GET(ARM_SMMU_SMR_ID, fwspec->ids[i]);
 
 		if (sid == QCOM_ADRENO_SMMU_GPU_SID)
+			return true;
+	}
+
+	return false;
+}
+
+static bool qcom_adreno_smmu_is_lpac_device(struct device *dev)
+{
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
+	int i;
+
+	if (!fwspec || !dev->of_node)
+		return false;
+
+	if (!of_device_is_compatible(dev->of_node, "qcom,smmu-kgsl-cb"))
+		return false;
+
+	for (i = 0; i < fwspec->num_ids; i++) {
+		u16 sid = FIELD_GET(ARM_SMMU_SMR_ID, fwspec->ids[i]);
+
+		if (sid == QCOM_ADRENO_SMMU_LPAC_SID)
 			return true;
 	}
 
@@ -366,8 +391,9 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	if (client_match)
 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
 
-	/* Only enable split pagetables for the GPU device (SID 0) */
-	if (!qcom_adreno_smmu_is_gpu_device(dev))
+	/* Enable split pagetables for the GPU (SID 0) and LPAC (SID 1) contexts */
+	if (!qcom_adreno_smmu_is_gpu_device(dev) &&
+	    !qcom_adreno_smmu_is_lpac_device(dev))
 		return 0;
 
 	/*
@@ -383,17 +409,19 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	/*
 	 * Initialize private interface with GPU:
 	 */
-
 	priv = dev_get_drvdata(dev);
-	priv->cookie = smmu_domain;
-	priv->get_ttbr1_cfg = qcom_adreno_smmu_get_ttbr1_cfg;
-	priv->set_ttbr0_cfg = qcom_adreno_smmu_set_ttbr0_cfg;
-	priv->get_fault_info = qcom_adreno_smmu_get_fault_info;
-	priv->set_stall = qcom_adreno_smmu_set_stall;
-	priv->set_prr_bit = NULL;
-	priv->set_prr_addr = NULL;
+	if (priv) {
+		priv->cookie = smmu_domain;
+		priv->get_ttbr1_cfg = qcom_adreno_smmu_get_ttbr1_cfg;
+		priv->set_ttbr0_cfg = qcom_adreno_smmu_set_ttbr0_cfg;
+		priv->get_fault_info = qcom_adreno_smmu_get_fault_info;
+		priv->set_stall = qcom_adreno_smmu_set_stall;
+		priv->set_prr_bit = NULL;
+		priv->set_prr_addr = NULL;
+	}
 
-	if (of_device_is_compatible(np, "qcom,smmu-500") &&
+	if (priv &&
+	    of_device_is_compatible(np, "qcom,smmu-500") &&
 	    !of_device_is_compatible(np, "qcom,sm8250-smmu-500") &&
 	    of_device_is_compatible(np, "qcom,adreno-smmu")) {
 		priv->set_prr_bit = qcom_adreno_smmu_set_prr_bit;
@@ -407,6 +435,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,adreno" },
 	{ .compatible = "qcom,adreno-gmu" },
 	{ .compatible = "qcom,glymur-mdss" },
+	{ .compatible = "qcom,kaanapali-mdss" },
 	{ .compatible = "qcom,mdp4" },
 	{ .compatible = "qcom,mdss" },
 	{ .compatible = "qcom,qcm2290-mdss" },
@@ -426,6 +455,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,sm8150-mdss" },
 	{ .compatible = "qcom,sm8250-mdss" },
 	{ .compatible = "qcom,sm8450-mdss" },
+	{ .compatible = "qcom,smmu-kgsl-cb" },
 	{ .compatible = "qcom,x1e80100-mdss" },
 	{ }
 };

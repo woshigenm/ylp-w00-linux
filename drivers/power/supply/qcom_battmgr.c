@@ -5,15 +5,18 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #include <linux/auxiliary_bus.h>
+#include <linux/device.h>
 #include <linux/devm-helpers.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
+#include <linux/thermal.h>
 #include <linux/math.h>
 #include <linux/units.h>
 
@@ -87,6 +90,7 @@ enum qcom_battmgr_variant {
 #define USB_ADAP_TYPE			7
 #define USB_MOISTURE_DET_EN		8
 #define USB_MOISTURE_DET_STS		9
+#define USB_INPUT_CURR_LIMIT_MAX	5000000
 
 #define BATTMGR_WLS_PROPERTY_GET	0x34
 #define BATTMGR_WLS_PROPERTY_SET	0x35
@@ -260,6 +264,9 @@ struct qcom_battmgr_info {
 	unsigned int charge_count;
 	unsigned int charge_ctrl_start;
 	unsigned int charge_ctrl_end;
+	unsigned int charge_ctrl_limit;
+	unsigned int charge_ctrl_limit_max;
+	bool charge_ctrl_limit_max_valid;
 	char model_number[BATTMGR_STRING_LEN];
 	char serial_number[BATTMGR_STRING_LEN];
 	char oem_info[BATTMGR_STRING_LEN];
@@ -333,6 +340,23 @@ struct qcom_battmgr {
 	struct qcom_battmgr_wireless wireless;
 
 	struct work_struct enable_work;
+
+	struct thermal_cooling_device *cooling_dev;
+	u32 *thermal_levels;
+	int num_thermal_levels;
+	u32 thermal_fcc_step;
+	u32 thermal_fcc_ua;
+	int curr_thermal_level;
+	bool cooling_setup_done;
+
+	u32 restrict_fcc_ua;
+	bool restrict_chg_en;
+	u32 usb_icl_ua;
+	bool usb_icl_set;
+	u32 fcc_limit_ua;
+	bool fcc_limit_set;
+	bool charge_ctrl_en;
+	bool charge_ctrl_en_valid;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -448,6 +472,8 @@ static const u8 sm8350_bat_prop_map[] = {
 	[POWER_SUPPLY_PROP_INTERNAL_RESISTANCE] = BATT_RESISTANCE,
 	[POWER_SUPPLY_PROP_STATE_OF_HEALTH] = BATT_SOH,
 	[POWER_SUPPLY_PROP_POWER_NOW] = BATT_POWER_NOW,
+	[POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT] = BATT_CHG_CTRL_LIM,
+	[POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX] = BATT_CHG_CTRL_LIM_MAX,
 	[POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD] = BATT_CHG_CTRL_START_THR,
 	[POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD] = BATT_CHG_CTRL_END_THR,
 };
@@ -628,6 +654,12 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
 		val->intval = battmgr->status.charge_time;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		val->intval = battmgr->info.charge_ctrl_limit;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
+		val->intval = battmgr->info.charge_ctrl_limit_max;
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 		val->intval = battmgr->info.charge_ctrl_start;
 		break;
@@ -674,6 +706,93 @@ static int qcom_battmgr_set_charge_control(struct qcom_battmgr *battmgr,
 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
 }
 
+static int qcom_battmgr_get_charge_ctrl_en(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    BATT_CHG_CTRL_EN, 0);
+	if (ret)
+		return ret;
+
+	if (!battmgr->charge_ctrl_en_valid)
+		return -ENODATA;
+
+	return 0;
+}
+
+static int qcom_battmgr_set_charge_ctrl_en(struct qcom_battmgr *battmgr, bool en)
+{
+	int ret;
+
+	if (battmgr->variant != QCOM_BATTMGR_SM8550)
+		return -EINVAL;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					    BATT_CHG_CTRL_EN, en ? 1 : 0);
+	if (!ret) {
+		battmgr->charge_ctrl_en = en;
+		battmgr->charge_ctrl_en_valid = true;
+	}
+	mutex_unlock(&battmgr->lock);
+
+	return ret;
+}
+
+static int qcom_battmgr_get_charge_limit_max(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	if (battmgr->info.charge_ctrl_limit_max_valid)
+		return 0;
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    BATT_CHG_CTRL_LIM_MAX, 0);
+	if (ret)
+		return ret;
+
+	if (!battmgr->info.charge_ctrl_limit_max)
+		return -ENODATA;
+
+	return 0;
+}
+
+static int qcom_battmgr_set_charge_control_limit(struct qcom_battmgr *battmgr, int limit)
+{
+	int ret;
+
+	/*
+	 * Match the vendor charger interface: BATT_CHG_CTRL_LIM takes the FCC
+	 * in uA and is bounded by the firmware-reported BATT_CHG_CTRL_LIM_MAX.
+	 */
+	if (battmgr->variant != QCOM_BATTMGR_SM8550 || limit < 0)
+		return -EINVAL;
+
+	mutex_lock(&battmgr->lock);
+
+	ret = qcom_battmgr_get_charge_limit_max(battmgr);
+	if (ret)
+		goto out_unlock;
+
+	if ((u32)limit > battmgr->info.charge_ctrl_limit_max) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					    BATT_CHG_CTRL_LIM, limit);
+	if (!ret) {
+		battmgr->info.charge_ctrl_limit = limit;
+		battmgr->fcc_limit_ua = limit;
+		battmgr->fcc_limit_set = true;
+	}
+
+out_unlock:
+	mutex_unlock(&battmgr->lock);
+	return ret;
+}
+
 static int qcom_battmgr_set_charge_start_threshold(struct qcom_battmgr *battmgr, int start_soc)
 {
 	u32 target_soc, delta_soc;
@@ -697,14 +816,22 @@ static int qcom_battmgr_set_charge_start_threshold(struct qcom_battmgr *battmgr,
 	}
 
 	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_get_charge_ctrl_en(battmgr);
+	if (ret)
+		goto out_unlock;
+	if (!battmgr->charge_ctrl_en) {
+		ret = 0;
+		goto out_unlock;
+	}
 	ret = qcom_battmgr_set_charge_control(battmgr, target_soc, delta_soc);
-	mutex_unlock(&battmgr->lock);
 	if (!ret) {
 		battmgr->info.charge_ctrl_start = start_soc;
 		battmgr->info.charge_ctrl_end = target_soc;
 	}
+out_unlock:
+	mutex_unlock(&battmgr->lock);
 
-	return 0;
+	return ret;
 }
 
 static int qcom_battmgr_set_charge_end_threshold(struct qcom_battmgr *battmgr, int end_soc)
@@ -718,14 +845,22 @@ static int qcom_battmgr_set_charge_end_threshold(struct qcom_battmgr *battmgr, i
 		delta_soc = end_soc - battmgr->info.charge_ctrl_start;
 
 	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_get_charge_ctrl_en(battmgr);
+	if (ret)
+		goto out_unlock;
+	if (!battmgr->charge_ctrl_en) {
+		ret = 0;
+		goto out_unlock;
+	}
 	ret = qcom_battmgr_set_charge_control(battmgr, end_soc, delta_soc);
-	mutex_unlock(&battmgr->lock);
 	if (!ret) {
 		battmgr->info.charge_ctrl_start = end_soc - delta_soc;
 		battmgr->info.charge_ctrl_end = end_soc;
 	}
+out_unlock:
+	mutex_unlock(&battmgr->lock);
 
-	return 0;
+	return ret;
 }
 
 static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *battmgr)
@@ -761,6 +896,7 @@ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
 					 enum power_supply_property psp)
 {
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		return 1;
@@ -781,6 +917,8 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
 		return -EAGAIN;
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		return qcom_battmgr_set_charge_control_limit(battmgr, pval->intval);
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 		return qcom_battmgr_set_charge_start_threshold(battmgr, pval->intval);
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
@@ -819,7 +957,7 @@ static const enum power_supply_property sc8280xp_bat_props[] = {
 };
 
 static const struct power_supply_desc sc8280xp_bat_psy_desc = {
-	.name = "qcom-battmgr-bat",
+	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = sc8280xp_bat_props,
 	.num_properties = ARRAY_SIZE(sc8280xp_bat_props),
@@ -855,7 +993,7 @@ static const enum power_supply_property x1e80100_bat_props[] = {
 };
 
 static const struct power_supply_desc x1e80100_bat_psy_desc = {
-	.name = "qcom-battmgr-bat",
+	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = x1e80100_bat_props,
 	.num_properties = ARRAY_SIZE(x1e80100_bat_props),
@@ -889,7 +1027,7 @@ static const enum power_supply_property sm8350_bat_props[] = {
 };
 
 static const struct power_supply_desc sm8350_bat_psy_desc = {
-	.name = "qcom-battmgr-bat",
+	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = sm8350_bat_props,
 	.num_properties = ARRAY_SIZE(sm8350_bat_props),
@@ -918,12 +1056,14 @@ static const enum power_supply_property sm8550_bat_props[] = {
 	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
 	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
 	POWER_SUPPLY_PROP_POWER_NOW,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static const struct power_supply_desc sm8550_bat_psy_desc = {
-	.name = "qcom-battmgr-bat",
+	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = sm8550_bat_props,
 	.num_properties = ARRAY_SIZE(sm8550_bat_props),
@@ -962,7 +1102,7 @@ static const enum power_supply_property sc8280xp_ac_props[] = {
 };
 
 static const struct power_supply_desc sc8280xp_ac_psy_desc = {
-	.name = "qcom-battmgr-ac",
+	.name = "ac",
 	.type = POWER_SUPPLY_TYPE_MAINS,
 	.properties = sc8280xp_ac_props,
 	.num_properties = ARRAY_SIZE(sc8280xp_ac_props),
@@ -1044,12 +1184,77 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
 	return 0;
 }
 
+static int qcom_battmgr_usb_set_input_current_limit(struct qcom_battmgr *battmgr,
+						    int limit)
+{
+	unsigned int adapter_type;
+	int ret;
+
+	/*
+	 * Match the shipped vendor charger module: ICL may only be adjusted
+	 * for SDP and PD adapters; the firmware owns DCP/CDP/HVDCP negotiation.
+	 * USB-C PD tops out at 5 A, so reject anything larger as a safety net.
+	 */
+	if (limit < 0 || limit > USB_INPUT_CURR_LIMIT_MAX)
+		return -EINVAL;
+
+	mutex_lock(&battmgr->lock);
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					    USB_ADAP_TYPE, 0);
+	if (ret)
+		goto out_unlock;
+
+	adapter_type = battmgr->usb.usb_type;
+	if (adapter_type != POWER_SUPPLY_USB_TYPE_SDP &&
+	    adapter_type != POWER_SUPPLY_USB_TYPE_PD) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+					    USB_INPUT_CURR_LIMIT, limit);
+	if (!ret) {
+		battmgr->usb.current_limit = limit;
+		battmgr->usb_icl_ua = limit;
+		battmgr->usb_icl_set = true;
+	}
+
+out_unlock:
+	mutex_unlock(&battmgr->lock);
+	return ret;
+}
+
+static int qcom_battmgr_usb_set_property(struct power_supply *psy,
+					 enum power_supply_property psp,
+					 const union power_supply_propval *pval)
+{
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+
+	if (!battmgr->service_up)
+		return -EAGAIN;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		return qcom_battmgr_usb_set_input_current_limit(battmgr,
+								pval->intval);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int qcom_battmgr_usb_is_writeable(struct power_supply *psy,
+					 enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
+}
+
 static const enum power_supply_property sc8280xp_usb_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 };
 
 static const struct power_supply_desc sc8280xp_usb_psy_desc = {
-	.name = "qcom-battmgr-usb",
+	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB,
 	.properties = sc8280xp_usb_props,
 	.num_properties = ARRAY_SIZE(sc8280xp_usb_props),
@@ -1077,11 +1282,13 @@ static const enum power_supply_property sm8350_usb_props[] = {
 };
 
 static const struct power_supply_desc sm8350_usb_psy_desc = {
-	.name = "qcom-battmgr-usb",
+	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB,
 	.properties = sm8350_usb_props,
 	.num_properties = ARRAY_SIZE(sm8350_usb_props),
 	.get_property = qcom_battmgr_usb_get_property,
+	.set_property = qcom_battmgr_usb_set_property,
+	.property_is_writeable = qcom_battmgr_usb_is_writeable,
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
 		     BIT(POWER_SUPPLY_USB_TYPE_SDP)     |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP)     |
@@ -1166,7 +1373,7 @@ static const enum power_supply_property sc8280xp_wls_props[] = {
 };
 
 static const struct power_supply_desc sc8280xp_wls_psy_desc = {
-	.name = "qcom-battmgr-wls",
+	.name = "wireless",
 	.type = POWER_SUPPLY_TYPE_WIRELESS,
 	.properties = sc8280xp_wls_props,
 	.num_properties = ARRAY_SIZE(sc8280xp_wls_props),
@@ -1182,7 +1389,7 @@ static const enum power_supply_property sm8350_wls_props[] = {
 };
 
 static const struct power_supply_desc sm8350_wls_psy_desc = {
-	.name = "qcom-battmgr-wls",
+	.name = "wireless",
 	.type = POWER_SUPPLY_TYPE_WIRELESS,
 	.properties = sm8350_wls_props,
 	.num_properties = ARRAY_SIZE(sm8350_wls_props),
@@ -1496,6 +1703,19 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		case BATT_POWER_NOW:
 			battmgr->status.power_now = le32_to_cpu(resp->intval.value);
 			break;
+		case BATT_CHG_CTRL_LIM:
+			battmgr->info.charge_ctrl_limit = le32_to_cpu(resp->intval.value);
+			break;
+		case BATT_CHG_CTRL_LIM_MAX:
+			battmgr->info.charge_ctrl_limit_max =
+				le32_to_cpu(resp->intval.value);
+			battmgr->info.charge_ctrl_limit_max_valid =
+				battmgr->info.charge_ctrl_limit_max != 0;
+			break;
+		case BATT_CHG_CTRL_EN:
+			battmgr->charge_ctrl_en = le32_to_cpu(resp->intval.value) != 0;
+			battmgr->charge_ctrl_en_valid = true;
+			break;
 		case BATT_CHG_CTRL_START_THR:
 			battmgr->info.charge_ctrl_start = le32_to_cpu(resp->intval.value);
 			break;
@@ -1583,6 +1803,24 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 		break;
+	case BATTMGR_BAT_PROPERTY_SET:
+	case BATTMGR_USB_PROPERTY_SET:
+	case BATTMGR_WLS_PROPERTY_SET:
+		if (payload_len != sizeof(resp->intval)) {
+			dev_warn(battmgr->dev,
+				 "invalid payload length for %#x request: %zd\n",
+				 opcode, payload_len);
+			battmgr->error = -ENODATA;
+			goto out_complete;
+		}
+
+		property = le32_to_cpu(resp->intval.property);
+		battmgr->error = le32_to_cpu(resp->intval.result);
+		if (battmgr->error)
+			dev_warn(battmgr->dev,
+				 "failed to set property %#x for opcode %#x: %d\n",
+				 property, opcode, battmgr->error);
+		break;
 	case BATTMGR_REQUEST_NOTIFICATION:
 	case BATTMGR_CHG_CTRL_LIMIT_EN:
 		battmgr->error = 0;
@@ -1595,6 +1833,407 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 out_complete:
 	complete(&battmgr->ack);
 }
+
+static int qcom_battmgr_get_max_state(struct thermal_cooling_device *cdev,
+				      unsigned long *state)
+{
+	struct qcom_battmgr *battmgr = cdev->devdata;
+
+	*state = battmgr->num_thermal_levels;
+	return 0;
+}
+
+static int qcom_battmgr_get_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long *state)
+{
+	struct qcom_battmgr *battmgr = cdev->devdata;
+
+	*state = battmgr->curr_thermal_level;
+	return 0;
+}
+
+static int qcom_battmgr_set_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long state)
+{
+	struct qcom_battmgr *battmgr = cdev->devdata;
+	u32 fcc_ua;
+	int ret;
+
+	if (state > battmgr->num_thermal_levels)
+		return -EINVAL;
+
+	if (battmgr->thermal_fcc_step)
+		fcc_ua = battmgr->info.charge_ctrl_limit_max -
+			 battmgr->thermal_fcc_step * state;
+	else
+		fcc_ua = battmgr->thermal_levels[state];
+
+	ret = qcom_battmgr_set_charge_control_limit(battmgr, fcc_ua);
+	if (!ret) {
+		battmgr->thermal_fcc_ua = fcc_ua;
+		battmgr->curr_thermal_level = state;
+	} else {
+		dev_warn(battmgr->dev, "failed to apply thermal FCC %u: %d\n",
+			 fcc_ua, ret);
+	}
+
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops qcom_battmgr_battery_tcd_ops = {
+	.get_max_state = qcom_battmgr_get_max_state,
+	.get_cur_state = qcom_battmgr_get_cur_state,
+	.set_cur_state = qcom_battmgr_set_cur_state,
+};
+
+static int qcom_battmgr_setup_cooling(struct qcom_battmgr *battmgr)
+{
+	struct device_node *parent, *np;
+	struct thermal_cooling_device *cdev;
+	u32 max_fcc, step, prev, val;
+	int count, len, i, ret;
+
+	if (battmgr->cooling_setup_done)
+		return 0;
+
+	parent = battmgr->dev->parent->of_node;
+	if (!parent) {
+		battmgr->cooling_setup_done = true;
+		return 0;
+	}
+
+	np = of_get_child_by_name(parent, "battery-charger");
+	if (!np)
+		np = of_node_get(parent);
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_get_charge_limit_max(battmgr);
+	max_fcc = battmgr->info.charge_ctrl_limit_max;
+	mutex_unlock(&battmgr->lock);
+	if (ret)
+		goto out;
+
+	count = of_property_count_elems_of_size(np, "qcom,thermal-mitigation",
+						sizeof(u32));
+	if (count > 0) {
+		prev = max_fcc;
+		for (i = 0; i < count; i++) {
+			ret = of_property_read_u32_index(np, "qcom,thermal-mitigation",
+							 i, &val);
+			if (ret)
+				goto out;
+			if (val > prev) {
+				dev_err(battmgr->dev,
+					"thermal mitigation table not descending\n");
+				ret = -EINVAL;
+				goto out;
+			}
+			prev = val;
+		}
+		battmgr->thermal_levels = devm_kcalloc(battmgr->dev, count + 1,
+						       sizeof(*battmgr->thermal_levels),
+						       GFP_KERNEL);
+		if (!battmgr->thermal_levels) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		battmgr->thermal_levels[0] = max_fcc;
+		ret = of_property_read_u32_array(np, "qcom,thermal-mitigation",
+						 &battmgr->thermal_levels[1], count);
+		if (ret)
+			goto out;
+		battmgr->num_thermal_levels = count;
+		battmgr->thermal_fcc_step = 0;
+	} else {
+		ret = of_property_read_u32(np, "qcom,thermal-mitigation-step", &step);
+		if (ret == -EINVAL) {
+			ret = 0;
+			battmgr->cooling_setup_done = true;
+			goto out;
+		}
+		if (ret)
+			goto out;
+		if (step < 500000 || step >= max_fcc) {
+			dev_err(battmgr->dev, "invalid thermal mitigation step %u\n", step);
+			ret = -EINVAL;
+			goto out;
+		}
+		len = max_fcc / step;
+		if (max_fcc - step * len < 500000)
+			len--;
+		if (len <= 0) {
+			ret = -EINVAL;
+			goto out;
+		}
+		battmgr->num_thermal_levels = len;
+		battmgr->thermal_fcc_step = step;
+	}
+
+	battmgr->thermal_fcc_ua = max_fcc;
+	battmgr->curr_thermal_level = 0;
+
+	cdev = devm_thermal_of_child_cooling_device_register(battmgr->dev, np,
+							     "qcom-battmgr-bat", battmgr,
+							     &qcom_battmgr_battery_tcd_ops);
+	if (IS_ERR(cdev)) {
+		ret = PTR_ERR(cdev);
+		dev_warn(battmgr->dev, "failed to register thermal cooling device: %d\n", ret);
+		goto out;
+	}
+	battmgr->cooling_dev = cdev;
+	battmgr->cooling_setup_done = true;
+
+out:
+	of_node_put(np);
+	return ret;
+}
+
+static struct class *qcom_battery_class;
+static struct qcom_battmgr *qcom_battery_battmgr;
+
+static ssize_t restrict_cur_show(const struct class *class,
+				 const struct class_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = qcom_battery_battmgr;
+
+	return sysfs_emit(buf, "%u\n", battmgr ? battmgr->restrict_fcc_ua : 0);
+}
+
+static ssize_t restrict_cur_store(const struct class *class,
+				  const struct class_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = qcom_battery_battmgr;
+	u32 fcc_ua, prev;
+	int ret;
+
+	if (!battmgr)
+		return -ENODEV;
+	if (kstrtou32(buf, 0, &fcc_ua))
+		return -EINVAL;
+	if (battmgr->thermal_fcc_ua && fcc_ua > battmgr->thermal_fcc_ua)
+		return -EINVAL;
+
+	prev = battmgr->restrict_fcc_ua;
+	battmgr->restrict_fcc_ua = fcc_ua;
+	if (battmgr->restrict_chg_en) {
+		ret = qcom_battmgr_set_charge_control_limit(battmgr, fcc_ua);
+		if (ret) {
+			battmgr->restrict_fcc_ua = prev;
+			return ret;
+		}
+	}
+	return count;
+}
+static CLASS_ATTR_RW(restrict_cur);
+
+static ssize_t restrict_chg_show(const struct class *class,
+				 const struct class_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = qcom_battery_battmgr;
+
+	return sysfs_emit(buf, "%d\n", battmgr ? battmgr->restrict_chg_en : 0);
+}
+
+static ssize_t restrict_chg_store(const struct class *class,
+				  const struct class_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = qcom_battery_battmgr;
+	u32 fcc_ua;
+	bool val;
+	int ret;
+
+	if (!battmgr)
+		return -ENODEV;
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	fcc_ua = val ? battmgr->restrict_fcc_ua :
+		(battmgr->thermal_fcc_ua ? battmgr->thermal_fcc_ua :
+					   battmgr->info.charge_ctrl_limit_max);
+	ret = qcom_battmgr_set_charge_control_limit(battmgr, fcc_ua);
+	if (ret)
+		return ret;
+	battmgr->restrict_chg_en = val;
+	return count;
+}
+static CLASS_ATTR_RW(restrict_chg);
+
+static ssize_t charge_control_en_show(const struct class *class,
+				      const struct class_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = qcom_battery_battmgr;
+	int ret;
+
+	if (!battmgr)
+		return -ENODEV;
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_get_charge_ctrl_en(battmgr);
+	mutex_unlock(&battmgr->lock);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%d\n", battmgr->charge_ctrl_en);
+}
+
+static ssize_t charge_control_en_store(const struct class *class,
+				       const struct class_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = qcom_battery_battmgr;
+	bool val;
+	int ret;
+
+	if (!battmgr)
+		return -ENODEV;
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+	ret = qcom_battmgr_set_charge_ctrl_en(battmgr, val);
+	if (ret)
+		return ret;
+	return count;
+}
+static CLASS_ATTR_RW(charge_control_en);
+
+static ssize_t moisture_detection_status_show(const struct class *class,
+					      const struct class_attribute *attr,
+					      char *buf)
+{
+	return sysfs_emit(buf, "0\n");
+}
+static CLASS_ATTR_RO(moisture_detection_status);
+
+static ssize_t moisture_detection_en_show(const struct class *class,
+					  const struct class_attribute *attr,
+					  char *buf)
+{
+	return sysfs_emit(buf, "0\n");
+}
+
+static ssize_t moisture_detection_en_store(const struct class *class,
+					   const struct class_attribute *attr,
+					   const char *buf, size_t count)
+{
+	bool val;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+	return count;
+}
+static CLASS_ATTR_RW(moisture_detection_en);
+
+static void qcom_battmgr_compat_release(void *data)
+{
+	if (qcom_battery_class) {
+		class_destroy(qcom_battery_class);
+		qcom_battery_class = NULL;
+	}
+	qcom_battery_battmgr = NULL;
+}
+
+static int qcom_battmgr_register_compat(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	qcom_battery_battmgr = battmgr;
+	qcom_battery_class = class_create("qcom-battery");
+	if (IS_ERR(qcom_battery_class)) {
+		ret = PTR_ERR(qcom_battery_class);
+		qcom_battery_class = NULL;
+		qcom_battery_battmgr = NULL;
+		return ret;
+	}
+
+	ret = class_create_file(qcom_battery_class, &class_attr_restrict_cur);
+	if (ret)
+		goto err;
+	ret = class_create_file(qcom_battery_class, &class_attr_restrict_chg);
+	if (ret)
+		goto err;
+	ret = class_create_file(qcom_battery_class, &class_attr_charge_control_en);
+	if (ret)
+		goto err;
+	ret = class_create_file(qcom_battery_class, &class_attr_moisture_detection_status);
+	if (ret)
+		goto err;
+	ret = class_create_file(qcom_battery_class, &class_attr_moisture_detection_en);
+	if (ret)
+		goto err;
+
+	ret = devm_add_action_or_reset(battmgr->dev, qcom_battmgr_compat_release, NULL);
+	if (ret)
+		goto err;
+
+	return 0;
+
+err:
+	if (qcom_battery_class)
+		class_destroy(qcom_battery_class);
+	qcom_battery_class = NULL;
+	qcom_battery_battmgr = NULL;
+	return ret;
+}
+
+static ssize_t charge_done_status_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+
+	if (!battmgr)
+		return -ENODEV;
+	return sysfs_emit(buf, "%d\n",
+			  battmgr->status.status == POWER_SUPPLY_STATUS_FULL);
+}
+static DEVICE_ATTR_RO(charge_done_status);
+
+static ssize_t capacity_level_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+	unsigned int pct;
+
+	if (!battmgr)
+		return -ENODEV;
+	pct = battmgr->status.percent;
+	if (pct == (unsigned int)-1)
+		return sysfs_emit(buf, "Unknown\n");
+	if (battmgr->status.status == POWER_SUPPLY_STATUS_FULL || pct >= 100)
+		return sysfs_emit(buf, "Full\n");
+	if (pct >= 80)
+		return sysfs_emit(buf, "High\n");
+	if (pct >= 20)
+		return sysfs_emit(buf, "Normal\n");
+	if (pct >= 5)
+		return sysfs_emit(buf, "Low\n");
+	return sysfs_emit(buf, "Critical\n");
+}
+static DEVICE_ATTR_RO(capacity_level);
+
+static struct attribute *qcom_battmgr_bat_extra_attrs[] = {
+	&dev_attr_charge_done_status.attr,
+	&dev_attr_capacity_level.attr,
+	NULL,
+};
+static const struct attribute_group qcom_battmgr_bat_extra_group = {
+	.attrs = qcom_battmgr_bat_extra_attrs,
+};
+
+static ssize_t moisture_detected_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "0\n");
+}
+static DEVICE_ATTR_RO(moisture_detected);
+
+static struct attribute *qcom_battmgr_usb_extra_attrs[] = {
+	&dev_attr_moisture_detected.attr,
+	NULL,
+};
+static const struct attribute_group qcom_battmgr_usb_extra_group = {
+	.attrs = qcom_battmgr_usb_extra_attrs,
+};
 
 static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 {
@@ -1622,8 +2261,29 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	int ret;
 
 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
-	if (ret)
+	if (ret) {
 		dev_err(battmgr->dev, "failed to request power notifications\n");
+		return;
+	}
+
+	ret = qcom_battmgr_setup_cooling(battmgr);
+	if (ret)
+		dev_warn(battmgr->dev, "thermal cooling setup failed: %d\n", ret);
+
+	if (battmgr->usb_icl_set) {
+		ret = qcom_battmgr_usb_set_input_current_limit(battmgr,
+							       battmgr->usb_icl_ua);
+		if (ret)
+			dev_warn(battmgr->dev, "failed to restore USB ICL %u: %d\n",
+				 battmgr->usb_icl_ua, ret);
+	}
+	if (battmgr->fcc_limit_set) {
+		ret = qcom_battmgr_set_charge_control_limit(battmgr,
+							    battmgr->fcc_limit_ua);
+		if (ret)
+			dev_warn(battmgr->dev, "failed to restore FCC %u: %d\n",
+				 battmgr->fcc_limit_ua, ret);
+	}
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
@@ -1667,6 +2327,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		return -ENOMEM;
 
 	battmgr->dev = dev;
+	battmgr->restrict_fcc_ua = 1000000;
 
 	psy_cfg.drv_data = battmgr;
 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
@@ -1737,6 +2398,18 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	}
+
+	ret = devm_device_add_group(&battmgr->bat_psy->dev,
+				    &qcom_battmgr_bat_extra_group);
+	if (ret)
+		dev_warn(dev, "failed to add battery compat attributes: %d\n", ret);
+	ret = devm_device_add_group(&battmgr->usb_psy->dev,
+				    &qcom_battmgr_usb_extra_group);
+	if (ret)
+		dev_warn(dev, "failed to add USB compat attributes: %d\n", ret);
+	ret = qcom_battmgr_register_compat(battmgr);
+	if (ret)
+		dev_warn(dev, "failed to register qcom-battery compat class: %d\n", ret);
 
 	ret = devm_work_autocancel(dev, &battmgr->enable_work,
 				   qcom_battmgr_enable_worker);

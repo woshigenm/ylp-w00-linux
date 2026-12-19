@@ -1134,10 +1134,15 @@ static int __init xbc_parse_tree(void)
 	} while (!ret);
 
 	if (!ret) {
+		char *first_nul = p;
+
 		while (p < xbc_data + xbc_data_size - 1 && *p == '\0')
 			p++;
 		if (p < xbc_data + xbc_data_size - 1)
-			ret = xbc_parse_error("Unexpected data after null character", p);
+			pr_warn("bootconfig: ignoring %ld trailing bytes after null at %d (first null at %d)\n",
+				(long)(xbc_data + xbc_data_size - 1 - p),
+				(int)(p - xbc_data),
+				(int)(first_nul - xbc_data));
 	}
 
 	return ret;

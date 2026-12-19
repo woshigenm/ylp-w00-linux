@@ -108,6 +108,31 @@ static struct arm_smmu_domain *to_smmu_domain(struct iommu_domain *dom)
 	return container_of(dom, struct arm_smmu_domain, domain);
 }
 
+int arm_smmu_get_context_bank_nr(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+
+	if (!smmu_domain->smmu)
+		return -EINVAL;
+
+	return smmu_domain->cfg.cbndx;
+}
+EXPORT_SYMBOL_GPL(arm_smmu_get_context_bank_nr);
+
+int arm_smmu_get_asid_nr(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+
+	if (!smmu_domain->smmu)
+		return -EINVAL;
+
+	if (smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
+		return smmu_domain->cfg.asid;
+
+	return smmu_domain->cfg.vmid;
+}
+EXPORT_SYMBOL_GPL(arm_smmu_get_asid_nr);
+
 static struct platform_driver arm_smmu_driver;
 static const struct iommu_ops arm_smmu_ops;
 

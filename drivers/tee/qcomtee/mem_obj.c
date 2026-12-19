@@ -5,6 +5,8 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/dma-buf.h>
+#include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/mm.h>
 
@@ -35,6 +37,11 @@
 struct qcomtee_mem_object {
 	struct qcomtee_object object;
 	struct tee_shm *shm;
+	struct dma_buf *dma_buf;
+	struct dma_buf_attachment *buf_attach;
+	struct sg_table *sgt;
+	u64 shm_bridge_handle;
+	bool shm_bridge_created;
 	/* QTEE requires these felids to be page aligned. */
 	phys_addr_t paddr; /* Physical address of range. */
 	size_t size; /* Size of the range. */
@@ -64,8 +71,23 @@ static void qcomtee_mem_object_release(struct qcomtee_object *object)
 {
 	struct qcomtee_mem_object *mem_object = to_qcomtee_mem_object(object);
 
-	/* Matching get is in qcomtee_memobj_param_to_object(). */
-	tee_shm_put(mem_object->shm);
+	if (mem_object->shm) {
+		/* Matching get is in qcomtee_memobj_param_to_object(). */
+		tee_shm_put(mem_object->shm);
+	} else if (mem_object->dma_buf) {
+		if (mem_object->shm_bridge_created) {
+			qcom_tzmem_shm_bridge_delete(mem_object->shm_bridge_handle);
+			mem_object->shm_bridge_created = false;
+		}
+		if (mem_object->sgt)
+			dma_buf_unmap_attachment_unlocked(mem_object->buf_attach,
+							 mem_object->sgt,
+							 DMA_BIDIRECTIONAL);
+		if (mem_object->buf_attach)
+			dma_buf_detach(mem_object->dma_buf,
+				       mem_object->buf_attach);
+		dma_buf_put(mem_object->dma_buf);
+	}
 	kfree(mem_object);
 }
 
@@ -73,6 +95,49 @@ static struct qcomtee_object_operations qcomtee_mem_object_ops = {
 	.release = qcomtee_mem_object_release,
 	.dispatch = qcomtee_mem_object_dispatch,
 };
+
+/**
+ * qcomtee_mem_object_from_dma_buf() - Create a memory object for a dma-buf.
+ * @dma_buf: dma-buf reference owned by the caller.
+ *
+ * Return: The new object or %NULL on failure.
+ */
+struct qcomtee_object *qcomtee_mem_object_from_dma_buf(struct dma_buf *dma_buf)
+{
+	struct qcomtee_mem_object *mem_object;
+	int err;
+
+	mem_object = kzalloc_obj(*mem_object);
+	if (!mem_object) {
+		dma_buf_put(dma_buf);
+		return NULL;
+	}
+
+	err = qcomtee_object_user_init(&mem_object->object,
+				       QCOMTEE_OBJECT_TYPE_CB,
+				       &qcomtee_mem_object_ops,
+				       "dma-buf-%p", dma_buf);
+	if (err) {
+		kfree(mem_object);
+		dma_buf_put(dma_buf);
+		return NULL;
+	}
+
+	mem_object->dma_buf = dma_buf;
+
+	return &mem_object->object;
+}
+
+struct dma_buf *qcomtee_mem_object_dma_buf(struct qcomtee_object *object)
+{
+	struct qcomtee_mem_object *mem_object;
+
+	if (!is_qcomtee_memobj_object(object))
+		return NULL;
+
+	mem_object = to_qcomtee_mem_object(object);
+	return mem_object->dma_buf;
+}
 
 /**
  * qcomtee_memobj_param_to_object() - OBJREF parameter to &struct qcomtee_object.
@@ -156,6 +221,74 @@ int qcomtee_mem_object_map(struct qcomtee_object *object,
 {
 	struct qcomtee_mem_object *mem_object = to_qcomtee_mem_object(object);
 
+	if (qcomtee_debug_io)
+		pr_err("mem_map obj=%s dma_buf=%px shm=%px\n",
+		       qcomtee_object_name(object), mem_object->dma_buf,
+		       mem_object->shm);
+
+	if (mem_object->dma_buf && !mem_object->sgt) {
+		struct sg_table *sgt;
+		int err;
+
+		if (!qcomtee_dev)
+			return -ENODEV;
+
+		mem_object->buf_attach = dma_buf_attach(mem_object->dma_buf,
+							qcomtee_dev);
+		if (IS_ERR(mem_object->buf_attach)) {
+			err = PTR_ERR(mem_object->buf_attach);
+			if (qcomtee_debug_io)
+				pr_err("mem_map attach failed err=%d\n", err);
+			mem_object->buf_attach = NULL;
+			return err;
+		}
+
+		sgt = dma_buf_map_attachment_unlocked(mem_object->buf_attach,
+						      DMA_BIDIRECTIONAL);
+		if (IS_ERR(sgt)) {
+			err = PTR_ERR(sgt);
+			if (qcomtee_debug_io)
+				pr_err("mem_map map_attachment failed err=%d\n",
+				       err);
+			dma_buf_detach(mem_object->dma_buf,
+				       mem_object->buf_attach);
+			mem_object->buf_attach = NULL;
+			return err;
+		}
+
+		if (qcomtee_debug_io)
+			pr_err("mem_map sgt nents=%u sgl_len=%u\n",
+			       sgt->nents, sgt->sgl->length);
+
+		if (sgt->nents != 1) {
+			dma_buf_unmap_attachment_unlocked(mem_object->buf_attach,
+							  sgt,
+							  DMA_BIDIRECTIONAL);
+			dma_buf_detach(mem_object->dma_buf,
+				       mem_object->buf_attach);
+			mem_object->buf_attach = NULL;
+			return -EINVAL;
+		}
+
+		mem_object->sgt = sgt;
+		mem_object->paddr = sg_dma_address(sgt->sgl);
+		mem_object->size = sg_dma_len(sgt->sgl);
+	}
+
+	if (mem_object->dma_buf && !mem_object->shm_bridge_created) {
+		int err;
+
+		err = qcom_tzmem_shm_bridge_create(mem_object->paddr,
+						   mem_object->size,
+						   &mem_object->shm_bridge_handle);
+		if (err) {
+			pr_err("SHM Bridge create failed paddr=0x%llx size=%zu ret=%d\n",
+			       (u64)mem_object->paddr, mem_object->size, err);
+			return err;
+		}
+		mem_object->shm_bridge_created = true;
+	}
+
 	/* Reuses the memory object as a mapping object by re-sharing it. */
 	qcomtee_object_get(&mem_object->object);
 
@@ -163,6 +296,10 @@ int qcomtee_mem_object_map(struct qcomtee_object *object,
 	*mem_paddr = mem_object->paddr;
 	*mem_size = mem_object->size;
 	*perms = QCOM_SCM_PERM_RW;
+
+	if (qcomtee_debug_io)
+		pr_err("mem_map done paddr=0x%llx size=%zu perms=%u\n",
+		       (u64)*mem_paddr, *mem_size, *perms);
 
 	return 0;
 }

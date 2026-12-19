@@ -632,48 +632,69 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
 		alt_port->tbt_alt.active = 1;
 
 		alt_port->typec_mux = fwnode_typec_mux_get(fwnode);
-		if (IS_ERR(alt_port->typec_mux)) {
+		if (IS_ERR(alt_port->typec_mux) &&
+		    PTR_ERR(alt_port->typec_mux) == -EPROBE_DEFER) {
+			dev_dbg(dev, "mode-switch not ready for port: %d, running without it\n",
+				port);
+			alt_port->typec_mux = NULL;
+		} else if (IS_ERR(alt_port->typec_mux)) {
 			fwnode_handle_put(fwnode);
 			return dev_err_probe(dev, PTR_ERR(alt_port->typec_mux),
 					     "failed to acquire mode-switch for port: %d\n",
 					     port);
 		}
 
-		ret = devm_add_action_or_reset(dev, pmic_glink_altmode_put_mux,
-					       alt_port->typec_mux);
-		if (ret) {
-			fwnode_handle_put(fwnode);
-			return ret;
+		if (alt_port->typec_mux) {
+			ret = devm_add_action_or_reset(dev, pmic_glink_altmode_put_mux,
+						       alt_port->typec_mux);
+			if (ret) {
+				fwnode_handle_put(fwnode);
+				return ret;
+			}
 		}
 
 		alt_port->typec_retimer = fwnode_typec_retimer_get(fwnode);
-		if (IS_ERR(alt_port->typec_retimer)) {
+		if (IS_ERR(alt_port->typec_retimer) &&
+		    PTR_ERR(alt_port->typec_retimer) == -EPROBE_DEFER) {
+			dev_dbg(dev, "retimer-switch not ready for port: %d, running without it\n",
+				port);
+			alt_port->typec_retimer = NULL;
+		} else if (IS_ERR(alt_port->typec_retimer)) {
 			fwnode_handle_put(fwnode);
 			return dev_err_probe(dev, PTR_ERR(alt_port->typec_retimer),
 					     "failed to acquire retimer-switch for port: %d\n",
 					     port);
 		}
 
-		ret = devm_add_action_or_reset(dev, pmic_glink_altmode_put_retimer,
-					       alt_port->typec_retimer);
-		if (ret) {
-			fwnode_handle_put(fwnode);
-			return ret;
+		if (alt_port->typec_retimer) {
+			ret = devm_add_action_or_reset(dev, pmic_glink_altmode_put_retimer,
+						       alt_port->typec_retimer);
+			if (ret) {
+				fwnode_handle_put(fwnode);
+				return ret;
+			}
 		}
 
 		alt_port->typec_switch = fwnode_typec_switch_get(fwnode);
-		if (IS_ERR(alt_port->typec_switch)) {
+		if (IS_ERR(alt_port->typec_switch) &&
+		    PTR_ERR(alt_port->typec_switch) == -EPROBE_DEFER) {
+			dev_dbg(dev, "orientation-switch not ready for port: %d, running without it\n",
+				port);
+			alt_port->typec_switch = NULL;
+		} else if (IS_ERR(alt_port->typec_switch)) {
 			fwnode_handle_put(fwnode);
 			return dev_err_probe(dev, PTR_ERR(alt_port->typec_switch),
 					     "failed to acquire orientation-switch for port: %d\n",
 					     port);
 		}
 
-		ret = devm_add_action_or_reset(dev, pmic_glink_altmode_put_switch,
-					       alt_port->typec_switch);
-		if (ret) {
-			fwnode_handle_put(fwnode);
-			return ret;
+		if (alt_port->typec_switch) {
+			ret = devm_add_action_or_reset(dev, pmic_glink_altmode_put_switch,
+						       alt_port->typec_switch);
+			if (ret) {
+				fwnode_handle_put(fwnode);
+				return ret;
+			}
 		}
 	}
 
