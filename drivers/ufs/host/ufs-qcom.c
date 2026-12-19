@@ -1470,6 +1470,9 @@ static void ufs_qcom_set_caps(struct ufs_hba *hba)
 	hba->caps |= UFSHCD_CAP_WB_EN;
 	hba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
 	hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
+	/* Park sooner through the verified YLP H8 path instead of generic AHIT. */
+	if (of_machine_is_compatible("honor,ylp-w00") && hba->host)
+		hba->host->rpm_autosuspend_delay = 250;
 
 	if (host->hw_ver.major >= 0x7)
 		hba->caps |= UFSHCD_CAP_TX_EQUALIZATION;

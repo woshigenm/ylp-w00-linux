@@ -22,6 +22,9 @@ struct pmic_glink_hdr {
 };
 
 int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len);
+u32 pmic_glink_session(struct pmic_glink_client *client);
+int pmic_glink_send_session(struct pmic_glink_client *client, u32 session,
+			    const void *data, size_t len);
 
 struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
 						       unsigned int id,

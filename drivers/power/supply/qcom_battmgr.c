@@ -5,6 +5,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #include <linux/auxiliary_bus.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/devm-helpers.h>
 #include <linux/module.h>
@@ -16,12 +17,98 @@
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
+#include <linux/spinlock.h>
 #include <linux/thermal.h>
+#include <linux/timekeeping.h>
+#include <linux/workqueue.h>
 #include <linux/math.h>
 #include <linux/units.h>
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
+
+/* Honor YLP-W00 SoCCP OEM link and stock adsp_charge sync. */
+#define YLP_OEM_OWNER		0x800e
+#define YLP_OEM_GET		0x10000
+#define YLP_OEM_SET		0x10001
+#define YLP_OEM_NOTIFY		0x10002
+#define YLP_OEM_EVENT_AP_UP	0x4e
+#define YLP_OEM_EVENT_MODULE_UP	0x4f
+#define YLP_OEM_EVENT_HISTORY	32
+
+static bool ylp_soccp_observe = true;
+module_param_named(soccp_observe, ylp_soccp_observe, bool, 0444);
+MODULE_PARM_DESC(soccp_observe, "Enable YLP-W00 SoCCP OEM link observation and handshake");
+
+static bool ylp_soccp_link_up = true;
+module_param_named(soccp_link_up, ylp_soccp_link_up, bool, 0444);
+MODULE_PARM_DESC(soccp_link_up, "Announce AP OEM GLINK availability on YLP-W00");
+
+static bool ylp_soccp_charge_sync = true;
+module_param_named(soccp_charge_sync, ylp_soccp_charge_sync, bool, 0444);
+MODULE_PARM_DESC(soccp_charge_sync, "Run stock YLP-W00 OEM charger/DC sync and module-up handshake");
+
+static bool ylp_thermal_guard = true;
+module_param_named(ylp_thermal_guard, ylp_thermal_guard, bool, 0444);
+MODULE_PARM_DESC(ylp_thermal_guard, "Limit YLP-W00 charging FCC when the battery runs hot");
+
+/* Battery TEMP is reported in tenths of a degree Celsius. */
+#define YLP_GUARD_TEMP_STEP	450	/* 45.0 C: first FCC step down */
+#define YLP_GUARD_TEMP_HALF	500	/* 50.0 C: half FCC */
+#define YLP_GUARD_TEMP_MAX	550	/* 55.0 C: minimum FCC */
+#define YLP_GUARD_HYST		30	/* 3.0 C recovery hysteresis */
+#define YLP_GUARD_POLL_MS	5000
+
+struct qcom_battmgr_oem_notify {
+	struct pmic_glink_hdr hdr;
+	__le32 event;
+	__le32 data[128];
+};
+
+struct qcom_battmgr_oem_set_request {
+	struct pmic_glink_hdr hdr;
+	__le32 property;
+	__le32 data[128];
+	__le32 size;
+};
+
+struct qcom_battmgr_oem_set_reply {
+	struct pmic_glink_hdr hdr;
+	__le32 status;
+};
+
+static_assert(sizeof(struct qcom_battmgr_oem_notify) == 528);
+static_assert(sizeof(struct qcom_battmgr_oem_set_request) == 532);
+static_assert(sizeof(struct qcom_battmgr_oem_set_reply) == 16);
+
+struct qcom_battmgr_oem_sync_item {
+	u32 property;
+	u32 value;
+};
+
+/*
+ * Stock adsp_charge.ko sync sequence over OEM_SET (0x10001): Buck defaults
+ * from charger_glink_sync_work (with stock DTS honor,otg-type=1), followed
+ * by SC/HSC direct-charge sysfs defaults.  Sending the SC/HSC enable_charger
+ * property (0x300 / 0x380) last in each group lets SoCCP's icm_core
+ * re-evaluate direct charging with its sub-enables and ichg_ratio=100 set.
+ */
+static const struct qcom_battmgr_oem_sync_item ylp_charge_sync_items[] = {
+	{ 0x200, 1 },
+	{ 0x601, 0 },
+	{ 0x100, 0 },
+	{ 0x101, 1 },
+	{ 0x103, 2300 },
+	{ 0x009, 0 },
+	{ 0x301, 1 },
+	{ 0x302, 1 },
+	{ 0x30c, 100 },
+	{ 0x300, 1 },
+	{ 0x381, 1 },
+	{ 0x382, 1 },
+	{ 0x385, 100 },
+	{ 0x380, 1 },
+};
 
 enum qcom_battmgr_variant {
 	QCOM_BATTMGR_SC8280XP,
@@ -357,6 +444,39 @@ struct qcom_battmgr {
 	bool fcc_limit_set;
 	bool charge_ctrl_en;
 	bool charge_ctrl_en_valid;
+
+	/* YLP-W00 SoCCP OEM GLINK handshake; inactive on other boards. */
+	struct pmic_glink_client *oem_client;
+	struct mutex oem_transaction;
+	spinlock_t oem_lock;
+	struct completion oem_ack;
+	struct delayed_work oem_announce;
+	bool oem_enabled;
+	bool oem_up;
+	bool oem_faulted;
+	bool oem_attempted;
+	bool oem_pending;
+	bool oem_sync_enabled;
+	u32 oem_attempts;
+	u32 oem_transitions;
+	u32 oem_opcode;
+	u32 oem_property;
+	int oem_error;
+	int oem_ap_rc;
+	int oem_sync_rc;
+	int oem_module_up_rc;
+	u32 oem_sync_done;
+	u32 oem_sync_failed_prop;
+	u32 oem_event_count;
+	struct {
+		u64 ns;
+		u32 id;
+	} oem_events[YLP_OEM_EVENT_HISTORY];
+
+	/* YLP-W00 software battery temperature guard; inactive elsewhere. */
+	bool ylp_guard_enabled;
+	struct delayed_work thermal_work;
+	int thermal_guard_state;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -1886,6 +2006,90 @@ static const struct thermal_cooling_device_ops qcom_battmgr_battery_tcd_ops = {
 	.set_cur_state = qcom_battmgr_set_cur_state,
 };
 
+/*
+ * Conservative battery temperature guard used only on YLP-W00 until the
+ * charger/USB thermal sensors are wired to the standard thermal zones.
+ * States: 0 = full FCC, 1 = max FCC - one step, half = max/2, max = minimum.
+ */
+static int qcom_battmgr_ylp_guard_target(int temp, int cur, int max)
+{
+	int half;
+
+	if (max <= 0)
+		return 0;
+	if (cur < 0 || cur > max)
+		cur = 0;
+	half = max / 2;
+	if (half < 1)
+		half = 1;
+	if (half > max)
+		half = max;
+
+	if (temp >= YLP_GUARD_TEMP_MAX)
+		return max;
+	if (temp >= YLP_GUARD_TEMP_HALF) {
+		if (cur == max && temp >= YLP_GUARD_TEMP_MAX - YLP_GUARD_HYST)
+			return max;
+		return half;
+	}
+	if (temp >= YLP_GUARD_TEMP_STEP) {
+		if (cur > 1 && temp >= YLP_GUARD_TEMP_HALF - 2 * YLP_GUARD_HYST)
+			return cur;
+		return 1;
+	}
+	if (temp <= YLP_GUARD_TEMP_STEP - YLP_GUARD_HYST)
+		return 0;
+	if (temp <= YLP_GUARD_TEMP_HALF - YLP_GUARD_HYST)
+		return cur > 1 ? 1 : cur;
+	return cur;
+}
+
+static void qcom_battmgr_thermal_work(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr,
+						    thermal_work);
+	unsigned int temp;
+	int ret, target, max;
+
+	if (!battmgr->service_up || !battmgr->ylp_guard_enabled ||
+	    !battmgr->cooling_dev)
+		goto reschedule;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr,
+					    BATTMGR_BAT_PROPERTY_GET,
+					    BATT_TEMP, 0);
+	temp = ret ? 0 : battmgr->status.temperature;
+	mutex_unlock(&battmgr->lock);
+	if (ret) {
+		dev_warn_ratelimited(battmgr->dev,
+				     "YLP thermal guard temp read failed: %d\n",
+				     ret);
+		goto reschedule;
+	}
+
+	max = battmgr->num_thermal_levels;
+	target = qcom_battmgr_ylp_guard_target((int)temp,
+					       battmgr->thermal_guard_state,
+					       max);
+	if (target != battmgr->thermal_guard_state) {
+		ret = qcom_battmgr_set_cur_state(battmgr->cooling_dev, target);
+		if (!ret) {
+			battmgr->thermal_guard_state = target;
+			dev_info(battmgr->dev,
+				 "YLP battery guard temp=%u.%uC state=%d/%d fcc=%u\n",
+				 temp / 10, temp % 10, target, max,
+				 battmgr->thermal_fcc_ua);
+		}
+	}
+
+reschedule:
+	if (battmgr->service_up && battmgr->ylp_guard_enabled)
+		mod_delayed_work(system_freezable_wq, &battmgr->thermal_work,
+				 msecs_to_jiffies(YLP_GUARD_POLL_MS));
+}
+
 static int qcom_battmgr_setup_cooling(struct qcom_battmgr *battmgr)
 {
 	struct device_node *parent, *np;
@@ -2235,6 +2439,346 @@ static const struct attribute_group qcom_battmgr_usb_extra_group = {
 	.attrs = qcom_battmgr_usb_extra_attrs,
 };
 
+static void qcom_battmgr_oem_receive(const void *data, size_t len, void *priv)
+{
+	struct qcom_battmgr *battmgr = priv;
+	const struct pmic_glink_hdr *hdr = data;
+	const __le32 *event = (const __le32 *)(hdr + 1);
+	unsigned long flags;
+	u32 id, slot;
+	int error = 0;
+
+	if (len < sizeof(*hdr))
+		return;
+
+	if (le32_to_cpu(hdr->type) == PMIC_GLINK_NOTIFY) {
+		if (len != sizeof(struct qcom_battmgr_oem_notify) ||
+		    le32_to_cpu(hdr->owner) != YLP_OEM_OWNER ||
+		    le32_to_cpu(hdr->opcode) != YLP_OEM_NOTIFY)
+			return;
+
+		id = le32_to_cpu(*event);
+		if (id >= 0x10d)
+			return;
+
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		if (battmgr->oem_up) {
+			slot = battmgr->oem_event_count % YLP_OEM_EVENT_HISTORY;
+			battmgr->oem_events[slot].ns = ktime_get_boottime_ns();
+			battmgr->oem_events[slot].id = id;
+			battmgr->oem_event_count++;
+		}
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return;
+	}
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (!battmgr->oem_pending ||
+	    le32_to_cpu(hdr->owner) != YLP_OEM_OWNER)
+		goto out;
+
+	if (le32_to_cpu(hdr->type) != PMIC_GLINK_REQ_RESP ||
+	    le32_to_cpu(hdr->opcode) != battmgr->oem_opcode) {
+		error = -EPROTO;
+	} else if (battmgr->oem_opcode == YLP_OEM_SET) {
+		const struct qcom_battmgr_oem_set_reply *r = data;
+
+		if (len != sizeof(*r))
+			error = -EPROTO;
+		else if (le32_to_cpu(r->status))
+			error = -EREMOTEIO;
+	} else {
+		error = -EPROTO;
+	}
+
+	if (error == -EPROTO)
+		battmgr->oem_faulted = true;
+	battmgr->oem_error = error;
+	battmgr->oem_pending = false;
+	complete(&battmgr->oem_ack);
+out:
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+}
+
+static int qcom_battmgr_oem_send_notify(struct qcom_battmgr *battmgr, u32 session,
+					u32 event)
+{
+	struct qcom_battmgr_oem_notify frame = {
+		.hdr.owner = cpu_to_le32(YLP_OEM_OWNER),
+		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+		.hdr.opcode = cpu_to_le32(YLP_OEM_NOTIFY),
+		.event = cpu_to_le32(event),
+	};
+	int ret, i;
+
+	for (i = 0; i < 3; i++) {
+		ret = pmic_glink_send_session(battmgr->oem_client, session,
+					      &frame, sizeof(frame));
+		if (ret != -EBUSY && ret != -EAGAIN)
+			break;
+		msleep(20);
+	}
+
+	return ret;
+}
+
+static int qcom_battmgr_oem_set_u32(struct qcom_battmgr *battmgr, u32 session,
+				    u32 property, u32 value)
+{
+	struct qcom_battmgr_oem_set_request req = {
+		.hdr.owner = cpu_to_le32(YLP_OEM_OWNER),
+		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+		.hdr.opcode = cpu_to_le32(YLP_OEM_SET),
+		.property = cpu_to_le32(property),
+		.data = { [0] = cpu_to_le32(value) },
+		.size = cpu_to_le32(sizeof(__le32)),
+	};
+	unsigned long flags;
+	int ret, i;
+
+	guard(mutex)(&battmgr->oem_transaction);
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (!battmgr->oem_up || battmgr->oem_faulted) {
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return -ENOTCONN;
+	}
+	reinit_completion(&battmgr->oem_ack);
+	battmgr->oem_opcode = YLP_OEM_SET;
+	battmgr->oem_property = property;
+	battmgr->oem_error = -EINPROGRESS;
+	battmgr->oem_pending = true;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	ret = -EBUSY;
+	for (i = 0; i < 3; i++) {
+		ret = pmic_glink_send_session(battmgr->oem_client, session,
+					      &req, sizeof(req));
+		if (ret != -EBUSY && ret != -EAGAIN)
+			break;
+		msleep(20);
+	}
+	if (ret) {
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		battmgr->oem_pending = false;
+		if (ret != -ENOTCONN)
+			battmgr->oem_faulted = true;
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return ret;
+	}
+
+	if (!wait_for_completion_timeout(&battmgr->oem_ack, HZ))
+		ret = -ETIMEDOUT;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (ret) {
+		battmgr->oem_pending = false;
+		battmgr->oem_faulted = true;
+	} else {
+		ret = battmgr->oem_error;
+		if (!ret && !battmgr->oem_up)
+			ret = -ENOTCONN;
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	return ret;
+}
+
+static void qcom_battmgr_oem_announce(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr,
+						    oem_announce);
+	unsigned long flags;
+	bool do_sync;
+	u32 session;
+	size_t i;
+	int ret;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (!battmgr->oem_enabled || !battmgr->oem_up ||
+	    battmgr->oem_attempted || battmgr->oem_faulted) {
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return;
+	}
+	session = pmic_glink_session(battmgr->oem_client);
+	do_sync = battmgr->oem_sync_enabled;
+	battmgr->oem_attempted = true;
+	battmgr->oem_attempts++;
+	battmgr->oem_ap_rc = -EINPROGRESS;
+	battmgr->oem_sync_done = 0;
+	battmgr->oem_sync_failed_prop = 0;
+	battmgr->oem_sync_rc = do_sync ? -EINPROGRESS : 0;
+	battmgr->oem_module_up_rc = do_sync ? -EINPROGRESS : 0;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	ret = qcom_battmgr_oem_send_notify(battmgr, session, YLP_OEM_EVENT_AP_UP);
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (!battmgr->oem_up) {
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return;
+	}
+	battmgr->oem_ap_rc = ret;
+	if (ret || !do_sync) {
+		if (do_sync) {
+			battmgr->oem_sync_rc = -ECANCELED;
+			battmgr->oem_module_up_rc = -ECANCELED;
+		}
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return;
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	for (i = 0; i < ARRAY_SIZE(ylp_charge_sync_items); i++) {
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		if (!battmgr->oem_enabled || !battmgr->oem_up ||
+		    battmgr->oem_faulted) {
+			if (battmgr->oem_up) {
+				battmgr->oem_sync_rc = -ECANCELED;
+				battmgr->oem_module_up_rc = -ECANCELED;
+			}
+			spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+			return;
+		}
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+		ret = qcom_battmgr_oem_set_u32(battmgr, session,
+					       ylp_charge_sync_items[i].property,
+					       ylp_charge_sync_items[i].value);
+
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		if (!battmgr->oem_up) {
+			spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+			return;
+		}
+		if (ret) {
+			battmgr->oem_sync_failed_prop =
+				ylp_charge_sync_items[i].property;
+			battmgr->oem_sync_rc = ret;
+			battmgr->oem_module_up_rc = -ECANCELED;
+			spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+			return;
+		}
+		battmgr->oem_sync_done = i + 1;
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	}
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (!battmgr->oem_enabled || !battmgr->oem_up) {
+		if (battmgr->oem_up) {
+			battmgr->oem_sync_rc = 0;
+			battmgr->oem_module_up_rc = -ECANCELED;
+		}
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return;
+	}
+	battmgr->oem_sync_rc = 0;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	ret = qcom_battmgr_oem_send_notify(battmgr, session,
+					   YLP_OEM_EVENT_MODULE_UP);
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_up)
+		battmgr->oem_module_up_rc = ret;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+}
+
+static void qcom_battmgr_oem_stop(void *data)
+{
+	struct qcom_battmgr *battmgr = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	battmgr->oem_enabled = false;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	cancel_delayed_work_sync(&battmgr->oem_announce);
+}
+
+static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
+{
+	struct qcom_battmgr *battmgr = priv;
+	unsigned long flags;
+	bool up = state == SERVREG_SERVICE_STATE_UP;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_up != up) {
+		battmgr->oem_transitions++;
+		battmgr->oem_up = up;
+		battmgr->oem_attempted = false;
+		battmgr->oem_faulted = false;
+		battmgr->oem_ap_rc = 0;
+		battmgr->oem_sync_done = 0;
+		battmgr->oem_sync_failed_prop = 0;
+		battmgr->oem_sync_rc = 0;
+		battmgr->oem_module_up_rc = 0;
+		battmgr->oem_event_count = 0;
+		battmgr->oem_pending = false;
+	}
+	if (up && battmgr->oem_enabled && !battmgr->oem_attempted)
+		mod_delayed_work(system_freezable_wq, &battmgr->oem_announce, HZ);
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+}
+
+static ssize_t soccp_events_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	typeof(battmgr->oem_events[0]) events[YLP_OEM_EVENT_HISTORY];
+	unsigned long flags;
+	u32 transitions, attempts, events_count, sync_done, failed_prop;
+	bool up, attempted, faulted;
+	int ap_rc, sync_rc, module_up_rc;
+	ssize_t n;
+	u64 i;
+	u32 slot;
+
+	if (!battmgr)
+		return -ENODEV;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	transitions = battmgr->oem_transitions;
+	attempts = battmgr->oem_attempts;
+	up = battmgr->oem_up;
+	attempted = battmgr->oem_attempted;
+	faulted = battmgr->oem_faulted;
+	ap_rc = battmgr->oem_ap_rc;
+	sync_done = battmgr->oem_sync_done;
+	failed_prop = battmgr->oem_sync_failed_prop;
+	sync_rc = battmgr->oem_sync_rc;
+	module_up_rc = battmgr->oem_module_up_rc;
+	events_count = battmgr->oem_event_count;
+	memcpy(events, battmgr->oem_events, sizeof(events));
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	n = sysfs_emit(buf, "transitions=%u up=%u faulted=%u\n",
+		       transitions, up, faulted);
+	n += sysfs_emit_at(buf, n,
+			   "ap_up_attempts=%u current=%u rc=%d\n",
+			   attempts, attempted, ap_rc);
+	n += sysfs_emit_at(buf, n,
+			   "charge_sync_done=%u/%zu failed_prop=0x%x rc=%d module_up_rc=%d\n",
+			   sync_done, ARRAY_SIZE(ylp_charge_sync_items),
+			   failed_prop, sync_rc, module_up_rc);
+	i = events_count > YLP_OEM_EVENT_HISTORY ?
+		events_count - YLP_OEM_EVENT_HISTORY : 0;
+	for (; i < events_count; i++) {
+		slot = i % YLP_OEM_EVENT_HISTORY;
+		n += sysfs_emit_at(buf, n, "%llu %llu %#x\n", i + 1,
+				   events[slot].ns, events[slot].id);
+	}
+	return n;
+}
+static DEVICE_ATTR_ADMIN_RO(soccp_events);
+
+static struct attribute *qcom_battmgr_oem_attrs[] = {
+	&dev_attr_soccp_events.attr,
+	NULL,
+};
+static const struct attribute_group qcom_battmgr_oem_group = {
+	.attrs = qcom_battmgr_oem_attrs,
+};
+
 static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 {
 	const struct pmic_glink_hdr *hdr = data;
@@ -2269,6 +2813,9 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	ret = qcom_battmgr_setup_cooling(battmgr);
 	if (ret)
 		dev_warn(battmgr->dev, "thermal cooling setup failed: %d\n", ret);
+	else if (battmgr->ylp_guard_enabled && battmgr->cooling_dev)
+		mod_delayed_work(system_freezable_wq, &battmgr->thermal_work,
+				 msecs_to_jiffies(YLP_GUARD_POLL_MS));
 
 	if (battmgr->usb_icl_set) {
 		ret = qcom_battmgr_usb_set_input_current_limit(battmgr,
@@ -2339,6 +2886,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 
 	mutex_init(&battmgr->lock);
 	init_completion(&battmgr->ack);
+	mutex_init(&battmgr->oem_transaction);
+	spin_lock_init(&battmgr->oem_lock);
+	init_completion(&battmgr->oem_ack);
 
 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
 	if (match)
@@ -2416,6 +2966,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (ret)
 		return ret;
 
+	if (of_machine_is_compatible("honor,ylp-w00") && ylp_thermal_guard) {
+		ret = devm_delayed_work_autocancel(dev, &battmgr->thermal_work,
+						   qcom_battmgr_thermal_work);
+		if (ret)
+			return ret;
+		battmgr->ylp_guard_enabled = true;
+	}
+
 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						       qcom_battmgr_callback,
 						       qcom_battmgr_pdr_notify,
@@ -2424,6 +2982,37 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		return PTR_ERR(battmgr->client);
 
 	pmic_glink_client_register(battmgr->client);
+	dev_set_drvdata(dev, battmgr);
+
+	if (of_machine_is_compatible("honor,ylp-w00") && ylp_soccp_observe) {
+		INIT_DELAYED_WORK(&battmgr->oem_announce,
+				  qcom_battmgr_oem_announce);
+		battmgr->oem_sync_enabled = ylp_soccp_charge_sync;
+		battmgr->oem_enabled = ylp_soccp_link_up;
+		battmgr->oem_client = devm_pmic_glink_client_alloc(dev,
+						YLP_OEM_OWNER,
+						qcom_battmgr_oem_receive,
+						qcom_battmgr_oem_pdr_notify,
+						battmgr);
+		if (IS_ERR(battmgr->oem_client)) {
+			dev_warn(dev, "failed to allocate SoCCP OEM client: %ld\n",
+				 PTR_ERR(battmgr->oem_client));
+			battmgr->oem_client = NULL;
+			battmgr->oem_enabled = false;
+		} else {
+			ret = devm_device_add_group(dev,
+						    &qcom_battmgr_oem_group);
+			if (ret)
+				dev_warn(dev, "failed to add soccp_events: %d\n",
+					 ret);
+			ret = devm_add_action_or_reset(dev,
+						       qcom_battmgr_oem_stop,
+						       battmgr);
+			if (ret)
+				return ret;
+			pmic_glink_client_register(battmgr->oem_client);
+		}
+	}
 
 	return 0;
 }

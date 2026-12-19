@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
@@ -785,7 +786,16 @@ static int bwmon_probe(struct platform_device *pdev)
 	opp = dev_pm_opp_find_bw_ceil(dev, &bwmon->min_bw_kbps, 0);
 	if (IS_ERR(opp))
 		return dev_err_probe(dev, PTR_ERR(opp), "failed to find min peak bandwidth\n");
-	dev_pm_opp_put(opp);
+	if (of_machine_is_compatible("honor,ylp-w00")) {
+		ret = dev_pm_opp_set_opp(dev, opp);
+		dev_pm_opp_put(opp);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to set initial min bandwidth\n");
+		bwmon->current_kbps = bwmon->min_bw_kbps;
+	} else {
+		dev_pm_opp_put(opp);
+	}
 
 	bwmon->dev = dev;
 
@@ -798,8 +808,11 @@ static int bwmon_probe(struct platform_device *pdev)
 	 */
 	ret = request_threaded_irq(bwmon->irq, bwmon_intr, bwmon_intr_thread,
 				   IRQF_ONESHOT | IRQF_SHARED, dev_name(dev), bwmon);
-	if (ret)
+	if (ret) {
+		if (of_machine_is_compatible("honor,ylp-w00"))
+			dev_pm_opp_set_opp(dev, NULL);
 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
+	}
 
 	platform_set_drvdata(pdev, bwmon);
 	bwmon_start(bwmon);
@@ -813,7 +826,59 @@ static void bwmon_remove(struct platform_device *pdev)
 
 	bwmon_disable(bwmon);
 	free_irq(bwmon->irq, bwmon);
+	if (of_machine_is_compatible("honor,ylp-w00"))
+		dev_pm_opp_set_opp(&pdev->dev, NULL);
 }
+
+static int bwmon_suspend(struct device *dev)
+{
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+	int ret;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return 0;
+
+	disable_irq(bwmon->irq);
+	bwmon_disable(bwmon);
+	bwmon_clear_irq(bwmon);
+	ret = dev_pm_opp_set_opp(dev, NULL);
+	if (ret) {
+		bwmon_start(bwmon);
+		enable_irq(bwmon->irq);
+		return ret;
+	}
+	bwmon->current_kbps = 0;
+	return 0;
+}
+
+static int bwmon_resume(struct device *dev)
+{
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+	struct dev_pm_opp *opp;
+	unsigned int bw = bwmon->min_bw_kbps;
+	int ret;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return 0;
+
+	opp = dev_pm_opp_find_bw_ceil(dev, &bw, 0);
+	if (IS_ERR(opp)) {
+		enable_irq(bwmon->irq);
+		return PTR_ERR(opp);
+	}
+	ret = dev_pm_opp_set_opp(dev, opp);
+	dev_pm_opp_put(opp);
+	if (ret) {
+		enable_irq(bwmon->irq);
+		return ret;
+	}
+	bwmon->current_kbps = bw;
+	bwmon_start(bwmon);
+	enable_irq(bwmon->irq);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(bwmon_pm_ops, bwmon_suspend, bwmon_resume);
 
 static const struct icc_bwmon_data msm8998_bwmon_data = {
 	.sample_ms = 4,
@@ -879,6 +944,7 @@ static struct platform_driver bwmon_driver = {
 	.driver = {
 		.name = "qcom-bwmon",
 		.of_match_table = bwmon_of_match,
+		.pm = pm_sleep_ptr(&bwmon_pm_ops),
 	},
 };
 module_platform_driver(bwmon_driver);

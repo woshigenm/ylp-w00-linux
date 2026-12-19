@@ -31,6 +31,7 @@
 #include <linux/hashtable.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/processor.h>
@@ -3238,7 +3239,9 @@ static const struct scmi_desc *scmi_transport_setup(struct device *dev)
 
 	ret = fwnode_property_read_u32(dev_fwnode(dev), "arm,max-rx-timeout-ms",
 				       &trans->desc.max_rx_timeout_ms);
-	if (ret && ret != -EINVAL)
+	if (ret == -EINVAL && of_machine_is_compatible("honor,ylp-w00"))
+		trans->desc.max_rx_timeout_ms = 200;
+	else if (ret && ret != -EINVAL)
 		dev_err(dev, "Malformed arm,max-rx-timeout-ms property.\n");
 
 	ret = fwnode_property_read_u32(dev_fwnode(dev), "arm,max-msg-size",

@@ -14,6 +14,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/rpmsg.h>
+#include <linux/rpmsg/qcom_glink.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
@@ -1423,7 +1424,7 @@ static void qcom_glink_destroy_ept(struct rpmsg_endpoint *ept)
 
 static int qcom_glink_request_intent(struct qcom_glink *glink,
 				     struct glink_channel *channel,
-				     size_t size)
+				     size_t size, bool wait_tx)
 {
 	struct {
 		u16 id;
@@ -1433,7 +1434,10 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 
 	int ret;
 
-	mutex_lock(&channel->intent_req_lock);
+	if (wait_tx)
+		mutex_lock(&channel->intent_req_lock);
+	else if (!mutex_trylock(&channel->intent_req_lock))
+		return -EBUSY;
 
 	WRITE_ONCE(channel->intent_req_result, -1);
 	WRITE_ONCE(channel->intent_received, false);
@@ -1446,7 +1450,7 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 					      channel->lcid, channel->rcid,
 					      cmd.size);
 
-	ret = qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
+	ret = qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, wait_tx);
 	if (ret)
 		goto unlock;
 
@@ -1511,7 +1515,7 @@ static int __qcom_glink_send(struct glink_channel *channel,
 			if (!wait)
 				return -EBUSY;
 
-			ret = qcom_glink_request_intent(glink, channel, len);
+			ret = qcom_glink_request_intent(glink, channel, len, true);
 			if (ret < 0)
 				return ret;
 		}
@@ -1564,6 +1568,34 @@ static int qcom_glink_trysend(struct rpmsg_endpoint *ept, const void *data,
 
 	return __qcom_glink_send(channel, data, len, false);
 }
+
+/*
+ * One data submission. Only a missing intent can trigger negotiation:
+ * -EBUSY from trysend is returned before any data reaches the FIFO.
+ * Both FIFO writes are nonblocking. Only the intent handshake can sleep.
+ */
+int qcom_glink_send_once(struct rpmsg_endpoint *ept, const void *data, int len)
+{
+	struct glink_channel *channel;
+	int ret;
+
+	if (ept->ops != &glink_endpoint_ops)
+		return -EOPNOTSUPP;
+	if (len <= 0 || len > SZ_8K)
+		return -EINVAL;
+
+	channel = to_glink_channel(ept);
+	ret = qcom_glink_trysend(ept, data, len);
+	if (ret != -EBUSY)
+		return ret;
+
+	ret = qcom_glink_request_intent(channel->glink, channel, len, false);
+	if (ret)
+		return ret;
+
+	return qcom_glink_trysend(ept, data, len);
+}
+EXPORT_SYMBOL_GPL(qcom_glink_send_once);
 
 static int qcom_glink_sendto(struct rpmsg_endpoint *ept, const void *data,
 			     int len, u32 dst)
