@@ -225,6 +225,7 @@ struct qcom_swrm_ctrl {
 	u32 slave_status;
 	u32 wr_fifo_depth;
 	bool clock_stop_not_supported;
+	bool retained;
 	/* Per-Slave SCP_ADDRPAGE1/2 shadow; -1 = unknown. */
 	s16 page1_cache[SDW_MAX_DEVICES + 1];
 	s16 page2_cache[SDW_MAX_DEVICES + 1];
@@ -698,7 +699,7 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 	struct sdw_slave *slave, *_s;
 	struct sdw_slave_id id;
 	u32 val1, val2;
-	bool found;
+	bool found, found_any = false, clk_stop_unsupported = false;
 	u64 addr;
 	int i;
 	char *buf1 = (char *)&val1, *buf2 = (char *)&val2;
@@ -723,15 +724,15 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 
 		sdw_extract_slave_id(bus, addr, &id);
 		found = false;
-		ctrl->clock_stop_not_supported = false;
 		/* Now compare with entries */
 		list_for_each_entry_safe(slave, _s, &bus->slaves, node) {
 			if (sdw_compare_devid(slave, id) == 0) {
 				qcom_swrm_set_slave_dev_num(bus, slave, i);
 				if (slave->prop.clk_stop_mode1)
-					ctrl->clock_stop_not_supported = true;
+					clk_stop_unsupported = true;
 
 				found = true;
+				found_any = true;
 				break;
 			}
 		}
@@ -742,6 +743,9 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 		}
 	}
 
+	if (found_any)
+		ctrl->clock_stop_not_supported = clk_stop_unsupported;
+
 	complete(&ctrl->enumeration);
 	return 0;
 }
@@ -751,18 +755,18 @@ static irqreturn_t qcom_swrm_wake_irq_handler(int irq, void *dev_id)
 	struct qcom_swrm_ctrl *ctrl = dev_id;
 	int ret;
 
+	if (ctrl->wake_irq > 0) {
+		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+			disable_irq_nosync(ctrl->wake_irq);
+	}
+
 	ret = pm_runtime_get_sync(ctrl->dev);
 	if (ret < 0 && ret != -EACCES) {
 		dev_err_ratelimited(ctrl->dev,
 				    "pm_runtime_get_sync failed in %s, ret %d\n",
 				    __func__, ret);
 		pm_runtime_put_noidle(ctrl->dev);
-		return ret;
-	}
-
-	if (ctrl->wake_irq > 0) {
-		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
-			disable_irq_nosync(ctrl->wake_irq);
+		return IRQ_HANDLED;
 	}
 
 	pm_runtime_mark_last_busy(ctrl->dev);
@@ -778,7 +782,9 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 	u32 i;
 	int devnum;
 	int ret = IRQ_HANDLED;
-	clk_prepare_enable(ctrl->hclk);
+
+	if (clk_prepare_enable(ctrl->hclk))
+		return IRQ_NONE;
 
 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
 		       &intr_sts);
@@ -1675,7 +1681,9 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 		goto err_init;
 	}
 
-	clk_prepare_enable(ctrl->hclk);
+	ret = clk_prepare_enable(ctrl->hclk);
+	if (ret)
+		goto err_init;
 
 	ctrl->dev = dev;
 	dev_set_drvdata(&pdev->dev, ctrl);
@@ -1793,6 +1801,8 @@ static void qcom_swrm_remove(struct platform_device *pdev)
 static int __maybe_unused swrm_runtime_resume(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+	bool enumerate = ctrl->clock_stop_not_supported;
+	u32 comp_cfg = 0;
 	int ret;
 
 	if (ctrl->wake_irq > 0) {
@@ -1800,27 +1810,46 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 			disable_irq_nosync(ctrl->wake_irq);
 	}
 
-	clk_prepare_enable(ctrl->hclk);
+	ret = clk_prepare_enable(ctrl->hclk);
+	if (ret) {
+		dev_err(dev, "failed to enable interface clock: %d\n", ret);
+		return ret;
+	}
 	enable_irq(ctrl->irq);
 
-	if (ctrl->clock_stop_not_supported) {
+	if (!enumerate) {
+		/* Detect hardware register loss after LPASS power collapse. */
+		if (ctrl->reg_read(ctrl, SWRM_COMP_CFG_ADDR, &comp_cfg) != SDW_CMD_OK ||
+		    !(comp_cfg & SWRM_COMP_CFG_ENABLE_MSK))
+			enumerate = true;
+	}
+
+	if (enumerate) {
+		memset(ctrl->page1_cache, 0xff, sizeof(ctrl->page1_cache));
+		memset(ctrl->page2_cache, 0xff, sizeof(ctrl->page2_cache));
+		sdw_clear_slave_status(&ctrl->bus, SDW_UNATTACH_REQUEST_MASTER_RESET);
 		reinit_completion(&ctrl->enumeration);
 		ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
 		usleep_range(100, 105);
 
-		qcom_swrm_init(ctrl);
+		ret = qcom_swrm_init(ctrl);
+		if (ret)
+			dev_err(ctrl->dev, "SWR init failed: %d\n", ret);
 
 		usleep_range(100, 105);
 		if (!swrm_wait_for_frame_gen_enabled(ctrl))
 			dev_err(ctrl->dev, "link failed to connect\n");
 
 		/* wait for hw enumeration to complete */
-		wait_for_completion_timeout(&ctrl->enumeration,
-					    msecs_to_jiffies(TIMEOUT_MS));
+		if (!wait_for_completion_timeout(&ctrl->enumeration,
+						 msecs_to_jiffies(TIMEOUT_MS)))
+			dev_warn(ctrl->dev, "SWR enumeration timed out\n");
 		qcom_swrm_get_device_status(ctrl);
 		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
 	} else {
-		reset_control_reset(ctrl->audio_cgcr);
+		ret = reset_control_reset(ctrl->audio_cgcr);
+		if (ret)
+			dev_err(ctrl->dev, "SWR audio reset failed: %d\n", ret);
 
 		if (ctrl->version == SWRM_VERSION_1_7_0) {
 			ctrl->reg_write(ctrl, SWRM_LINK_MANAGER_EE, ctrl->ee);
@@ -1901,7 +1930,50 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 	return 0;
 }
 
+static int swrm_suspend(struct device *dev)
+{
+	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return 0;
+
+	pm_runtime_disable(dev);
+	if (dev->power.runtime_error) {
+		pm_runtime_enable(dev);
+		return -EIO;
+	}
+	/* DPM owns one reference. Do not stop a live WCD child. */
+	ctrl->retained = atomic_read(&dev->power.usage_count) > 1 ||
+			 atomic_read(&dev->power.child_count);
+	if (!ctrl->retained) {
+		ret = pm_runtime_force_suspend(dev);
+		pm_runtime_enable(dev);
+	}
+	dev_info(dev, "SWR system suspend retained=%d rc=%d\n",
+		 ctrl->retained, ret);
+	return ret;
+}
+
+static int swrm_resume(struct device *dev)
+{
+	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return 0;
+
+	if (ctrl->retained)
+		pm_runtime_enable(dev);
+	else
+		ret = pm_runtime_force_resume(dev);
+	dev_info(dev, "SWR system resume retained=%d rc=%d\n",
+		 ctrl->retained, ret);
+	return ret;
+}
+
 static const struct dev_pm_ops swrm_dev_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(swrm_suspend, swrm_resume)
 	SET_RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
 };
 

@@ -157,7 +157,8 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
 	int err;
 
 	if (pwrkey->sw_debounce_time_us) {
-		if (ktime_before(ktime_get(), pwrkey->sw_debounce_end_time)) {
+		if (ktime_before(ktime_get_boottime(),
+				 pwrkey->sw_debounce_end_time)) {
 			dev_dbg(pwrkey->dev,
 				"ignoring key event received before debounce end %lld us\n",
 				ktime_to_us(pwrkey->sw_debounce_end_time));
@@ -172,7 +173,7 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
 	sts &= pwrkey->data->status_bit;
 
 	if (pwrkey->sw_debounce_time_us && !sts)
-		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get(),
+		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get_boottime(),
 						pwrkey->sw_debounce_time_us);
 
 	/*

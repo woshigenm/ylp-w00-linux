@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/rpmsg.h>
+#include <linux/rpmsg/qcom_glink.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
@@ -44,6 +45,7 @@ struct pmic_glink {
 	/* serializing client_state and pdr_state updates */
 	struct mutex state_lock;
 	unsigned int client_state;
+	u32 session;
 	unsigned int pdr_state;
 	bool pdr_available;
 
@@ -149,6 +151,27 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
 }
 EXPORT_SYMBOL_GPL(pmic_glink_send);
 
+/* Recheck this session under state_lock before sending deferred work. */
+u32 pmic_glink_session(struct pmic_glink_client *client)
+{
+	return READ_ONCE(client->pg->session);
+}
+EXPORT_SYMBOL_GPL(pmic_glink_session);
+
+int pmic_glink_send_session(struct pmic_glink_client *client, u32 session,
+			    const void *data, size_t len)
+{
+	struct pmic_glink *pg = client->pg;
+
+	guard(mutex)(&pg->state_lock);
+	if (!pg->ept || pg->client_state != SERVREG_SERVICE_STATE_UP ||
+	    pg->session != session)
+		return -ENOTCONN;
+
+	return qcom_glink_send_once(pg->ept, data, len);
+}
+EXPORT_SYMBOL_GPL(pmic_glink_send_session);
+
 static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 				     int len, void *priv, u32 addr)
 {
@@ -225,6 +248,8 @@ static void pmic_glink_state_notify_clients(struct pmic_glink *pg)
 	}
 
 	if (new_state != pg->client_state) {
+		if (new_state == SERVREG_SERVICE_STATE_UP)
+			WRITE_ONCE(pg->session, pg->session + 1);
 		spin_lock_irqsave(&pg->client_lock, flags);
 		list_for_each_entry(client, &pg->clients, node)
 			client->pdr_notify(client->priv, new_state);

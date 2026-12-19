@@ -6,10 +6,17 @@
 #include <linux/device.h>
 
 struct qcom_glink_smem;
+struct rpmsg_endpoint;
 
-#if IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK)
+#if IS_REACHABLE(CONFIG_RPMSG_QCOM_GLINK)
+int qcom_glink_send_once(struct rpmsg_endpoint *ept, const void *data, int len);
 void qcom_glink_ssr_notify(const char *ssr_name);
 #else
+static inline int qcom_glink_send_once(struct rpmsg_endpoint *ept,
+				       const void *data, int len)
+{
+	return -EOPNOTSUPP;
+}
 static inline void qcom_glink_ssr_notify(const char *ssr_name) {}
 #endif
 
