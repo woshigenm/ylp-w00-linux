@@ -28,6 +28,7 @@
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
@@ -299,6 +300,9 @@ struct thp_state {
 	struct gpio_desc *rst_gpio;
 	struct gpio_desc *irq_gpio;
 	int irq;
+	struct pinctrl *pins;
+	struct pinctrl_state *pinctrl_default;
+	struct pinctrl_state *pinctrl_idle;
 	struct mutex spi_lock;
 	struct mutex frame_lock;
 	bool hw_locked;
@@ -341,6 +345,7 @@ struct thp_state {
 	u8 roi_data[0x62];
 	struct thp_callback_event cb_event;
 	u8 daemon_protect;
+	u32 generic_values[64];
 };
 
 static struct thp_state *g_thp;
@@ -598,6 +603,47 @@ static void thp_clear_frames(struct thp_state *st)
 	mutex_unlock(&st->frame_lock);
 }
 
+static int thp_select_pinctrl(struct thp_state *st, bool active)
+{
+	struct pinctrl_state *state;
+
+	if (!st->pins)
+		return 0;
+	state = active ? st->pinctrl_default : st->pinctrl_idle;
+	return state ? pinctrl_select_state(st->pins, state) : 0;
+}
+
+/* Idempotent power transition shared by system PM and panel notifications. */
+static void thp_set_power(struct thp_state *st, bool on)
+{
+	int ret;
+
+	if (!st || st->suspended == !on)
+		return;
+
+	if (on) {
+		ret = thp_select_pinctrl(st, true);
+		if (ret)
+			dev_warn(st->dev, "failed to select active pinctrl: %d\n",
+				 ret);
+		st->suspended = false;
+		thp_set_status(st, THP_STATUS_POWER, 1);
+		if (st->irq_enabled)
+			enable_irq(st->irq);
+	} else {
+		st->suspended = true;
+		if (st->irq_enabled)
+			disable_irq(st->irq);
+		thp_clear_frames(st);
+		ret = thp_select_pinctrl(st, false);
+		if (ret)
+			dev_warn(st->dev, "failed to select idle pinctrl: %d\n",
+				 ret);
+		thp_set_status(st, THP_STATUS_POWER, 0);
+	}
+	wake_up_interruptible(&st->frame_wq);
+}
+
 static long thp_ioctl_get_frame(struct thp_state *st,
 				struct thp_ioctl_get_frame_data *data)
 {
@@ -608,6 +654,8 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 	if (!data->buf || !data->tv || !data->size ||
 	    data->size > THP_MAX_FRAME_SIZE)
 		return -EINVAL;
+	if (st->suspended)
+		return -ESHUTDOWN;
 	size = data->size;
 	if (size > THP_QUEUE_BUF_LEN)
 		size = THP_QUEUE_BUF_LEN;
@@ -619,11 +667,15 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 
 		if (st->timeout_ms)
 			waited = wait_event_interruptible_timeout(st->frame_wq,
-					!list_empty(&st->frame_list),
+					!list_empty(&st->frame_list) ||
+						st->suspended,
 					msecs_to_jiffies(st->timeout_ms));
 		else
 			waited = wait_event_interruptible(st->frame_wq,
-					!list_empty(&st->frame_list));
+					!list_empty(&st->frame_list) ||
+						st->suspended);
+		if (st->suspended)
+			return -ESHUTDOWN;
 		if (waited == 0)
 			return -ETIMEDOUT;
 		if (waited < 0)
@@ -881,9 +933,13 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 	}
 	case THP_IOCTL_CMD_HW_LOCK:
 		if (arg) {
+			if (st->hw_locked)
+				return 0;
 			mutex_lock(&st->spi_lock);
 			st->hw_locked = true;
 		} else {
+			if (!st->hw_locked)
+				return 0;
 			st->hw_locked = false;
 			mutex_unlock(&st->spi_lock);
 		}
@@ -897,10 +953,8 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 		       -EFAULT : 0;
 	}
 	case THP_IOCTL_CMD_SET_RESUME_STATUS:
-		if (arg == 3) {
-			st->suspended = false;
-			wake_up_interruptible(&st->frame_wq);
-		}
+		if (arg == 3)
+			thp_set_power(st, true);
 		return 0;
 	case THP_IOCTL_CMD_SPI_CMD_LOCK_PROC:
 		return 0;
@@ -933,6 +987,12 @@ static int thp_dev_open(struct inode *inode, struct file *file)
 
 static int thp_dev_release(struct inode *inode, struct file *file)
 {
+	struct thp_state *st = file->private_data;
+
+	if (st && st->hw_locked) {
+		st->hw_locked = false;
+		mutex_unlock(&st->spi_lock);
+	}
 	return 0;
 }
 
@@ -1438,27 +1498,147 @@ static ssize_t thp_wakeup_gesture_show(struct device *dev,
 				       struct device_attribute *attr,
 				       char *buf)
 {
-	return sysfs_emit(buf, "0\n");
+	struct thp_state *st = g_thp;
+
+	if (!st)
+		return -ENODEV;
+	return sysfs_emit(buf, "%d\n", st->gesture_enable);
 }
 static ssize_t thp_wakeup_gesture_store(struct device *dev,
 					struct device_attribute *attr,
 					const char *buf, size_t count)
 {
+	struct thp_state *st = g_thp;
+	int val;
+
+	if (!st)
+		return -ENODEV;
+	if (kstrtoint(buf, 0, &val) || val < 0)
+		return -EINVAL;
+	st->gesture_enable = !!val;
 	return count;
 }
 static DEVICE_ATTR(wakeup_gesture_enable, 0600, thp_wakeup_gesture_show,
 		   thp_wakeup_gesture_store);
 
+static ssize_t thp_touch_glove_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct thp_state *st = g_thp;
+
+	if (!st)
+		return -ENODEV;
+	return sysfs_emit(buf, "%d\n", st->glove_enable);
+}
+
+static ssize_t thp_touch_glove_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct thp_state *st = g_thp;
+	int val;
+
+	if (!st)
+		return -ENODEV;
+	if (kstrtoint(buf, 0, &val) || val < 0)
+		return -EINVAL;
+	st->glove_enable = !!val;
+	thp_set_status(st, THP_STATUS_GLOVE, !!val);
+	return count;
+}
+static DEVICE_ATTR(touch_glove, 0644, thp_touch_glove_show,
+		   thp_touch_glove_store);
+
+static const char * const thp_generic_names[] = {
+	"touch_oem_info",
+	"supported_func_indicater",
+	"touch_sensitivity",
+	"easy_wakeup_gesture",
+	"easy_wakeup_control",
+	"easy_wakeup_position",
+	"stylus_wakeup_ctrl",
+	"fingerprint_switch_ctrl",
+	"fingerprint_int_ctrl",
+	"ring_switch_ctrl",
+	"ring_setting_config_ctrl",
+	"power_switch_ctrl",
+	"aod_touch_switch_ctrl",
+	"aod_event_report_ctrl",
+	"aod_notify_tp_power_ctrl",
+	"aod_notify_tp_talk_mode",
+	"aod_notify_tp_fullaod_doze_status",
+	"aod_notify_double_thp_power_ctrl",
+	"fullaod_support_gesture_status",
+	"notify_tp_follow_aod_power",
+	"support_pocket_antitouch",
+	"pocket_antitouch_mode",
+	"set_standby_enable",
+	"tp_ud_lowpower_ctrl",
+	"tp_dfx_info",
+	"at_tp_status",
+	"trusted_touch_enable",
+	"trusted_touch_type",
+	"tui_wake_up_enable",
+	"calibration_info",
+	"calibrate",
+	"calibrate_wakeup_gesture",
+	"roi_enable",
+	"roi_data",
+	"roi_data_debug",
+	"roi_data_internal",
+	"set_phone_call_aft_event",
+	"factory_extra_cmd",
+	"loglevel",
+	"touch_tui_enable",
+	"touch_dsm_debug",
+	"touch_rawdata_debug",
+	"tp_capacitance_test_type",
+	"tp_capacitance_test_config",
+	"touch_register_operation",
+	"touch_wideth",
+	"hand_detect",
+	"tp_touchpad_window_enable",
+	"screen_status_switch",
+};
+
+static int thp_generic_index(const char *name)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(thp_generic_names); i++)
+		if (!strcmp(thp_generic_names[i], name))
+			return i;
+	return -1;
+}
+
 static ssize_t thp_generic_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "0\n");
+	struct thp_state *st = g_thp;
+	int idx;
+
+	if (!st)
+		return -ENODEV;
+	idx = thp_generic_index(attr->attr.name);
+	if (idx < 0 || idx >= ARRAY_SIZE(st->generic_values))
+		return sysfs_emit(buf, "0\n");
+	return sysfs_emit(buf, "%u\n", st->generic_values[idx]);
 }
 
 static ssize_t thp_generic_store(struct device *dev,
 				 struct device_attribute *attr,
 				 const char *buf, size_t count)
 {
+	struct thp_state *st = g_thp;
+	unsigned int val;
+	int idx;
+
+	if (!st)
+		return -ENODEV;
+	idx = thp_generic_index(attr->attr.name);
+	if (idx >= 0 && idx < ARRAY_SIZE(st->generic_values) &&
+	    !kstrtouint(buf, 0, &val))
+		st->generic_values[idx] = val;
 	return count;
 }
 
@@ -1467,7 +1647,6 @@ static ssize_t thp_generic_store(struct device *dev,
 
 THP_GENERIC_ATTR(touch_oem_info);
 THP_GENERIC_ATTR(supported_func_indicater);
-THP_GENERIC_ATTR(touch_glove);
 THP_GENERIC_ATTR(touch_sensitivity);
 THP_GENERIC_ATTR(easy_wakeup_gesture);
 THP_GENERIC_ATTR(easy_wakeup_control);
@@ -1709,6 +1888,28 @@ static int thp_probe(struct spi_device *spi)
 	snprintf(st->chip_info, sizeof(st->chip_info), "ilitek-%s-dpt",
 		 st->project_id);
 
+	st->pins = devm_pinctrl_get(dev);
+	if (IS_ERR(st->pins)) {
+		ret = PTR_ERR(st->pins);
+		if (ret != -ENODEV)
+			return dev_err_probe(dev, ret, "failed to get pinctrl\n");
+		st->pins = NULL;
+	}
+	if (st->pins) {
+		st->pinctrl_default = pinctrl_lookup_state(st->pins, "default");
+		if (IS_ERR(st->pinctrl_default))
+			return dev_err_probe(dev, PTR_ERR(st->pinctrl_default),
+					     "failed to get default pinctrl state\n");
+		st->pinctrl_idle = pinctrl_lookup_state(st->pins, "idle");
+		if (IS_ERR(st->pinctrl_idle))
+			return dev_err_probe(dev, PTR_ERR(st->pinctrl_idle),
+					     "failed to get idle pinctrl state\n");
+		ret = thp_select_pinctrl(st, true);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to select default pinctrl state\n");
+	}
+
 	st->rst_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(st->rst_gpio))
 		return dev_err_probe(dev, PTR_ERR(st->rst_gpio),
@@ -1799,6 +2000,24 @@ static void thp_remove(struct spi_device *spi)
 	g_thp = NULL;
 }
 
+static int thp_suspend(struct device *dev)
+{
+	struct thp_state *st = dev_get_drvdata(dev);
+
+	thp_set_power(st, false);
+	return 0;
+}
+
+static int thp_resume(struct device *dev)
+{
+	struct thp_state *st = dev_get_drvdata(dev);
+
+	thp_set_power(st, true);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(thp_pm_ops, thp_suspend, thp_resume);
+
 static const struct spi_device_id thp_id[] = {
 	{ "thp", 0 },
 	{ }
@@ -1816,6 +2035,7 @@ static struct spi_driver thp_driver = {
 	.driver = {
 		.name = "honor-thp",
 		.of_match_table = thp_of_match,
+		.pm = pm_sleep_ptr(&thp_pm_ops),
 	},
 	.probe = thp_probe,
 	.remove = thp_remove,

@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/honor,ylp-pogo.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Honor YLP-W00 detachable pogo keyboard and touchpad
+
+maintainers:
+  - YLP-W00 Porting <ylp-w00@localhost>
+
+description: |
+  A serdev client on the tablet's switched pogo contact bus. The client
+  selects the receive, transmit and idle pin states. Detection and the
+  accessory power gate are separate from the data interface supply.
+
+properties:
+  compatible:
+    const: honor,ylp-pogo
+
+  detect-gpios:
+    description: Active-low attachment indication.
+    maxItems: 1
+
+  power-sense-gpios:
+    description: Active-high accessory power gate.
+    maxItems: 1
+
+  keyboard-data-supply:
+    description: 1.8 V supply for the keyboard data interface.
+
+  pinctrl-names:
+    items:
+      - const: rx
+      - const: tx
+      - const: idle
+
+  pinctrl-0: true
+  pinctrl-1: true
+  pinctrl-2: true
+
+required:
+  - compatible
+  - detect-gpios
+  - power-sense-gpios
+  - keyboard-data-supply
+  - pinctrl-names
+  - pinctrl-0
+  - pinctrl-1
+  - pinctrl-2
+
+additionalProperties: false
+...

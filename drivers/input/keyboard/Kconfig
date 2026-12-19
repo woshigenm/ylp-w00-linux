@@ -13,6 +13,16 @@ menuconfig INPUT_KEYBOARD
 
 if INPUT_KEYBOARD
 
+config KEYBOARD_YLP_POGO
+	tristate "Honor YLP-W00 pogo keyboard and touchpad"
+	depends on SERIAL_DEV_BUS && GPIOLIB && HID && OF && REGULATOR && PINCTRL && m
+	select CRC_ITU_T
+	select CRYPTO_LIB_SHA256
+	help
+	  Manual serdev client for the YLP-W00 keyboard connector. Use
+	  listen for externally provisioned RX or active for board-managed
+	  power, direction and accessory negotiation. Both default off.
+
 config KEYBOARD_ADC
 	tristate "ADC Ladder Buttons"
 	depends on IIO

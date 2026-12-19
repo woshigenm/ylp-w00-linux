@@ -40,6 +40,9 @@ properties:
       - description: UART core irq
       - description: Wakeup irq (RX GPIO)
 
+  keyboard:
+    $ref: /schemas/input/honor,ylp-pogo.yaml#
+
   operating-points-v2: true
 
   pinctrl-0: true
