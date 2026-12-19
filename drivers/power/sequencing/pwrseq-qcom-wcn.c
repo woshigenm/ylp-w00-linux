@@ -14,11 +14,19 @@
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/pwrseq/provider.h>
+#include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
+struct pwrseq_qcom_wcn_vreg_cfg {
+	unsigned int min_uV;
+	unsigned int max_uV;
+	unsigned int load_uA;
+};
+
 struct pwrseq_qcom_wcn_pdata {
 	const char *const *vregs;
+	const struct pwrseq_qcom_wcn_vreg_cfg *vreg_cfgs;
 	size_t num_vregs;
 	unsigned int pwup_delay_ms;
 	unsigned int gpio_enable_delay_ms;
@@ -29,16 +37,152 @@ struct pwrseq_qcom_wcn_pdata {
 
 struct pwrseq_qcom_wcn_ctx {
 	struct pwrseq_device *pwrseq;
+	struct device *dev;
 	struct device_node *of_node;
 	const struct pwrseq_qcom_wcn_pdata *pdata;
+	const struct pwrseq_qcom_wcn_vreg_cfg *vreg_cfgs;
 	struct regulator_bulk_data *regs;
 	struct regulator *vddio;
 	struct gpio_desc *bt_gpio;
 	struct gpio_desc *wlan_gpio;
+	struct gpio_desc *swctrl_gpio;
 	struct gpio_desc *xo_clk_gpio;
+	bool bt_enabled;
+	bool wlan_enabled;
 	struct clk *clk;
+	struct qmp *qmp;
 	unsigned long last_gpio_enable_jf;
 };
+
+static int pwrseq_qcom_wcn_qmp_send(struct pwrseq_qcom_wcn_ctx *ctx,
+				    const char *msg)
+{
+	int ret;
+
+	ret = qmp_send(ctx->qmp, "%s", msg);
+	if (ret)
+		dev_err(ctx->dev, "AOSS QMP result=%d: %s\n", ret, msg);
+
+	return ret;
+}
+
+static void pwrseq_qcom_wcn_qmp_put(void *data)
+{
+	struct pwrseq_qcom_wcn_ctx *ctx = data;
+
+	qmp_put(ctx->qmp);
+}
+
+static int pwrseq_qcom_wcn_pdc_init(struct pwrseq_qcom_wcn_ctx *ctx)
+{
+	struct device_node *np = ctx->of_node;
+	const char *msg;
+	int count;
+	int i, ret;
+
+	if (!of_property_present(np, "qcom,pdc-init-table"))
+		return 0;
+
+	ctx->qmp = qmp_get(ctx->dev);
+	if (IS_ERR(ctx->qmp))
+		return dev_err_probe(ctx->dev, PTR_ERR(ctx->qmp),
+				     "Failed to acquire the AOSS QMP channel\n");
+
+	ret = devm_add_action_or_reset(ctx->dev, pwrseq_qcom_wcn_qmp_put, ctx);
+	if (ret)
+		return ret;
+
+	count = of_property_count_strings(np, "qcom,pdc-init-table");
+	if (count < 0)
+		return dev_err_probe(ctx->dev, count,
+				     "Invalid WLAN PDC initialization table\n");
+
+	for (i = 0; i < count; i++) {
+		ret = of_property_read_string_index(np, "qcom,pdc-init-table",
+						    i, &msg);
+		if (ret)
+			return ret;
+
+		ret = pwrseq_qcom_wcn_qmp_send(ctx, msg);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int pwrseq_qcom_wcn_vregs_unvote(struct pwrseq_qcom_wcn_ctx *ctx,
+					size_t count)
+{
+	const struct pwrseq_qcom_wcn_vreg_cfg *cfg;
+	int first_err = 0;
+	int ret;
+
+	if (!ctx->vreg_cfgs)
+		return 0;
+
+	while (count--) {
+		cfg = &ctx->vreg_cfgs[count];
+
+		if (cfg->load_uA) {
+			ret = regulator_set_load(ctx->regs[count].consumer, 0);
+			if (ret < 0 && !first_err)
+				first_err = ret;
+		}
+
+		if (cfg->min_uV) {
+			ret = regulator_set_voltage(ctx->regs[count].consumer, 0,
+						    cfg->max_uV);
+			if (ret && !first_err)
+				first_err = ret;
+		}
+	}
+
+	return first_err;
+}
+
+static int pwrseq_qcom_wcn_vregs_configure(struct pwrseq_qcom_wcn_ctx *ctx)
+{
+	const struct pwrseq_qcom_wcn_vreg_cfg *cfg;
+	int ret;
+	int i;
+
+	if (!ctx->vreg_cfgs)
+		return 0;
+
+	for (i = 0; i < ctx->pdata->num_vregs; i++) {
+		cfg = &ctx->vreg_cfgs[i];
+
+		if (cfg->min_uV) {
+			ret = regulator_set_voltage(ctx->regs[i].consumer,
+						    cfg->min_uV, cfg->max_uV);
+			if (ret) {
+				dev_err(ctx->dev,
+					"Failed to set %s voltage to %u-%u uV: %d\n",
+					ctx->regs[i].supply, cfg->min_uV,
+					cfg->max_uV, ret);
+				goto err_unvote;
+			}
+		}
+
+		if (cfg->load_uA) {
+			ret = regulator_set_load(ctx->regs[i].consumer,
+						 cfg->load_uA);
+			if (ret < 0) {
+				dev_err(ctx->dev,
+					"Failed to set %s load to %u uA: %d\n",
+					ctx->regs[i].supply, cfg->load_uA, ret);
+				goto err_unvote;
+			}
+		}
+	}
+
+	return 0;
+
+err_unvote:
+	pwrseq_qcom_wcn_vregs_unvote(ctx, i + 1);
+	return ret;
+}
 
 static void pwrseq_qcom_wcn_ensure_gpio_delay(struct pwrseq_qcom_wcn_ctx *ctx)
 {
@@ -78,15 +222,27 @@ static const struct pwrseq_unit_data pwrseq_qcom_wcn_vddio_unit_data = {
 static int pwrseq_qcom_wcn_vregs_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	int ret;
 
-	return regulator_bulk_enable(ctx->pdata->num_vregs, ctx->regs);
+	ret = pwrseq_qcom_wcn_vregs_configure(ctx);
+	if (ret)
+		return ret;
+
+	ret = regulator_bulk_enable(ctx->pdata->num_vregs, ctx->regs);
+	if (ret)
+		pwrseq_qcom_wcn_vregs_unvote(ctx, ctx->pdata->num_vregs);
+
+	return ret;
 }
 
 static int pwrseq_qcom_wcn_vregs_disable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	int ret;
 
-	return regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
+	ret = regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
+	return ret ? ret : pwrseq_qcom_wcn_vregs_unvote(ctx,
+							ctx->pdata->num_vregs);
 }
 
 static const struct pwrseq_unit_data pwrseq_qcom_wcn_vregs_unit_data = {
@@ -163,12 +319,23 @@ static const struct pwrseq_unit_data *pwrseq_qcom_wcn6855_unit_deps[] = {
 	NULL
 };
 
+static void pwrseq_qcom_wcn_update_swctrl(struct pwrseq_qcom_wcn_ctx *ctx)
+{
+	if (!ctx->swctrl_gpio)
+		return;
+
+	gpiod_set_value_cansleep(ctx->swctrl_gpio,
+				 ctx->bt_enabled || ctx->wlan_enabled);
+}
+
 static int pwrseq_qcom_wcn_bt_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
 	gpiod_set_value_cansleep(ctx->bt_gpio, 1);
+	ctx->bt_enabled = true;
+	pwrseq_qcom_wcn_update_swctrl(ctx);
 	ctx->last_gpio_enable_jf = jiffies;
 
 	return 0;
@@ -179,6 +346,8 @@ static int pwrseq_qcom_wcn_bt_disable(struct pwrseq_device *pwrseq)
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
 	gpiod_set_value_cansleep(ctx->bt_gpio, 0);
+	ctx->bt_enabled = false;
+	pwrseq_qcom_wcn_update_swctrl(ctx);
 
 	return 0;
 }
@@ -216,6 +385,8 @@ static int pwrseq_qcom_wcn_wlan_enable(struct pwrseq_device *pwrseq)
 
 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
+	ctx->wlan_enabled = true;
+	pwrseq_qcom_wcn_update_swctrl(ctx);
 	ctx->last_gpio_enable_jf = jiffies;
 
 	return 0;
@@ -226,6 +397,8 @@ static int pwrseq_qcom_wcn_wlan_disable(struct pwrseq_device *pwrseq)
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
+	ctx->wlan_enabled = false;
+	pwrseq_qcom_wcn_update_swctrl(ctx);
 
 	return 0;
 }
@@ -431,6 +604,37 @@ static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn7850_of_data = {
 	.targets = pwrseq_qcom_wcn_targets,
 };
 
+/*
+ * Honor YLP-W00 rail votes derived from the stock Bluetooth/WLAN regulator
+ * configuration.  Applied only on that machine so other qcom,wcn7861-pmu
+ * users keep their bootloader/default constraints.
+ */
+static const struct pwrseq_qcom_wcn_vreg_cfg pwrseq_wcn7861_ylp_vreg_cfgs[] = {
+	/* vdd - S2J (shared with vdddig, stock 892-1036 mV) */
+	{ 892000, 1036000, 0 },
+	/* vddio - L2G 1.8 V */
+	{ 1800000, 1800000, 30000 },
+	/* vddio1p2 - L3G 1.2 V */
+	{ 1200000, 1200000, 30000 },
+	/* vddaon - S1J (stock wlan-aon 892-1000 mV) */
+	{ 892000, 1000000, 0 },
+	/* vdddig - S2J (stock 892-1036 mV) */
+	{ 892000, 1036000, 0 },
+	/* vddrfa1p2 - S7F (board max 1372 mV; stock 1328-1430 mV) */
+	{ 1328000, 1372000, 0 },
+	/* vddrfa1p8 - S8F (stock 1876-2000 mV) */
+	{ 1876000, 2000000, 0 },
+};
+static_assert(ARRAY_SIZE(pwrseq_wcn7861_ylp_vreg_cfgs) ==
+	      ARRAY_SIZE(pwrseq_wcn7850_vregs));
+
+static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn7861_of_data = {
+	.vregs = pwrseq_wcn7850_vregs,
+	.num_vregs = ARRAY_SIZE(pwrseq_wcn7850_vregs),
+	.pwup_delay_ms = 50,
+	.targets = pwrseq_qcom_wcn_targets,
+};
+
 static int pwrseq_qcom_wcn_match_regulator(struct pwrseq_device *pwrseq,
 					   struct device *dev,
 					   const char *name)
@@ -495,12 +699,22 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 	if (!ctx)
 		return -ENOMEM;
 
+	ctx->dev = dev;
 	ctx->of_node = dev->of_node;
 
 	ctx->pdata = device_get_match_data(dev);
 	if (!ctx->pdata)
 		return dev_err_probe(dev, -ENODEV,
 				     "Failed to obtain platform data\n");
+
+	if (ctx->pdata == &pwrseq_wcn7861_of_data) {
+		if (of_machine_is_compatible("honor,ylp-w00"))
+			ctx->vreg_cfgs = pwrseq_wcn7861_ylp_vreg_cfgs;
+
+		ret = pwrseq_qcom_wcn_pdc_init(ctx);
+		if (ret)
+			return ret;
+	}
 
 	ctx->regs = devm_kzalloc_objs(dev, *ctx->regs, ctx->pdata->num_vregs);
 	if (!ctx->regs)
@@ -530,6 +744,12 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 	if (IS_ERR(ctx->wlan_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->wlan_gpio),
 				     "Failed to get the WLAN enable GPIO\n");
+
+	ctx->swctrl_gpio = devm_gpiod_get_optional(dev, "swctrl",
+						   GPIOD_OUT_LOW);
+	if (IS_ERR(ctx->swctrl_gpio))
+		return dev_err_probe(dev, PTR_ERR(ctx->swctrl_gpio),
+				     "Failed to get the SW_CTRL GPIO\n");
 
 	ctx->xo_clk_gpio = devm_gpiod_get_optional(dev, "xo-clk",
 						   GPIOD_OUT_LOW);
@@ -590,6 +810,10 @@ static const struct of_device_id pwrseq_qcom_wcn_of_match[] = {
 	{
 		.compatible = "qcom,wcn7850-pmu",
 		.data = &pwrseq_wcn7850_of_data,
+	},
+	{
+		.compatible = "qcom,wcn7861-pmu",
+		.data = &pwrseq_wcn7861_of_data,
 	},
 	{
 		.compatible = "qcom,wcn6750-pmu",

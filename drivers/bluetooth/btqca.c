@@ -423,7 +423,8 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				 * enabling software inband sleep
 				 * onto controller side.
 				 */
-				tlv_nvm->data[0] |= 0x80;
+				if (soc_type != QCA_WCN7861)
+					tlv_nvm->data[0] |= 0x80;
 
 				/* UART Baud Rate */
 				if (soc_type == QCA_WCN3950 ||
@@ -435,6 +436,14 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				break;
 
 			case EDL_TAG_ID_DEEP_SLEEP:
+				/* WCN7861 stores the IBS enable bit in the second byte. */
+				if (soc_type == QCA_WCN7861) {
+					if (tag_len < 2)
+						return -EINVAL;
+					tlv_nvm->data[1] |= 0x01;
+					break;
+				}
+
 				if (tag_len < 1)
 					return -EINVAL;
 
@@ -460,7 +469,8 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 				const u8 *data, enum qca_tlv_dnld_mode mode,
-				enum qca_btsoc_type soc_type)
+				enum qca_btsoc_type soc_type,
+				bool current_baud_download)
 {
 	struct sk_buff *skb;
 	struct edl_event_hdr *edl;
@@ -475,9 +485,22 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 	cmd[1] = seg_size;
 	memcpy(cmd + 2, data, seg_size);
 
-	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE)
-		return __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
-				      cmd);
+	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE) {
+		err = __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
+				     cmd);
+		/*
+		 * The Peach tuple exemption keeps the live transport below the
+		 * operating rate until the peripheral setup switches it to 8 Mbps.
+		 * Pace unacknowledged packets so the final synchronous command is
+		 * not queued behind the entire 219-KiB rampatch while its fixed HCI
+		 * command timer is already running. At this point the UART is active
+		 * at 8 Mbps after peripheral setup.
+		 */
+		if (!err && current_baud_download)
+			usleep_range(24000, 25000);
+
+		return err;
+	}
 
 	/* Unlike other SoC's sending version command response as payload to
 	 * VSE event. WCN3991 sends version command response as a payload to
@@ -613,7 +636,8 @@ static int qca_download_firmware(struct hci_dev *hdev,
 			config->dnld_mode = QCA_SKIP_EVT_NONE;
 
 		ret = qca_tlv_send_segment(hdev, segsize, segment,
-					   config->dnld_mode, soc_type);
+					   config->dnld_mode, soc_type,
+					   config->current_baud_download);
 		if (ret)
 			goto out;
 
@@ -765,6 +789,16 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	bt_dev_info(hdev, "QCA controller version 0x%08x", soc_ver);
 
 	config.user_baud_rate = baudrate;
+	if (soc_type == QCA_WCN7861) {
+		u32 product_id = le32_to_cpu(ver.product_id);
+		u32 soc_id = le32_to_cpu(ver.soc_id);
+		u16 tuple_rom = le16_to_cpu(ver.rom_ver);
+
+		config.current_baud_download =
+			((soc_id == 0x40210100 && tuple_rom == 0x0100) ||
+			 (soc_id == 0x40210200 && tuple_rom == 0x0200)) &&
+			(product_id == 0x1e || product_id == 0x21);
+	}
 
 	/* Firmware files to download are based on ROM version.
 	 * ROM version is derived from last two bytes of soc_ver.
@@ -782,7 +816,12 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	/* Download rampatch file */
 	config.type = TLV_TYPE_PATCH;
 	if (rampatch_name) {
+		size_t rlen = strlen(rampatch_name);
+
 		snprintf(config.fwname, sizeof(config.fwname), "qca/%s", rampatch_name);
+		if (rlen > 4 && (!strcmp(rampatch_name + rlen - 4, ".mbn") ||
+				 !strcmp(rampatch_name + rlen - 4, ".elf")))
+			config.type = ELF_TYPE_PATCH;
 	} else {
 		switch (soc_type) {
 		case QCA_QCA2066:
@@ -827,6 +866,12 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 			snprintf(config.fwname, sizeof(config.fwname),
 				 "qca/hmtbtfw%02x.tlv", rom_ver);
 			break;
+		case QCA_WCN7861:
+			/* Brahma/YLP stock ships the patch as .mbn (ELF). */
+			config.type = ELF_TYPE_PATCH;
+			snprintf(config.fwname, sizeof(config.fwname),
+				 "qca/brhbtfw%02x.mbn", rom_ver);
+			break;
 		default:
 			snprintf(config.fwname, sizeof(config.fwname),
 				 "qca/rampatch_%08x.bin", soc_ver);
@@ -849,6 +894,12 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		snprintf(config.fwname, sizeof(config.fwname),
 			 "qca/hpbtfw%02x.tlv", rom_ver);
 		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
+	} else if (err < 0 && !rampatch_name && soc_type == QCA_WCN7861) {
+		/* Fall back to a TLV rampatch if the ELF image is absent. */
+		config.type = TLV_TYPE_PATCH;
+		snprintf(config.fwname, sizeof(config.fwname),
+			 "qca/brhbtfw%02x.tlv", rom_ver);
+		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
 	}
 
 	if (err < 0) {
@@ -860,7 +911,8 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	/* Give the controller some time to get ready to receive the NVM */
 	msleep(10);
 
-	if (soc_type == QCA_QCA2066 || soc_type == QCA_WCN7850)
+	if (soc_type == QCA_QCA2066 || soc_type == QCA_WCN7850 ||
+	    soc_type == QCA_WCN7861)
 		qca_read_fw_board_id(hdev, &boardid);
 
 	/* Download NVM configuration */
@@ -921,6 +973,10 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 			qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
 				 "hmtnv", soc_type, ver, rom_ver, boardid);
 			break;
+		case QCA_WCN7861:
+			qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
+				 "brhbtnv", soc_type, ver, rom_ver, boardid);
+			break;
 		default:
 			snprintf(config.fwname, sizeof(config.fwname),
 				 "qca/nvm_%08x.bin", soc_ver);
@@ -949,6 +1005,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	case QCA_WCN6750:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7861:
 		err = qca_disable_soc_logging(hdev);
 		if (err < 0)
 			return err;
@@ -987,6 +1044,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7861:
 		/* get fw build info */
 		err = qca_read_fw_build_info(hdev);
 		if (err < 0)
@@ -1032,3 +1090,6 @@ EXPORT_SYMBOL_GPL(qca_set_bdaddr);
 MODULE_AUTHOR("Ben Young Tae Kim <ytkim@qca.qualcomm.com>");
 MODULE_DESCRIPTION("Bluetooth support for Qualcomm Atheros family");
 MODULE_LICENSE("GPL");
+MODULE_FIRMWARE("qca/brhbtfw20.mbn");
+MODULE_FIRMWARE("qca/brhbtfw20.tlv");
+MODULE_FIRMWARE("qca/brhbtnv20.b34");
