@@ -64,6 +64,9 @@ static void iris_add_session(struct iris_inst *inst)
 
 	mutex_lock(&core->lock);
 
+	if (core->removing)
+		return -ENODEV;
+
 	list_for_each_entry(iter, &core->instances, list)
 		count++;
 
@@ -124,7 +127,7 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	src_vq->drv_priv = inst;
 	src_vq->buf_struct_size = sizeof(struct iris_buffer);
 	src_vq->min_reqbufs_allocation = MIN_BUFFERS;
-	src_vq->dev = inst->core->dev;
+	src_vq->dev = iris_get_cb_dev(inst, BUF_INPUT);
 	src_vq->lock = &inst->ctx_q_lock;
 	ret = vb2_queue_init(src_vq);
 	if (ret)
@@ -138,7 +141,7 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	dst_vq->drv_priv = inst;
 	dst_vq->buf_struct_size = sizeof(struct iris_buffer);
 	dst_vq->min_reqbufs_allocation = MIN_BUFFERS;
-	dst_vq->dev = inst->core->dev;
+	dst_vq->dev = iris_get_cb_dev(inst, BUF_OUTPUT);
 	dst_vq->lock = &inst->ctx_q_lock;
 
 	return vb2_queue_init(dst_vq);
@@ -160,18 +163,28 @@ int iris_open(struct file *filp)
 	else
 		return -EINVAL;
 
+	down_read(&core->pm_ref_rwsem);
+	if (core->removing) {
+		up_read(&core->pm_ref_rwsem);
+		return -ENODEV;
+	}
+
 	ret = pm_runtime_resume_and_get(core->dev);
-	if (ret < 0)
+	if (ret < 0) {
+		up_read(&core->pm_ref_rwsem);
 		return ret;
+	}
 
 	ret = iris_core_init(core);
 	if (ret) {
 		dev_err(core->dev, "core init failed\n");
 		pm_runtime_put_sync(core->dev);
+		up_read(&core->pm_ref_rwsem);
 		return ret;
 	}
 
 	pm_runtime_put_sync(core->dev);
+	up_read(&core->pm_ref_rwsem);
 
 	inst = core->hfi_sys_ops->sys_get_instance();
 	if (!inst)
@@ -303,6 +316,11 @@ static void iris_check_num_queued_internal_buffers(struct iris_inst *inst, u32 p
 int iris_close(struct file *filp)
 {
 	struct iris_inst *inst = iris_get_inst(filp);
+	struct iris_core *core = inst->core;
+
+	mutex_lock(&core->lock);
+	inst->closing = true;
+	mutex_unlock(&core->lock);
 
 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
