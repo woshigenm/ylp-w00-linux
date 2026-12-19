@@ -3,9 +3,11 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+
 #include "drm/drm_bridge_connector.h"
 
 #include "msm_kms.h"
+#include "msm_sde_compat.h"
 #include "dsi.h"
 
 #define DSI_CLOCK_MASTER	DSI_0
@@ -488,6 +490,12 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	if (IS_ERR(connector)) {
 		DRM_ERROR("Unable to create bridge connector\n");
 		return PTR_ERR(connector);
+	}
+
+	ret = msm_sde_compat_init_connector(connector);
+	if (ret) {
+		DRM_ERROR("Unable to initialize sde compat connector\n");
+		return ret;
 	}
 
 	return 0;

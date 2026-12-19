@@ -33,6 +33,7 @@
 #include "dpu_vbif.h"
 #include "dpu_core_perf.h"
 #include "dpu_trace.h"
+#include "msm_sde_compat.h"
 
 /* layer mixer index on dpu_crtc */
 #define LEFT_MIXER 0
@@ -756,6 +757,7 @@ void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
+	msm_sde_compat_signal_fences(crtc->dev);
 }
 
 static int _dpu_crtc_check_and_setup_lm_bounds(struct drm_crtc *crtc,
@@ -1840,6 +1842,22 @@ static int dpu_crtc_late_register(struct drm_crtc *crtc)
 	return _dpu_crtc_init_debugfs(crtc);
 }
 
+static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc,
+					struct drm_crtc_state *state,
+					struct drm_property *property,
+					uint64_t val)
+{
+	return msm_sde_compat_crtc_set_property(crtc, state, property, val);
+}
+
+static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc,
+					const struct drm_crtc_state *state,
+					struct drm_property *property,
+					uint64_t *val)
+{
+	return msm_sde_compat_crtc_get_property(crtc, state, property, val);
+}
+
 static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
@@ -1854,6 +1872,8 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.disable_vblank = msm_crtc_disable_vblank,
 	.get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
 	.get_vblank_counter = dpu_crtc_get_vblank_counter,
+	.atomic_set_property = dpu_crtc_atomic_set_property,
+	.atomic_get_property = dpu_crtc_atomic_get_property,
 };
 
 static const struct drm_crtc_helper_funcs dpu_crtc_helper_funcs = {
@@ -1925,6 +1945,12 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 
 	/* save user friendly CRTC name for later */
 	snprintf(dpu_crtc->name, DPU_CRTC_NAME_SIZE, "crtc%u", crtc->base.id);
+
+	ret = msm_sde_compat_init_crtc(crtc);
+	if (ret) {
+		DPU_ERROR("failed to init sde compat properties, rc = %d\n", ret);
+		return ERR_PTR(ret);
+	}
 
 	/* initialize event handling */
 	spin_lock_init(&dpu_crtc->event_lock);

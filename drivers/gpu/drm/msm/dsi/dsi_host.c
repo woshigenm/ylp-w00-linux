@@ -99,6 +99,11 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 		DSI_CLK_CTRL_BYTECLK_ON | DSI_CLK_CTRL_ESCCLK_ON | \
 		DSI_CLK_CTRL_FORCE_ON_DYN_AHBM_HCLK)
 
+/* 6G host register offsets are relative to the shifted ctrl_base (+4). */
+#define REG_DSI_MISR_VIDEO_CTRL		0x000000a0
+#define REG_DSI_DSI_TIMING_FLUSH	0x000001e0
+#define REG_DSI_DSI_TIMING_DB_MODE	0x000001e4
+
 struct msm_dsi_host {
 	struct mipi_dsi_host base;
 
@@ -177,6 +182,7 @@ struct msm_dsi_host {
 	/* lane data parsed via DT */
 	int dlane_swap;
 	int num_data_lanes;
+	u32 data_lane_map[4];
 
 	/* from phy DT */
 	bool cphy_mode;
@@ -849,6 +855,8 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 		/* Do not swap RGB colors */
 		data = DSI_VID_CFG1_RGB_SWAP(SWAP_RGB);
 		dsi_write(msm_host, REG_DSI_VID_CFG1, 0);
+		/* Match stock: no timing double-buffering for video mode. */
+		dsi_write(msm_host, REG_DSI_DSI_TIMING_DB_MODE, 0);
 	} else {
 		/* Do not swap RGB colors */
 		data = DSI_CMD_CFG0_RGB_SWAP(SWAP_RGB);
@@ -928,6 +936,12 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 
 		dsi_write(msm_host, REG_DSI_LANE_CTRL,
 			lane_ctrl | DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST);
+	}
+
+	if (flags & MIPI_DSI_MODE_VIDEO) {
+		dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL, 0x3fd08);
+		dsi_write(msm_host, REG_DSI_MISR_VIDEO_CTRL, 0x10100);
+		dsi_write(msm_host, REG_DSI_DSI_TIMING_FLUSH, 1);
 	}
 
 	data |= DSI_CTRL_ENABLE;
@@ -1826,6 +1840,10 @@ static int dsi_host_parse_lane_data(struct msm_dsi_host *msm_host,
 			"failed to find data lane mapping, using default\n");
 		/* Set the number of date lanes to 4 by default. */
 		msm_host->num_data_lanes = 4;
+		msm_host->data_lane_map[0] = 0;
+		msm_host->data_lane_map[1] = 1;
+		msm_host->data_lane_map[2] = 2;
+		msm_host->data_lane_map[3] = 3;
 		return 0;
 	}
 
@@ -1843,6 +1861,9 @@ static int dsi_host_parse_lane_data(struct msm_dsi_host *msm_host,
 		DRM_DEV_ERROR(dev, "failed to read lane data\n");
 		return ret;
 	}
+
+	for (i = 0; i < num_lanes; i++)
+		msm_host->data_lane_map[i] = lane_map[i];
 
 	/*
 	 * compare DT specified physical-logical lane mappings with the ones
@@ -1910,8 +1931,11 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 	drm_dsc_set_const_params(dsc);
 	drm_dsc_set_rc_buf_thresh(dsc);
 
-	/* DPU supports only pre-SCR panels */
-	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
+	/*
+	 * Match stock DSC 1.2 RGB444 RC parameters used by the YLP-W00 panel
+	 * (vendor sde_dsc_helper.c uses the 1.2 444 table).
+	 */
+	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_2_444);
 	if (ret) {
 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
 		return ret;
@@ -2404,6 +2428,10 @@ void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
+
+	memcpy(clk_req->data_lanes, msm_host->data_lane_map,
+	       sizeof(clk_req->data_lanes));
+	clk_req->num_data_lanes = msm_host->num_data_lanes;
 
 	ret = cfg_hnd->ops->calc_clk_rate(msm_host, is_bonded_dsi);
 	if (ret) {
