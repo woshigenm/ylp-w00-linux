@@ -1386,7 +1386,7 @@ static int move_data_block(struct inode *inode, block_t bidx,
 	if (err)
 		goto out;
 
-	if (unlikely(dn.data_blkaddr == NULL_ADDR)) {
+	if (unlikely(!__is_valid_data_blkaddr(dn.data_blkaddr))) {
 		folio_clear_uptodate(folio);
 		err = -ENOENT;
 		goto put_out;

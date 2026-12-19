@@ -405,6 +405,10 @@ static int __init add_cma_heaps(void)
 		ret = __add_cma_heap(default_cma, DEFAULT_CMA_NAME);
 		if (ret)
 			return ret;
+		/* Vendor qseecomd allocates listener buffers from this heap name. */
+		ret = __add_cma_heap(default_cma, "qcom,qseecom");
+		if (ret)
+			return ret;
 	}
 
 	for (i = 0; (cma = dma_contiguous_get_area_by_idx(i)) != NULL; i++) {

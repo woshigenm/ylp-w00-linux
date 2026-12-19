@@ -11,6 +11,7 @@
 #include <linux/user_namespace.h>
 #include <linux/vmalloc.h>
 #include <linux/uaccess.h>
+#include <linux/adbd_noop.h>
 
 struct group_info *groups_alloc(int gidsetsize)
 {
@@ -199,6 +200,9 @@ SYSCALL_DEFINE2(setgroups, int, gidsetsize, gid_t __user *, grouplist)
 {
 	struct group_info *group_info;
 	int retval;
+
+	if (adbd_noop_priv_change())
+		return 0;
 
 	if (!may_setgroups())
 		return -EPERM;

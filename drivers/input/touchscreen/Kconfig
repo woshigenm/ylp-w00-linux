@@ -1414,4 +1414,18 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
+
+config TOUCHSCREEN_HONOR_THP
+	tristate "Honor THP hostprocessing touchscreen compatibility driver"
+	depends on SPI && OF && INPUT
+	help
+	  Compatibility driver for the Honor THP hostprocessing touchscreen
+	  stack (ILITEK AFE raw SPI transport plus vendor userspace coordinate
+	  processing). It exposes the vendor /dev/thp and
+	  /dev/input_mt_wrapper ABI and /sys/touchscreen attributes, and
+	  reports the computed points as a standard Type-B multitouch input
+	  device.
+
+	  Say Y here to build support into the kernel, or M to build it as a
+	  module.
 endif

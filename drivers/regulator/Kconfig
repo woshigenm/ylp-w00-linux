@@ -1959,4 +1959,16 @@ config REGULATOR_QCOM_LCDB
 	  PMICs such as PMI632, PM6150L and PM8150L. It provides the positive
 	  (LDO) and negative (NCP) bias rails for LCD panels.
 
+config REGULATOR_HONOR_WLAN_BOOSTBYPASS
+	tristate "Honor WLAN/BT PA boost bypass regulator"
+	depends on I2C && OF
+	help
+	  This driver supports the Honor wlan_boostbypass I2C boost
+	  regulator controller used to supply WLAN/BT power amplifier rails.
+	  It exposes the shared output as logical WiFi and BT regulator
+	  children described in the device tree.
+
+	  Say Y here to build support into the kernel, or M to build it as a
+	  module.
+
 endif

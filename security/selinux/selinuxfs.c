@@ -151,6 +151,16 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 
 	new_value = !!scan_value;
 
+	/*
+	 * Debug build for mainline Android bring-up: keep SELinux permissive.
+	 * Android init writes "1" to /sys/fs/selinux/enforce after loading the
+	 * policy; accept the write but do not leave permissive mode.
+	 */
+	if (new_value) {
+		pr_warn_ratelimited("SELinux: ignoring request to enable enforcing\n");
+		new_value = false;
+	}
+
 	old_value = enforcing_enabled();
 	if (new_value != old_value) {
 		length = avc_has_perm(current_sid(), SECINITSID_SECURITY,

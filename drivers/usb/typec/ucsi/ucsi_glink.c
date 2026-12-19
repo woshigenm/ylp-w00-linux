@@ -240,48 +240,26 @@ static const struct ucsi_operations pmic_glink_ucsi_ops = {
 
 static void pmic_glink_ucsi_read_ack(struct pmic_glink_ucsi *ucsi, const void *data, int len)
 {
-	u32 ret_code, resp_len, buf_len = 0;
-	u8 *buf;
+	struct ucsi_read_buf_resp_msg resp = {};
+	size_t copy_len;
 
-	if (ucsi->ucsi->version) {
-		if (ucsi->ucsi->version >= UCSI_VERSION_2_0) {
-			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v2_buf;
-			buf_len = UCSI_BUF_V2_SIZE;
-		} else {
-			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v1_buf;
-			buf_len = UCSI_BUF_V1_SIZE;
-		}
-	} else if (!ucsi->ucsi_registered) {
-		/*
-		 * If UCSI version is not known yet because device is not registered, choose buffer
-		 * size which best fits incoming data
-		 */
-		if (len > sizeof(struct pmic_glink_hdr) + UCSI_BUF_V2_SIZE) {
-			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v2_buf;
-			buf_len = UCSI_BUF_V2_SIZE;
-		} else {
-			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v1_buf;
-			buf_len = UCSI_BUF_V1_SIZE;
-		}
-	} else {
-		dev_err(ucsi->dev, "Device has been registered but UCSI version is still unknown\n");
-		return;
-	}
-
-	resp_len = sizeof(struct pmic_glink_hdr) + buf_len + sizeof(u32);
-
-	if (len > resp_len)
+	if (len < sizeof(struct pmic_glink_hdr))
 		return;
 
-	/* Ensure that buffer_len leaves space for ret_code to be read back from memory */
-	if (buf_len > len - sizeof(struct pmic_glink_hdr) - sizeof(u32))
-		buf_len = len - sizeof(struct pmic_glink_hdr) - sizeof(u32);
+	/*
+	 * Match the downstream qti_pmic_glink client: firmware may return a
+	 * shorter (v1) or full (v2) buffer, and ret_code sits at the end of
+	 * the fixed-size response struct. Zero-fill the remainder and always
+	 * complete the waiter, so a short response cannot turn into a 5 s
+	 * timeout and a stuck PPM initialization.
+	 */
+	copy_len = min_t(size_t, len, sizeof(resp));
+	memcpy(&resp, data, copy_len);
+	if (resp.ret_code)
+		dev_dbg(ucsi->dev, "UCSI read response ret_code=%u\n",
+			le32_to_cpu(resp.ret_code));
 
-	memcpy(&ret_code, buf + buf_len, sizeof(u32));
-	if (ret_code)
-		return;
-
-	memcpy(ucsi->read_buf, buf, buf_len);
+	memcpy(ucsi->read_buf, resp.buf.v2_buf, sizeof(ucsi->read_buf));
 	complete(&ucsi->read_ack);
 }
 

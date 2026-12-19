@@ -359,6 +359,8 @@ struct ufs_qcom_host {
 
 	struct ufs_host_params host_params;
 	u32 phy_gear;
+	struct regulator *vddp_ref_clk;
+	struct regulator *vccq_parent;
 
 	bool esi_enabled;
 	struct msi_msg esi_msg;

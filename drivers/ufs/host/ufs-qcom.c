@@ -15,6 +15,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/regulator/consumer.h>
 #include <linux/reset-controller.h>
 #include <linux/time.h>
 #include <linux/unaligned.h>
@@ -516,6 +517,26 @@ static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
 	return UFS_HS_G3;
 }
 
+static int ufs_qcom_set_vccq_fast(struct ufs_hba *hba)
+{
+	struct ufs_vreg *vccq = hba->vreg_info.vccq;
+	int ret;
+
+	if (!vccq ||
+	    !of_property_read_bool(hba->dev->of_node,
+				   "qcom,vccq-proxy-vote-supply"))
+		return 0;
+
+	ret = regulator_set_mode(vccq->reg, REGULATOR_MODE_FAST);
+	if (ret) {
+		dev_err(hba->dev, "failed to set vccq to FAST mode, ret = %d\n",
+			ret);
+		return ret;
+	}
+
+	return 0;
+}
+
 static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
@@ -533,6 +554,10 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 		host_params->hs_rate = PA_HS_MODE_A;
 
 	mode = host_params->hs_rate == PA_HS_MODE_B ? PHY_MODE_UFS_HS_B : PHY_MODE_UFS_HS_A;
+
+	ret = ufs_qcom_set_vccq_fast(hba);
+	if (ret)
+		return ret;
 
 	/* Reset UFS Host Controller and PHY */
 	ret = ufs_qcom_host_reset(hba);
@@ -1590,6 +1615,48 @@ static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 	return 0;
 }
 
+static void ufs_qcom_disable_supply(void *data)
+{
+	regulator_disable(data);
+}
+
+static int ufs_qcom_enable_supply(struct device *dev, const char *name,
+				   const char *max_prop,
+				   struct regulator **out)
+{
+	struct regulator *reg;
+	u32 max_uA;
+	int ret;
+
+	reg = devm_regulator_get_optional(dev, name);
+	if (IS_ERR(reg)) {
+		if (PTR_ERR(reg) == -ENODEV)
+			return 0;
+		return dev_err_probe(dev, PTR_ERR(reg),
+				     "failed to get %s supply\n", name);
+	}
+
+	if (!of_property_read_u32(dev->of_node, max_prop, &max_uA)) {
+		ret = regulator_set_load(reg, max_uA);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to set %s load to %u uA\n",
+					     name, max_uA);
+	}
+
+	ret = regulator_enable(reg);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable %s supply\n",
+				     name);
+
+	ret = devm_add_action_or_reset(dev, ufs_qcom_disable_supply, reg);
+	if (ret)
+		return ret;
+
+	*out = reg;
+	return 0;
+}
+
 /**
  * ufs_qcom_init - bind phy with controller
  * @hba: host controller instance
@@ -1675,6 +1742,18 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	ufs_qcom_parse_gear_limits(hba);
 
 	err = ufs_qcom_ice_init(host);
+	if (err)
+		goto out_variant_clear;
+
+	err = ufs_qcom_enable_supply(dev, "qcom,vddp-ref-clk",
+				     "qcom,vddp-ref-clk-max-microamp",
+				     &host->vddp_ref_clk);
+	if (err)
+		goto out_variant_clear;
+
+	err = ufs_qcom_enable_supply(dev, "qcom,vccq-parent",
+				     "qcom,vccq-parent-max-microamp",
+				     &host->vccq_parent);
 	if (err)
 		goto out_variant_clear;
 

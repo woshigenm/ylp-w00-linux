@@ -486,4 +486,17 @@ config BT_INTEL_PCIE
 
 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
 	  the kernel or say M to compile it as module (btintel_pcie)
+
+config BT_QCOM_PEACH_POWER
+	tristate "Honor Qualcomm Peach BT power compatibility driver"
+	depends on BT && RFKILL && GPIOLIB && REGULATOR && OF
+	help
+	  Compatibility power driver for the Qualcomm Peach/WCN786x combo
+	  chip on Honor YLP-W00. It exposes the vendor /dev/btpower ioctl
+	  ABI, controls BT_EN/WLAN_EN/SW_CTRL, regulators and RF clock, and
+	  registers the Bluetooth rfkill device while leaving the GENI
+	  UART available as /dev/ttyHS0 for the vendor Bluetooth HAL.
+
+	  Say Y here to build support into the kernel, or M to build it as
+	  a module.
 endmenu

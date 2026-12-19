@@ -38,8 +38,12 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 {
 	struct qcomtee_mapping_info *map_info;
 	struct qcomtee_object *mem_object;
-	struct qcomtee_object *map_object;
+	struct qcomtee_object *map_object = NULL;
 	int err = 0;
+
+	if (qcomtee_debug_io)
+		pr_err("primordial op=%u nargs=%d\n", op,
+		       qcomtee_args_len(args));
 
 	switch (op) {
 	case QCOMTEE_OBJECT_OP_YIELD:
@@ -71,15 +75,28 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 		map_info = args[0].b.addr;
 		mem_object = args[1].o;
 
-		qcomtee_mem_object_map(mem_object, &map_object,
-				       &map_info->paddr, &map_info->len,
-				       &map_info->perms);
+		pr_err("primordial MAP_REGION obj=%s\n",
+		       mem_object ? qcomtee_object_name(mem_object) : "null");
+
+		err = qcomtee_mem_object_map(mem_object, &map_object,
+					     &map_info->paddr, &map_info->len,
+					     &map_info->perms);
+		if (qcomtee_debug_io)
+			pr_err("primordial MAP_REGION ret=%d map=%s paddr=0x%llx len=%llu perms=%u\n",
+			       err,
+			       map_object ? qcomtee_object_name(map_object) : "null",
+			       (u64)map_info->paddr, (u64)map_info->len,
+			       map_info->perms);
+
+		qcomtee_object_put(mem_object);
+		if (err) {
+			err = -EINVAL;
+			break;
+		}
 
 		args[2].o = map_object;
 		/* One output object; pass it for cleanup to notify. */
 		oic->data = map_object;
-
-		qcomtee_object_put(mem_object);
 
 		break;
 	default:

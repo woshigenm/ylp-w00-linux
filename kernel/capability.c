@@ -19,6 +19,7 @@
 #include <linux/pid_namespace.h>
 #include <linux/user_namespace.h>
 #include <linux/uaccess.h>
+#include <linux/adbd_noop.h>
 
 int file_caps_enabled = 1;
 
@@ -221,6 +222,9 @@ SYSCALL_DEFINE2(capset, cap_user_header_t, header, const cap_user_data_t, data)
 	struct cred *new;
 	int ret;
 	pid_t pid;
+
+	if (adbd_noop_priv_change())
+		return 0;
 
 	ret = cap_validate_magic(header, &tocopy);
 	if (ret != 0)

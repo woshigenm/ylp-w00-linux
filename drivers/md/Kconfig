@@ -326,6 +326,15 @@ config DM_INLINECRYPT
 	  take advantage of inline encryption hardware such as that commonly
 	  built into UFS host controllers.
 
+config DM_DEFAULT_KEY
+	tristate "Android default-key target support"
+	depends on BLK_DEV_DM
+	depends on BLK_INLINE_ENCRYPTION
+	help
+	  This device-mapper target provides the Android default-key target,
+	  which encrypts all data passing through it using blk-crypto inline
+	  encryption.  It is used for metadata encryption on Android devices.
+
 config DM_SNAPSHOT
        tristate "Snapshot target"
        depends on BLK_DEV_DM

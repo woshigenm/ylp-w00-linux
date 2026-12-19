@@ -564,4 +564,7 @@ void arm_smmu_read_context_fault_info(struct arm_smmu_device *smmu, int idx,
 void arm_smmu_print_context_fault_info(struct arm_smmu_device *smmu, int idx,
 				       const struct arm_smmu_context_fault_info *cfi);
 
+int arm_smmu_get_context_bank_nr(struct iommu_domain *domain);
+int arm_smmu_get_asid_nr(struct iommu_domain *domain);
+
 #endif /* _ARM_SMMU_H */
