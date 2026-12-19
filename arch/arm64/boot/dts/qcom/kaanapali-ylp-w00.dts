@@ -10,6 +10,7 @@
 #include <dt-bindings/clock/qcom,rpmh.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/phy/phy.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "kaanapali.dtsi"
 
@@ -141,7 +142,7 @@
 		};
 	};
 
-	pmic-glink {
+	pmic_glink: pmic-glink {
 		compatible = "qcom,kaanapali-pmic-glink",
 			     "qcom,pmic-glink";
 		#address-cells = <1>;
@@ -1256,6 +1257,125 @@
 	status = "okay";
 };
 
+/*
+ * Mainline ASoC audio bring-up: WCD939x on SWR1 (RX) / SWR2 (TX) with
+ * LPASS RX/TX macros.  WSA amps and the Honor 6x Si-in PA array are not
+ * described here; YLP routes speakers through vendor Si-in hardware.
+ */
+/ {
+	ylp_sound: sound {
+		compatible = "qcom,kaanapali-sndcard", "qcom,sm8450-sndcard";
+		model = "YLP-W00-Audio";
+
+		audio-routing = "IN1_HPHL", "HPHL_OUT",
+				"IN2_HPHR", "HPHR_OUT",
+				"AMIC2", "MIC BIAS2",
+				"TX SWR_INPUT1", "ADC2_OUTPUT";
+
+		wcd-playback-dai-link {
+			link-name = "WCD Playback";
+
+			codec {
+				sound-dai = <&ylp_wcd 0>, <&swr1 0>,
+					    <&lpass_rxmacro 0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		wcd-capture-dai-link {
+			link-name = "WCD Capture";
+
+			codec {
+				sound-dai = <&ylp_wcd 1>, <&swr2 0>,
+					    <&lpass_txmacro 0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+	};
+
+	ylp_wcd: audio-codec {
+		compatible = "qcom,wcd9390-codec";
+		#sound-dai-cells = <1>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_wcd_reset>;
+		reset-gpios = <&tlmm 161 GPIO_ACTIVE_LOW>;
+
+		qcom,rx-device = <&ylp_wcd_rx>;
+		qcom,tx-device = <&ylp_wcd_tx>;
+
+		qcom,micbias1-microvolt = <2700000>;
+		qcom,micbias2-microvolt = <2700000>;
+		qcom,micbias3-microvolt = <2700000>;
+		qcom,micbias4-microvolt = <2700000>;
+
+		vdd-rxtx-supply = <&vreg_l15b_1p8>;
+		vdd-io-supply = <&vreg_l15b_1p8>;
+		vdd-buck-supply = <&vreg_l15b_1p8>;
+		vdd-px-supply = <&vreg_l15b_1p8>;
+		vdd-mic-bias-supply = <&vreg_bob1>;
+	};
+};
+
+&tlmm {
+	ylp_wcd_reset: wcd-reset-active-state {
+		pins = "gpio161";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+};
+
+&swr1 {
+	status = "okay";
+
+	ylp_wcd_rx: codec@0,4 {
+		compatible = "sdw20217010e00";
+		reg = <0 4>;
+		qcom,rx-port-mapping = <1 2 3 4 5 9>;
+	};
+};
+
+&swr2 {
+	status = "okay";
+
+	ylp_wcd_tx: codec@0,3 {
+		compatible = "sdw20217010e00";
+		reg = <0 3>;
+		qcom,tx-port-mapping = <2 2 3 4>;
+	};
+};
+
+&lpass_wsamacro {
+	status = "disabled";
+};
+
+&lpass_wsa2macro {
+	status = "disabled";
+};
+
+&swr0 {
+	status = "disabled";
+};
+
+&swr3 {
+	status = "disabled";
+};
+
 &i2c20 {
 	status = "okay";
 
@@ -1765,5 +1885,217 @@
 		function = "gpio";
 		bias-disable;
 		drive-strength = <2>;
+	};
+};
+
+/* Optional pogo keyboard/touchpad on QUPv3_1 SE0 (UART @ a80000). */
+&qupv3_1 {
+	pogo_uart: serial@a80000 {
+		compatible = "qcom,geni-uart";
+		reg = <0x0 0x00a80000 0x0 0x4000>;
+
+		interrupts = <GIC_SPI 828 IRQ_TYPE_LEVEL_HIGH>;
+
+		clocks = <&gcc GCC_QUPV3_WRAP1_S0_CLK>;
+		clock-names = "se";
+
+		interconnects = <&clk_virt MASTER_QUP_CORE_1 QCOM_ICC_TAG_ALWAYS
+				 &clk_virt SLAVE_QUP_CORE_1 QCOM_ICC_TAG_ALWAYS>,
+				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_QUP_1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		interconnect-names = "qup-core",
+				     "qup-config";
+
+		status = "okay";
+
+		keyboard {
+			compatible = "honor,ylp-pogo";
+
+			pinctrl-names = "rx", "tx", "idle";
+			pinctrl-0 = <&pogo_detect>, <&pogo_ls_dir>,
+				    <&pogo_adc_disable>, <&pogo_rx_line>,
+				    <&pogo_tx_default>, <&pogo_rx_data_en>;
+			pinctrl-1 = <&pogo_detect>, <&pogo_ls_dir>,
+				    <&pogo_adc_disable>, <&pogo_tx_line>,
+				    <&pogo_rx_default>, <&pogo_tx_data_en>;
+			pinctrl-2 = <&pogo_detect>, <&pogo_ls_dir>,
+				    <&pogo_adc_disable>, <&pogo_rx_default>,
+				    <&pogo_tx_suspend>;
+
+			detect-gpios = <&pmh0110_g_e0_gpios 13 GPIO_ACTIVE_LOW>;
+			power-sense-gpios = <&pmh0110_f_e0_gpios 12 GPIO_ACTIVE_HIGH>;
+			keyboard-data-supply = <&vreg_l1b_1p8>;
+
+			status = "okay";
+		};
+	};
+};
+
+&tlmm {
+	pogo_ls_dir: pogo-ls-dir-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+
+	pogo_rx_line: pogo-rx-line-state {
+		pins = "gpio81";
+		function = "qup1_se0";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	pogo_tx_line: pogo-tx-line-state {
+		pins = "gpio82";
+		function = "qup1_se0";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	pogo_rx_default: pogo-rx-default-state {
+		pins = "gpio81";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
+	pogo_tx_default: pogo-tx-default-state {
+		pins = "gpio82";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+
+	pogo_tx_suspend: pogo-tx-suspend-state {
+		pins = "gpio82";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
+};
+
+&pmh0110_g_e0_gpios {
+	pogo_detect: pogo-detect-state {
+		pins = "gpio13";
+		function = "normal";
+		input-enable;
+		bias-disable;
+		power-source = <0>;
+		qcom,drive-strength = <2>;
+	};
+};
+
+&pmh0110_f_e0_gpios {
+	pogo_rx_data_en: pogo-rx-data-en-state {
+		pins = "gpio6";
+		function = "normal";
+		input-disable;
+		output-enable;
+		output-low;
+		bias-disable;
+		power-source = <1>;
+		qcom,drive-strength = <2>;
+	};
+
+	pogo_tx_data_en: pogo-tx-data-en-state {
+		pins = "gpio6";
+		function = "normal";
+		input-disable;
+		output-enable;
+		output-high;
+		bias-disable;
+		power-source = <1>;
+		qcom,drive-strength = <2>;
+	};
+};
+
+&pmih0108_e1_gpios {
+	pogo_adc_disable: pogo-adc-disable-state {
+		pins = "gpio12";
+		function = "normal";
+		input-disable;
+		output-disable;
+		bias-disable;
+	};
+};
+
+/* Iris4 video codec: use the OEM-signed VPU 4.0 firmware staged from stock. */
+&iris {
+	firmware-name = "qcom/kaanapali/ylp-w00/vpu40_2v.mbn";
+	status = "okay";
+};
+
+/*
+ * Charge throttling safety net: the pmic-glink battery cooling device
+ * (qcom-battmgr-bat) steps FCC down when a PMIC die trips its 95 C
+ * passive threshold. Battery-temperature thermal protection is handled
+ * by the YLP-W00 software guard in qcom_battmgr.c until ADC Gen4 zones
+ * are available.
+ */
+&{/thermal-zones/pmh0101-thermal} {
+	cooling-maps {
+		pmh0101_charger_throttle: charger-throttle {
+			trip = <&pmh0101_trip0>;
+			cooling-device = <&pmic_glink THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/pmh0104-thermal} {
+	cooling-maps {
+		pmh0104_charger_throttle: charger-throttle {
+			trip = <&pmh0104_trip0>;
+			cooling-device = <&pmic_glink THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/pmh0110-d-thermal} {
+	cooling-maps {
+		pmh0110_d_charger_throttle: charger-throttle {
+			trip = <&pmh0110_d_trip0>;
+			cooling-device = <&pmic_glink THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/pmh0110-f-thermal} {
+	cooling-maps {
+		pmh0110_f_charger_throttle: charger-throttle {
+			trip = <&pmh0110_f_trip0>;
+			cooling-device = <&pmic_glink THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/pmh0110-g-thermal} {
+	cooling-maps {
+		pmh0110_g_charger_throttle: charger-throttle {
+			trip = <&pmh0110_g_trip0>;
+			cooling-device = <&pmic_glink THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/pmh0110-i-thermal} {
+	cooling-maps {
+		pmh0110_i_charger_throttle: charger-throttle {
+			trip = <&pmh0110_i_trip0>;
+			cooling-device = <&pmic_glink THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/pmih0108-thermal} {
+	cooling-maps {
+		pmih0108_charger_throttle: charger-throttle {
+			trip = <&pmih0108_trip0>;
+			cooling-device = <&pmic_glink THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
 	};
 };
