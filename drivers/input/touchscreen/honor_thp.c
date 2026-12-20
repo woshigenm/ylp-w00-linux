@@ -11,6 +11,7 @@
  * input events.
  */
 
+#include <linux/completion.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
@@ -222,6 +223,10 @@ struct thp_callback_event {
 #define THP_STATUS_TOUCH_SCENE		7
 #define THP_STATUS_STYLUS		12
 
+/* Values returned by the stock wrapper's GET_SCREEN_STATUS ioctl. */
+#define THP_SCREEN_STATUS_ON		8
+#define THP_SCREEN_STATUS_OFF		9
+
 #define THP_AFE_STATUS_FW_UPDATE	1
 #define THP_AFE_STATUS_SCREEN_ON		2
 #define THP_NORMAL_WORK_MODE		2
@@ -326,6 +331,9 @@ struct thp_state {
 	bool event_flag;
 	bool status_updated;
 	wait_queue_head_t wrapper_wq;
+	struct mutex grip_lock;
+	struct completion grip_ready;
+	u8 grip_data[0xd4];
 	struct input_dev *input_dev;
 	struct miscdevice thp_misc;
 	struct miscdevice wrapper_misc;
@@ -627,11 +635,13 @@ static void thp_set_power(struct thp_state *st, bool on)
 			dev_warn(st->dev, "failed to select active pinctrl: %d\n",
 				 ret);
 		st->suspended = false;
+		st->screen_status = THP_SCREEN_STATUS_ON;
 		thp_set_status(st, THP_STATUS_POWER, 1);
 		if (st->irq_enabled)
 			enable_irq(st->irq);
 	} else {
 		st->suspended = true;
+		st->screen_status = THP_SCREEN_STATUS_OFF;
 		if (st->irq_enabled)
 			disable_irq(st->irq);
 		thp_clear_frames(st);
@@ -953,8 +963,11 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 		       -EFAULT : 0;
 	}
 	case THP_IOCTL_CMD_SET_RESUME_STATUS:
-		if (arg == 3)
+		if (arg == 3) {
+			st->screen_status = THP_SCREEN_STATUS_ON;
 			thp_set_power(st, true);
+			wake_up_interruptible(&st->wrapper_wq);
+		}
 		return 0;
 	case THP_IOCTL_CMD_SPI_CMD_LOCK_PROC:
 		return 0;
@@ -1258,11 +1271,37 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 			return -EFAULT;
 		return 0;
 	}
-	case THP_INPUT_MT_WRAPPER_IOCTL_GET_GRIP_DATA:
-	case THP_INPUT_MT_WRAPPER_IOCTL_GET_CURRENT_GRIP_DATA: {
-		u8 grip[0xd4] = {};
+	case THP_INPUT_MT_WRAPPER_IOCTL_GET_GRIP_DATA: {
+		u8 grip[0xd4];
+		long err;
 
-		if (uarg && copy_to_user(uarg, grip, sizeof(grip)))
+		if (!uarg)
+			return -EINVAL;
+		/*
+		 * Match the stock ABI: block until the TSA/aptouch side
+		 * publishes a new report with SET_GRIP_DATA.  Returning
+		 * immediately with zeroed data makes vendor TpGripDataWork
+		 * spin and flood systemserver with grip callbacks.
+		 */
+		err = wait_for_completion_interruptible(&st->grip_ready);
+		if (err)
+			return err;
+		mutex_lock(&st->grip_lock);
+		memcpy(grip, st->grip_data, sizeof(grip));
+		mutex_unlock(&st->grip_lock);
+		if (copy_to_user(uarg, grip, sizeof(grip)))
+			return -EFAULT;
+		return 0;
+	}
+	case THP_INPUT_MT_WRAPPER_IOCTL_GET_CURRENT_GRIP_DATA: {
+		u8 grip[0xd4];
+
+		if (!uarg)
+			return -EINVAL;
+		mutex_lock(&st->grip_lock);
+		memcpy(grip, st->grip_data, sizeof(grip));
+		mutex_unlock(&st->grip_lock);
+		if (copy_to_user(uarg, grip, sizeof(grip)))
 			return -EFAULT;
 		return 0;
 	}
@@ -1273,6 +1312,11 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 			return -EINVAL;
 		if (copy_from_user(grip, uarg, sizeof(grip)))
 			return -EFAULT;
+		mutex_lock(&st->grip_lock);
+		memcpy(st->grip_data, grip, sizeof(grip));
+		if (!completion_done(&st->grip_ready))
+			complete(&st->grip_ready);
+		mutex_unlock(&st->grip_lock);
 		return 0;
 	}
 	default:
@@ -1598,7 +1642,6 @@ static const char * const thp_generic_names[] = {
 	"touch_wideth",
 	"hand_detect",
 	"tp_touchpad_window_enable",
-	"screen_status_switch",
 };
 
 static int thp_generic_index(const char *name)
@@ -1693,7 +1736,36 @@ THP_GENERIC_ATTR(touch_register_operation);
 THP_GENERIC_ATTR(touch_wideth);
 THP_GENERIC_ATTR(hand_detect);
 THP_GENERIC_ATTR(tp_touchpad_window_enable);
-THP_GENERIC_ATTR(screen_status_switch);
+
+static ssize_t thp_screen_status_switch_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	struct thp_state *st = g_thp;
+
+	if (!st)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", st->screen_status);
+}
+
+static ssize_t thp_screen_status_switch_store(struct device *dev,
+					      struct device_attribute *attr,
+					      const char *buf, size_t count)
+{
+	struct thp_state *st = g_thp;
+	int val;
+
+	if (!st)
+		return -ENODEV;
+	if (kstrtoint(buf, 0, &val) || (val != 0 && val != 1))
+		return -EINVAL;
+	st->screen_status = val ? THP_SCREEN_STATUS_ON : THP_SCREEN_STATUS_OFF;
+	wake_up_interruptible(&st->wrapper_wq);
+	return count;
+}
+static DEVICE_ATTR(screen_status_switch, 0644,
+		   thp_screen_status_switch_show,
+		   thp_screen_status_switch_store);
 
 static struct attribute *thp_attrs[] = {
 	&dev_attr_thp_status.attr,
@@ -1864,6 +1936,8 @@ static int thp_probe(struct spi_device *spi)
 	INIT_LIST_HEAD(&st->frame_list);
 	init_waitqueue_head(&st->frame_wq);
 	init_waitqueue_head(&st->wrapper_wq);
+	mutex_init(&st->grip_lock);
+	init_completion(&st->grip_ready);
 	st->frame_size = THP_AFE_FRAME_SIZE;
 	st->timeout_ms = THP_DEFAULT_TIMEOUT_MS;
 	st->block = true;
@@ -1873,6 +1947,7 @@ static int thp_probe(struct spi_device *spi)
 	st->status = BIT(THP_STATUS_POWER) | BIT(THP_STATUS_CHARGER) |
 		     BIT(THP_STATUS_WINDOW_UPDATE) |
 		     BIT(THP_STATUS_TOUCH_SCENE);
+	st->screen_status = THP_SCREEN_STATUS_ON;
 	st->input_cfg.abs_max_x = THP_MT_WRAPPER_MAX_X;
 	st->input_cfg.abs_max_y = THP_MT_WRAPPER_MAX_Y;
 	st->input_cfg.abs_max_z = THP_MT_WRAPPER_MAX_Z;
