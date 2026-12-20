@@ -526,6 +526,8 @@ struct task_group {
 	struct uclamp_se	uclamp_req[UCLAMP_CNT];
 	/* Effective clamp values used for a task group */
 	struct uclamp_se	uclamp[UCLAMP_CNT];
+	/* Latency sensitive hint (cpu.uclamp.latency_sensitive) */
+	unsigned int		latency_sensitive;
 #endif
 
 };
