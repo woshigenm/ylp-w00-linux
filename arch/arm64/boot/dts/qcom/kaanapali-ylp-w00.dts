@@ -83,6 +83,135 @@
 			no-map;
 		};
 
+		/*
+		 * Fixed-address firmware/hypervisor carveouts from the YLP-W00
+		 * stock device tree.  These ranges are owned by Gunyah, TZ and
+		 * the DSP/display PDs and are not accessible to Linux; leaving
+		 * them unreserved lets the page allocator hand out protected
+		 * pages, which then fault with synchronous external aborts.
+		 */
+		gunyah_hyp_mem: gunyah-hyp@80000000 {
+			reg = <0x0 0x80000000 0x0 0xe00000>;
+			no-map;
+		};
+
+		reserved_region_mem: reserved@80e00000 {
+			reg = <0x0 0x80e00000 0x0 0x400000>;
+			no-map;
+		};
+
+		xbl_dtlog_mem: xbl-dtlog@81a00000 {
+			reg = <0x0 0x81a00000 0x0 0x60000>;
+			no-map;
+		};
+
+		aop_image_mem: aop-image@81c00000 {
+			reg = <0x0 0x81c00000 0x0 0x60000>;
+			no-map;
+		};
+
+		aop_tme_uefi_merged_mem: aop-tme-uefi-merged@81c80000 {
+			reg = <0x0 0x81c80000 0x0 0x74000>;
+			no-map;
+		};
+
+		cpucp_scandump_mem: cpucp-scandump@82000000 {
+			reg = <0x0 0x82000000 0x0 0x380000>;
+			no-map;
+		};
+
+		adsp_mhi_mem: adsp-mhi@82380000 {
+			reg = <0x0 0x82380000 0x0 0x20000>;
+			no-map;
+		};
+
+		soccp_sdi_mem: soccp-sdi@823a0000 {
+			reg = <0x0 0x823a0000 0x0 0x40000>;
+			no-map;
+		};
+
+		pmic_minii_dump_mem: pmic-minii-dump@823e0000 {
+			reg = <0x0 0x823e0000 0x0 0x80000>;
+			no-map;
+		};
+
+		qup_fw_mem: qup-fw@82460000 {
+			reg = <0x0 0x82460000 0x0 0x18000>;
+			no-map;
+		};
+
+		pvm_fw_mem: pvm-fw@824a0000 {
+			reg = <0x0 0x824a0000 0x0 0x100000>;
+			no-map;
+		};
+
+		tz_stat_mem: tz-stat@82700000 {
+			reg = <0x0 0x82700000 0x0 0x100000>;
+			no-map;
+		};
+
+		spu_tz_shared_mem: spu-tz-shared@9fc80000 {
+			reg = <0x0 0x9fc80000 0x0 0x40000>;
+			no-map;
+		};
+
+		spu_modem_shared_mem: spu-modem-shared@9fcc0000 {
+			reg = <0x0 0x9fcc0000 0x0 0x40000>;
+			no-map;
+		};
+
+		spss_region_mem: spss-region@9fd00000 {
+			reg = <0x0 0x9fd00000 0x0 0x2e0000>;
+			no-map;
+		};
+
+		dcp_dtb_mem: dcp-dtb@a0050000 {
+			reg = <0x0 0xa0050000 0x0 0x80000>;
+			no-map;
+		};
+
+		dcp_mem: dcp@a00d0000 {
+			reg = <0x0 0xa00d0000 0x0 0x300000>;
+			no-map;
+		};
+
+		hypervisor_extended_heap_mem: hypervisor-extended-heap@c3dd0000 {
+			reg = <0x0 0xc3dd0000 0x0 0xa30000>;
+			no-map;
+		};
+
+		xbl_ramdump_mem: xbl-ramdump@d7800000 {
+			reg = <0x0 0xd7800000 0x0 0x1c0000>;
+			no-map;
+		};
+
+		global_sync_mem: global-sync@d7a00000 {
+			reg = <0x0 0xd7a00000 0x0 0x200000>;
+			no-map;
+		};
+
+		tz_merged_mem: tz-merged@d8000000 {
+			reg = <0x0 0xd8000000 0x0 0x800000>;
+			no-map;
+		};
+
+		rainbow_mem: rainbow@ff300000 {
+			compatible = "removed-dma-pool", "rainbow_mem";
+			reg = <0x0 0xff300000 0x0 0x400000>;
+			no-map;
+		};
+
+		bootfail_mem: bootfail@ff700000 {
+			compatible = "removed-dma-pool", "bootfail_mem";
+			reg = <0x0 0xff700000 0x0 0x800>;
+			no-map;
+		};
+
+		llcc_lpi_mem: llcc-lpi@ff800000 {
+			reg = <0x0 0xff800000 0x0 0x800000>;
+			no-map;
+		};
+
 	};
 
 	aliases {
@@ -958,6 +1087,8 @@
 };
 
 &pmih0108_e1_eusb2_repeater {
+	qcom,tune-usb2-amplitude = /bits/ 8 <0x0a>;
+	qcom,tune-usb2-preem = /bits/ 8 <0x06>;
 	vdd18-supply = <&vreg_l15b_1p8>;
 	vdd3-supply = <&vreg_l5b_3p1>;
 };
@@ -970,6 +1101,21 @@
 
 &sdhc_2 {
 	status = "disabled";
+};
+
+&pdp_mem {
+	/* Stock CP_UCP PDP carveout is 0x81200000-0x813fffff. */
+	reg = <0x0 0x81200000 0x0 0x200000>;
+};
+
+&soccp_mem {
+	/* Stock SOCCP carveout extends to 0xa0bcffff. */
+	reg = <0x0 0xa03d0000 0x0 0x800000>;
+};
+
+&soccp_dtb_mem {
+	/* Stock SOCCP DTB carveout sits at 0xa0bd0000 (not 0xa08d0000). */
+	reg = <0x0 0xa0bd0000 0x0 0x80000>;
 };
 
 &adspslpi_mem {
@@ -1082,6 +1228,14 @@
 		drive-strength = <2>;
 		bias-pull-down;
 	};
+
+	usb_port_select: usb-port-select-state {
+		pins = "gpio60";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-disable;
+	};
 };
 
 &uart7 {
@@ -1122,9 +1276,12 @@
 &usb {
 	status = "okay";
 	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
 	/delete-property/ usb-role-switch;
 	phys = <&usb_hsphy>;
 	phy-names = "usb2-phy";
+	pinctrl-names = "default";
+	pinctrl-0 = <&usb_port_select>;
 	qcom,select-utmi-as-pipe-clk;
 };
 
