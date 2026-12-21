@@ -880,18 +880,29 @@ err_exit_usb2_phy:
 	return ret;
 }
 
-static void dwc3_phy_exit(struct dwc3 *dwc)
+static int dwc3_phy_exit(struct dwc3 *dwc)
 {
-	int i;
+	int i, ret;
 
-	for (i = 0; i < dwc->num_usb3_ports; i++)
-		phy_exit(dwc->usb3_generic_phy[i]);
+	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		ret = phy_exit(dwc->usb3_generic_phy[i]);
+		if (ret) {
+			dwc->phy_exit_error = ret;
+			return ret;
+		}
+	}
 
-	for (i = 0; i < dwc->num_usb2_ports; i++)
-		phy_exit(dwc->usb2_generic_phy[i]);
+	for (i = 0; i < dwc->num_usb2_ports; i++) {
+		ret = phy_exit(dwc->usb2_generic_phy[i]);
+		if (ret) {
+			dwc->phy_exit_error = ret;
+			return ret;
+		}
+	}
 
 	usb_phy_shutdown(dwc->usb3_phy);
 	usb_phy_shutdown(dwc->usb2_phy);
+	return 0;
 }
 
 static int dwc3_phy_power_on(struct dwc3 *dwc)
@@ -931,18 +942,29 @@ err_power_off_usb2_phy:
 	return ret;
 }
 
-static void dwc3_phy_power_off(struct dwc3 *dwc)
+static int dwc3_phy_power_off(struct dwc3 *dwc)
 {
-	int i;
+	int i, ret;
 
-	for (i = 0; i < dwc->num_usb3_ports; i++)
-		phy_power_off(dwc->usb3_generic_phy[i]);
+	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		ret = phy_power_off(dwc->usb3_generic_phy[i]);
+		if (ret) {
+			dwc->phy_exit_error = ret;
+			return ret;
+		}
+	}
 
-	for (i = 0; i < dwc->num_usb2_ports; i++)
-		phy_power_off(dwc->usb2_generic_phy[i]);
+	for (i = 0; i < dwc->num_usb2_ports; i++) {
+		ret = phy_power_off(dwc->usb2_generic_phy[i]);
+		if (ret) {
+			dwc->phy_exit_error = ret;
+			return ret;
+		}
+	}
 
 	usb_phy_set_suspend(dwc->usb3_phy, 1);
 	usb_phy_set_suspend(dwc->usb2_phy, 1);
+	return 0;
 }
 
 static int dwc3_clk_enable(struct dwc3 *dwc)
@@ -991,13 +1013,25 @@ static void dwc3_clk_disable(struct dwc3 *dwc)
 	clk_disable_unprepare(dwc->bus_clk);
 }
 
-void dwc3_core_exit(struct dwc3 *dwc)
+int dwc3_core_exit(struct dwc3 *dwc)
 {
+	int ret;
+
+	if (dwc->phy_exit_error)
+		return dwc->phy_exit_error;
 	dwc3_event_buffers_cleanup(dwc);
-	dwc3_phy_power_off(dwc);
-	dwc3_phy_exit(dwc);
+	ret = dwc3_phy_power_off(dwc);
+	if (!ret)
+		ret = dwc3_phy_exit(dwc);
+	if (ret) {
+		WRITE_ONCE(dwc->gadget_irq_blocked, true);
+		dev_err(dwc->dev, "PHY shutdown incomplete: %d\n", ret);
+		return ret;
+	}
+	dwc->reconnect_pending = false;
 	dwc3_clk_disable(dwc);
 	reset_control_assert(dwc->reset);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(dwc3_core_exit);
 
@@ -2546,6 +2580,11 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 	int i;
 	int ret;
 
+	if (dwc->phy_exit_error)
+		return dwc->phy_exit_error;
+	if (dwc->reconnect_pending)
+		return -EBUSY;
+
 	if (!pm_runtime_suspended(dwc->dev) && !PMSG_IS_AUTO(msg)) {
 		dwc->susphy_state = (dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)) &
 				    DWC3_GUSB2PHYCFG_SUSPHY) ||
@@ -2561,20 +2600,25 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 
 	switch (dwc->current_dr_role) {
 	case DWC3_GCTL_PRTCAP_DEVICE:
-		if (pm_runtime_suspended(dwc->dev))
+		if (pm_runtime_suspended(dwc->dev)) {
+			if (!PMSG_IS_AUTO(msg)) {
+				WRITE_ONCE(dwc->gadget_irq_blocked, true);
+				synchronize_irq(dwc->irq_gadget);
+			}
 			break;
+		}
 		ret = dwc3_gadget_suspend(dwc);
 		if (ret)
 			return ret;
+		/* Close only our side of the shared IRQ, then drain both halves. */
+		if (!PMSG_IS_AUTO(msg))
+			WRITE_ONCE(dwc->gadget_irq_blocked, true);
 		synchronize_irq(dwc->irq_gadget);
-		dwc3_core_exit(dwc);
-		break;
+		return dwc3_core_exit(dwc);
 	case DWC3_GCTL_PRTCAP_HOST:
 		if (!PMSG_IS_AUTO(msg) &&
-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
-			dwc3_core_exit(dwc);
-			break;
-		}
+		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit))
+			return dwc3_core_exit(dwc);
 
 		/* Let controller to suspend HSPHY before PHY driver suspends */
 		if (dwc->dis_u2_susphy_quirk ||
@@ -2608,8 +2652,7 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 		}
 
 		dwc3_otg_exit(dwc);
-		dwc3_core_exit(dwc);
-		break;
+		return dwc3_core_exit(dwc);
 	default:
 		/* do nothing */
 		break;
@@ -2618,20 +2661,34 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 	return 0;
 }
 
-static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
+static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg, int *reconnect)
 {
 	int		ret;
 	u32		reg;
 	int		i;
 
+	if (dwc->phy_exit_error)
+		return dwc->phy_exit_error;
 	switch (dwc->current_dr_role) {
 	case DWC3_GCTL_PRTCAP_DEVICE:
+		if (dwc->reconnect_pending)
+			goto reconnect_gadget;
 		ret = dwc3_core_init_for_resume(dwc);
 		if (ret)
 			return ret;
 
 		dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_DEVICE, true);
-		dwc3_gadget_resume(dwc);
+		phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
+		phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
+		/* Publish core setup to the event handler before reconnect. */
+		smp_store_release(&dwc->gadget_irq_blocked, false);
+reconnect_gadget:
+		ret = dwc3_gadget_resume(dwc);
+		dwc->reconnect_pending = !!ret;
+		if (reconnect)
+			*reconnect = ret;
+		if (ret)
+			dev_err(dwc->dev, "gadget reconnect failed: %d\n", ret);
 		break;
 	case DWC3_GCTL_PRTCAP_HOST:
 		if (!PMSG_IS_AUTO(msg) &&
@@ -2726,8 +2783,9 @@ int dwc3_runtime_resume(struct dwc3 *dwc)
 {
 	struct device *dev = dwc->dev;
 	int		ret;
+	int reconnect = 0;
 
-	ret = dwc3_resume_common(dwc, PMSG_AUTO_RESUME);
+	ret = dwc3_resume_common(dwc, PMSG_AUTO_RESUME, &reconnect);
 	if (ret)
 		return ret;
 
@@ -2747,7 +2805,7 @@ int dwc3_runtime_resume(struct dwc3 *dwc)
 
 	pm_runtime_mark_last_busy(dev);
 
-	return 0;
+	return reconnect;
 }
 EXPORT_SYMBOL_GPL(dwc3_runtime_resume);
 
@@ -2808,6 +2866,7 @@ int dwc3_pm_resume(struct dwc3 *dwc)
 {
 	struct device *dev = dwc->dev;
 	int		ret = 0;
+	int		reconnect = 0;
 
 	pinctrl_pm_select_default_state(dev);
 
@@ -2816,9 +2875,12 @@ int dwc3_pm_resume(struct dwc3 *dwc)
 	if (ret)
 		goto out;
 
-	ret = dwc3_resume_common(dwc, PMSG_RESUME);
+	ret = dwc3_resume_common(dwc, PMSG_RESUME, &reconnect);
 	if (ret)
 		pm_runtime_set_suspended(dev);
+	else
+		/* A failed soft connect leaves a powered, accessible core. */
+		ret = reconnect;
 
 out:
 	pm_runtime_enable(dev);
