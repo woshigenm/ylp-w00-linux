@@ -87,7 +87,8 @@ struct thp_input_touch_data {
 	int major;
 	int minor;
 	int orientation;
-	unsigned int tool_type;
+	u16 tool_type;
+	u16 tool_value;
 };
 
 struct thp_mt_wrapper_ioctl_touch_data {
@@ -1022,17 +1023,20 @@ static void thp_report_touches(struct thp_state *st,
 			       struct thp_mt_wrapper_ioctl_touch_data *data)
 {
 	struct input_dev *input = st->input_dev;
+	unsigned int active = 0;
 	unsigned int i;
 
+	/*
+	 * Stock thp.ko uses MT protocol A on YLP-W00 (DT
+	 * support_b_protocol = <0>): no slots, each valid contact is
+	 * delimited by SYN_MT_REPORT, then BTN_TOUCH and SYN_REPORT.
+	 */
 	for (i = 0; i < THP_MT_WRAPPER_MAX_FINGERS; i++) {
 		struct thp_input_touch_data *t = &data->touch[i];
 
-		input_mt_slot(input, i);
-		input_mt_report_slot_state(input,
-					   t->tool_type ? MT_TOOL_PEN : MT_TOOL_FINGER,
-					   t->valid != 0);
 		if (!t->valid)
 			continue;
+		active++;
 		input_report_abs(input, ABS_MT_POSITION_X, t->x);
 		input_report_abs(input, ABS_MT_POSITION_Y, t->y);
 		input_report_abs(input, ABS_MT_PRESSURE, t->pressure);
@@ -1040,11 +1044,12 @@ static void thp_report_touches(struct thp_state *st,
 		input_report_abs(input, ABS_MT_TOUCH_MAJOR, t->major);
 		input_report_abs(input, ABS_MT_TOUCH_MINOR, t->minor);
 		input_report_abs(input, ABS_MT_ORIENTATION, t->orientation);
-		input_report_abs(input, ABS_MT_TOOL_TYPE,
-				 t->tool_type ? MT_TOOL_PEN : MT_TOOL_FINGER);
 		input_report_abs(input, ABS_MT_BLOB_ID, t->hand_side);
+		input_event(input, EV_SYN, SYN_MT_REPORT, 0);
 	}
-	input_report_key(input, BTN_TOUCH, data->t_num > 0);
+	if (!active)
+		input_event(input, EV_SYN, SYN_MT_REPORT, 0);
+	input_report_key(input, BTN_TOUCH, active > 0);
 	input_sync(input);
 }
 
@@ -1875,6 +1880,7 @@ static void thp_exit_sysfs(struct thp_state *st)
 static int thp_input_register(struct thp_state *st)
 {
 	struct input_dev *input;
+	unsigned int scale;
 	int ret;
 
 	input = devm_input_allocate_device(st->dev);
@@ -1889,14 +1895,19 @@ static int thp_input_register(struct thp_state *st)
 	__set_bit(EV_ABS, input->evbit);
 	__set_bit(BTN_TOUCH, input->keybit);
 	__set_bit(BTN_TOOL_FINGER, input->keybit);
-	__set_bit(BTN_TOOL_PEN, input->keybit);
-	input_set_capability(input, EV_KEY, BTN_TOOL_PEN);
+	__set_bit(INPUT_PROP_DIRECT, input->propbit);
+	/*
+	 * Match stock thp.ko dynamic-resolution behaviour: the TSA reports
+	 * coordinates multiplied by res_scale (10), so scale the MT axes
+	 * accordingly while ABS_X/ABS_Y keep the native panel range.
+	 */
+	scale = st->res_scale ? st->res_scale : 1;
 	input_set_abs_params(input, ABS_X, 0, THP_MT_WRAPPER_MAX_X - 1, 0, 0);
 	input_set_abs_params(input, ABS_Y, 0, THP_MT_WRAPPER_MAX_Y - 1, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_X, 0,
-			     THP_MT_WRAPPER_MAX_X - 1, 0, 0);
+			     THP_MT_WRAPPER_MAX_X * scale - 1, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0,
-			     THP_MT_WRAPPER_MAX_Y - 1, 0, 0);
+			     THP_MT_WRAPPER_MAX_Y * scale - 1, 0, 0);
 	input_set_abs_params(input, ABS_MT_PRESSURE, 0,
 			     THP_MT_WRAPPER_MAX_Z, 0, 0);
 	input_set_abs_params(input, ABS_MT_TRACKING_ID, 0,
@@ -1904,11 +1915,8 @@ static int thp_input_register(struct thp_state *st)
 	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 1, 0, 0);
 	input_set_abs_params(input, ABS_MT_TOUCH_MINOR, 0, 1, 0, 0);
 	input_set_abs_params(input, ABS_MT_ORIENTATION, -90, 90, 0, 0);
-	input_set_abs_params(input, ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX, 0, 0);
 	input_set_abs_params(input, ABS_MT_BLOB_ID, 0,
 			     THP_MT_WRAPPER_MAX_FINGERS, 0, 0);
-	input_mt_init_slots(input, THP_MT_WRAPPER_MAX_FINGERS,
-			    INPUT_MT_DIRECT);
 	ret = input_register_device(input);
 	if (ret)
 		return ret;
