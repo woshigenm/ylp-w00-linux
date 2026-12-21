@@ -2967,6 +2967,14 @@ config SND_SOC_TPA6130A2
 	tristate "Texas Instruments TPA6130A2 headphone amplifier"
 	depends on I2C
 
+config SND_SOC_YLP_SIA91XX
+	tristate "YLP-W00 Si-in SIA5118x/SIA9196 smart amplifier"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say Y or M to enable the minimal ASoC driver for the six Si-in
+	  SIA5118x/SIA9196 speaker amplifiers on YLP-W00.
+
 config SND_SOC_LPASS_MACRO_COMMON
 	tristate
 
