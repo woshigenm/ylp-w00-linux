@@ -75,8 +75,10 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 		map_info = args[0].b.addr;
 		mem_object = args[1].o;
 
-		pr_err("primordial MAP_REGION obj=%s\n",
-		       mem_object ? qcomtee_object_name(mem_object) : "null");
+		if (qcomtee_debug_io)
+			pr_err("primordial MAP_REGION obj=%s\n",
+			       mem_object ? qcomtee_object_name(mem_object) :
+					    "null");
 
 		err = qcomtee_mem_object_map(mem_object, &map_object,
 					     &map_info->paddr, &map_info->len,

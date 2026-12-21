@@ -1452,7 +1452,7 @@ int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)
 	} else {
 		ret = pm_runtime_resume_and_get(pwr->gmu_cx_pd);
 		if (!ret)
-			dev_info_ratelimited(device->dev,
+			dev_dbg_ratelimited(device->dev,
 				"[KGSL] cx gdsc on: %s rpm_suspended=%d\n",
 				dev_name(pwr->gmu_cx_pd),
 				pm_runtime_status_suspended(pwr->gmu_cx_pd));

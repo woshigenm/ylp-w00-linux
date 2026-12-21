@@ -2196,7 +2196,8 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 		return -EFAULT;
 
 	if (req.flags != ADSP_MMAP_ADD_PAGES) {
-		dev_err(dev, "flag not supported 0x%x\n", req.flags);
+		dev_err_once(dev, "flag not supported 0x%x\n",
+			     req.flags);
 
 		return -EINVAL;
 	}
