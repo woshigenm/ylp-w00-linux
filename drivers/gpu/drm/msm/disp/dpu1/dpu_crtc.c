@@ -757,7 +757,11 @@ void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
-	msm_sde_compat_signal_fences(crtc->dev);
+	if (!crtc->state->enable || !crtc->state->active ||
+	    crtc->state->active_changed)
+		msm_sde_compat_flush_fences(crtc->dev);
+	else
+		msm_sde_compat_signal_fences(crtc->dev);
 }
 
 static int _dpu_crtc_check_and_setup_lm_bounds(struct drm_crtc *crtc,
