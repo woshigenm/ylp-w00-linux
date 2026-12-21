@@ -172,6 +172,7 @@ enum dpu_enc_rc_states {
  * @idle_timeout:		idle timeout duration in milliseconds
  * @wide_bus_en:		wide bus is enabled on this interface
  * @dsc:			drm_dsc_config pointer, for DSC-enabled encoders
+ * @dsc_configured:		true once DSC registers are programmed for active video mode
  */
 struct dpu_encoder_virt {
 	struct drm_encoder base;
@@ -217,6 +218,7 @@ struct dpu_encoder_virt {
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
+	bool dsc_configured;
 };
 
 #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
@@ -1176,6 +1178,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	}
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
+	dpu_enc->dsc_configured = false;
 	DPU_DEBUG_ENC(dpu_enc, "\n");
 
 	priv = drm_enc->dev->dev_private;
@@ -1325,6 +1328,8 @@ void dpu_encoder_virt_runtime_resume(struct drm_encoder *drm_enc)
 	if (!dpu_enc->enabled)
 		goto out;
 
+	dpu_enc->dsc_configured = false;
+
 	if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.restore)
 		dpu_enc->cur_slave->ops.restore(dpu_enc->cur_slave);
 	if (dpu_enc->cur_master && dpu_enc->cur_master->ops.restore)
@@ -1372,6 +1377,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+	dpu_enc->dsc_configured = false;
 
 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
 
@@ -1435,6 +1441,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 
 	mutex_lock(&dpu_enc->enc_lock);
 	dpu_enc->enabled = false;
+	dpu_enc->dsc_configured = false;
 
 	trace_dpu_enc_disable(DRMID(drm_enc));
 
@@ -2210,8 +2217,23 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 		}
 	}
 
-	if (dpu_enc->dsc)
-		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
+	if (dpu_enc->dsc) {
+		bool vid_mode = dpu_enc->cur_master &&
+				dpu_enc->cur_master->intf_mode == INTF_MODE_VIDEO;
+		/*
+		 * Only skip re-programming on YLP-W00 (DPU 13+ video mode);
+		 * keep the generic upstream behaviour for every other board.
+		 */
+		bool keep_dsc = vid_mode && dpu_enc->cur_master &&
+				dpu_enc->cur_master->dpu_kms->catalog->mdss_ver->core_major_ver >= 13 &&
+				of_machine_is_compatible("honor,ylp-w00");
+
+		if (!keep_dsc || !dpu_enc->dsc_configured || needs_hw_reset ||
+		    dpu_enc->cur_master->enable_state != DPU_ENC_ENABLED) {
+			dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
+			dpu_enc->dsc_configured = true;
+		}
+	}
 }
 
 /**
@@ -2433,6 +2455,7 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 	if (dpu_enc->dsc) {
 		dpu_encoder_unprep_dsc(dpu_enc);
 		dpu_enc->dsc = NULL;
+		dpu_enc->dsc_configured = false;
 	}
 
 	intf_cfg.stream_sel = 0; /* Don't care value for video mode */
