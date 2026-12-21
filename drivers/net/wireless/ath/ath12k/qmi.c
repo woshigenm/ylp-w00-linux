@@ -640,6 +640,42 @@ static const struct qmi_elem_info qmi_wlanfw_phy_cap_resp_msg_v01_ei[] = {
 					   dynamic_ddr_support),
 	},
 	{
+		.data_type = QMI_OPT_FLAG,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x15,
+		.offset = offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
+				   aux_uc_support_valid),
+	},
+	{
+		.data_type = QMI_UNSIGNED_1_BYTE,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x15,
+		.offset = offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
+				   aux_uc_support),
+	},
+	{
+		.data_type = QMI_OPT_FLAG,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x16,
+		.offset = offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
+				   mcss_uc_support_valid),
+	},
+	{
+		.data_type = QMI_UNSIGNED_1_BYTE,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x16,
+		.offset = offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
+				   mcss_uc_support),
+	},
+	{
 		.data_type	= QMI_EOTI,
 		.array_type	= NO_ARRAY,
 		.tlv_type	= QMI_COMMON_TLV_TYPE,
@@ -1460,6 +1496,42 @@ static const struct qmi_elem_info qmi_wlanfw_cap_resp_msg_v01_ei[] = {
 		.ei_array	= qmi_wlanfw_dev_mem_info_s_v01_ei,
 	},
 	{
+		.data_type = QMI_OPT_FLAG,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x2b,
+		.offset = offsetof(struct qmi_wlanfw_cap_resp_msg_v01,
+				   ext_fw_bin_download_support_valid),
+	},
+	{
+		.data_type = QMI_UNSIGNED_1_BYTE,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x2b,
+		.offset = offsetof(struct qmi_wlanfw_cap_resp_msg_v01,
+				   ext_fw_bin_download_support),
+	},
+	{
+		.data_type = QMI_OPT_FLAG,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x2c,
+		.offset = offsetof(struct qmi_wlanfw_cap_resp_msg_v01,
+				   ext_fw_bin_download_bitmap_valid),
+	},
+	{
+		.data_type = QMI_UNSIGNED_4_BYTE,
+		.elem_len = 1,
+		.elem_size = sizeof(u32),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x2c,
+		.offset = offsetof(struct qmi_wlanfw_cap_resp_msg_v01,
+				   ext_fw_bin_download_bitmap),
+	},
+	{
 		.data_type	= QMI_EOTI,
 		.array_type	= NO_ARRAY,
 		.tlv_type	= QMI_COMMON_TLV_TYPE,
@@ -1613,6 +1685,22 @@ static const struct qmi_elem_info qmi_wlanfw_bdf_download_resp_msg_v01_ei[] = {
 		.ei_array	= qmi_response_type_v01_ei,
 	},
 	{
+		.data_type = QMI_OPT_FLAG,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x10,
+		.offset = offsetof(struct qmi_wlanfw_bdf_download_resp_msg_v01, flags_valid),
+	},
+	{
+		.data_type = QMI_UNSIGNED_8_BYTE,
+		.elem_len = 1,
+		.elem_size = sizeof(u64),
+		.array_type = NO_ARRAY,
+		.tlv_type = 0x10,
+		.offset = offsetof(struct qmi_wlanfw_bdf_download_resp_msg_v01, flags),
+	},
+	{
 		.data_type	= QMI_EOTI,
 		.array_type	= NO_ARRAY,
 		.tlv_type	= QMI_COMMON_TLV_TYPE,
@@ -1651,6 +1739,113 @@ static const struct qmi_elem_info qmi_wlanfw_m3_info_resp_msg_v01_ei[] = {
 		.array_type	= NO_ARRAY,
 		.tlv_type	= 0x02,
 		.offset		= offsetof(struct qmi_wlanfw_m3_info_resp_msg_v01, resp),
+		.ei_array	= qmi_response_type_v01_ei,
+	},
+	{
+		.data_type	= QMI_EOTI,
+		.array_type	= NO_ARRAY,
+		.tlv_type	= QMI_COMMON_TLV_TYPE,
+	},
+};
+
+static const struct qmi_elem_info qmi_wlanfw_qdss_config_req_msg_v01_ei[] = {
+	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x10,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   total_size_valid),
+	},
+	{
+		.data_type	= QMI_UNSIGNED_4_BYTE,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u32),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x10,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   total_size),
+	},
+	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x11,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   seg_id_valid),
+	},
+	{
+		.data_type	= QMI_UNSIGNED_4_BYTE,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u32),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x11,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   seg_id),
+	},
+	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x12,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   data_valid),
+	},
+	{
+		.data_type	= QMI_DATA_LEN,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u16),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x12,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   data_len),
+	},
+	{
+		.data_type	= QMI_UNSIGNED_1_BYTE,
+		.elem_len	= QMI_WLANFW_MAX_DATA_SIZE_V01,
+		.elem_size	= sizeof(u8),
+		.array_type	= VAR_LEN_ARRAY,
+		.tlv_type	= 0x12,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   data),
+	},
+	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x13,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   end_valid),
+	},
+	{
+		.data_type	= QMI_UNSIGNED_1_BYTE,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x13,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_req_msg_v01,
+					   end),
+	},
+	{
+		.data_type	= QMI_EOTI,
+		.array_type	= NO_ARRAY,
+		.tlv_type	= QMI_COMMON_TLV_TYPE,
+	},
+};
+
+static const struct qmi_elem_info qmi_wlanfw_qdss_config_resp_msg_v01_ei[] = {
+	{
+		.data_type	= QMI_STRUCT,
+		.elem_len	= 1,
+		.elem_size	= sizeof(struct qmi_response_type_v01),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x02,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_config_resp_msg_v01,
+					   resp),
 		.ei_array	= qmi_response_type_v01_ei,
 	},
 	{
@@ -2238,6 +2433,34 @@ device_cleanup:
 	return ret;
 }
 
+/* CNSS copies the stock root model into a 64-byte buffer (including NUL).
+ * This firmware identity is distinct from the mainline DT model.
+ */
+static void ath12k_qmi_ylp_identity(struct qmi_wlanfw_host_cap_req_msg_v01 *req)
+{
+	static const char model[] =
+		"Honor Technologies, Inc. YLP base on Canoe QRD + ST54L + Pandeiro";
+
+	memcpy(req->platform_name, model, 63);
+	req->platform_name[63] = '\0';
+	req->platform_name_valid = 1;
+	req->host_build_type = QMI_WLANFW_HOST_BUILD_TYPE_SECONDARY_V01;
+	req->host_build_type_valid = 1;
+
+	/* GNG 2.0 treats QDSS_CFG_MISS as permission to finish init at M3.
+	 * Keep its AUX window open and supply the stock config after AUX.
+	 */
+	req->feature_list &= ~BIT_ULL(CNSS_QDSS_CFG_MISS_V01);
+}
+
+/* The YLP Peach CNSS node has no qcom,sleep-clk-support property.
+ * Its stock host request omits TLV 0x13, including the non-QCOM bits.
+ */
+static bool ath12k_qmi_platform_caps(bool internal, bool peach, bool ylp)
+{
+	return internal && !(peach && ylp);
+}
+
 /* clang stack usage explodes if this is inlined */
 static noinline_for_stack
 int ath12k_qmi_host_cap_send(struct ath12k_base *ab)
@@ -2272,7 +2495,9 @@ int ath12k_qmi_host_cap_send(struct ath12k_base *ab)
 	/* BRINGUP: here we are piggybacking a lot of stuff using
 	 * internal_sleep_clock, should it be split?
 	 */
-	if (ab->hw_params->internal_sleep_clock) {
+	if (ath12k_qmi_platform_caps(ab->hw_params->internal_sleep_clock,
+				     ab->hw_rev == ATH12K_HW_WCN7861_HW20,
+				     of_machine_is_compatible("honor,ylp-w00"))) {
 		req.nm_modem_valid = 1;
 
 		/* Notify firmware that this is non-qualcomm platform. */
@@ -2295,6 +2520,19 @@ int ath12k_qmi_host_cap_send(struct ath12k_base *ab)
 		req.dynamic_mem_support_valid = 1;
 		req.dynamic_mem_support = 1;
 	}
+
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+	    of_machine_is_compatible("honor,ylp-w00")) {
+		ath12k_qmi_ylp_identity(&req);
+		ath12k_info(ab, "Peach host platform_len=%zu build=%u mem=%u dynamic=%u\n",
+			    strlen(req.platform_name), req.host_build_type,
+			    req.mem_cfg_mode, req.dynamic_mem_support);
+	}
+
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach host TLV13 valid=%u value=%u TLV27=%#llx M3=%u cache=%u\n",
+			    req.nm_modem_valid, req.nm_modem, req.feature_list,
+			    req.m3_support, req.m3_cache_support);
 
 	ret = qmi_txn_init(&ab->qmi.handle, &txn,
 			   qmi_wlanfw_host_cap_resp_msg_v01_ei, &resp);
@@ -2357,6 +2595,12 @@ static void ath12k_qmi_phy_cap_send(struct ath12k_base *ab)
 		goto out;
 	}
 
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach PHY aux_valid=%u aux=%u mcss_valid=%u mcss=%u ddr_valid=%u ddr=%u\n",
+			    resp.aux_uc_support_valid, resp.aux_uc_support,
+			    resp.mcss_uc_support_valid, resp.mcss_uc_support,
+			    resp.dynamic_ddr_support_valid, resp.dynamic_ddr_support);
+
 	if (resp.single_chip_mlo_support_valid && resp.single_chip_mlo_support)
 		ab->single_chip_mlo_support = true;
 
@@ -2380,6 +2624,8 @@ static void ath12k_qmi_phy_cap_send(struct ath12k_base *ab)
 	return;
 
 out:
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach PHY fallback rc=%d\n", ret);
 	/* If PHY capability not advertised then rely on default num link */
 	ab->qmi.num_radios = ab->hw_params->def_num_link;
 
@@ -2450,6 +2696,10 @@ static int ath12k_qmi_fw_ind_register_send(struct ath12k_base *ab)
 		ret = -EINVAL;
 		goto out;
 	}
+
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach IND_REGISTER status_valid=%u status=%#llx\n",
+			    resp->fw_status_valid, resp->fw_status);
 
 out:
 	kfree(resp);
@@ -2924,9 +3174,17 @@ out:
 	return ret;
 }
 
+/* Peach advertises host feature 6, but target capability 2 in TLV 0x1a
+ * independently controls whether WLFW accepts AUX after M3.
+ */
+static bool ath12k_qmi_aux_allowed(bool enabled, bool peach, bool valid, u64 caps)
+{
+	return enabled && (!peach || (valid && (caps & BIT_ULL(2))));
+}
+
 /* clang stack usage explodes if this is inlined */
 static noinline_for_stack
-int ath12k_qmi_request_target_cap(struct ath12k_base *ab)
+int ath12k_qmi_request_target_cap(struct ath12k_base *ab, bool *download_aux)
 {
 	struct qmi_wlanfw_cap_req_msg_v01 req = {};
 	struct qmi_wlanfw_cap_resp_msg_v01 resp = {};
@@ -2964,6 +3222,24 @@ int ath12k_qmi_request_target_cap(struct ath12k_base *ab)
 		ret = -EINVAL;
 		goto out;
 	}
+
+	/* Decode the newer optional fields without advertising or sending
+	 * the QCN9575 download command on the stock Peach service.
+	 */
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach CAP caps=%#llx ext_valid=%u ext=%u bitmap_valid=%u bitmap=%#x dev_mem=%u segments=%u\n",
+			    resp.fw_caps, resp.ext_fw_bin_download_support_valid,
+			    resp.ext_fw_bin_download_support, resp.ext_fw_bin_download_bitmap_valid,
+			    resp.ext_fw_bin_download_bitmap, resp.dev_mem_info_valid,
+			    ab->qmi.mem_seg_count);
+
+	*download_aux = ath12k_qmi_aux_allowed(ab->hw_params->fw.download_aux_ucode,
+					       ab->hw_rev == ATH12K_HW_WCN7861_HW20,
+					       resp.fw_caps_valid, resp.fw_caps);
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach target caps valid=%u bit2=%u download_aux=%u\n",
+			    resp.fw_caps_valid, !!(resp.fw_caps & BIT_ULL(2)),
+			    *download_aux);
 
 	if (resp.chip_info_valid) {
 		ab->qmi.target.chip_id = resp.chip_info.chip_id;
@@ -3079,6 +3355,7 @@ static int ath12k_qmi_load_file_target_mem(struct ath12k_base *ab,
 			memcpy(req->data, temp, req->data_len);
 		}
 
+		memset(&resp, 0, sizeof(resp));
 		ret = qmi_txn_init(&ab->qmi.handle, &txn,
 				   qmi_wlanfw_bdf_download_resp_msg_v01_ei,
 				   &resp);
@@ -3100,6 +3377,12 @@ static int ath12k_qmi_load_file_target_mem(struct ath12k_base *ab,
 		ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
 		if (ret < 0)
 			goto out;
+
+		if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+		    (!req->seg_id || req->end || resp.flags_valid || resp.resp.result))
+			ath12k_info(ab, "Peach BDF type=%u id=%x seg=%u rem=%u len=%u end=%u flags_valid=%u flags=%#llx\n",
+				    type, req->file_id, req->seg_id, req->total_size,
+				    req->data_len, req->end, resp.flags_valid, resp.flags);
 
 		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
 			ath12k_warn(ab, "qmi BDF download failed, result: %u, err: %u\n",
@@ -3225,91 +3508,99 @@ out:
 	return ret;
 }
 
+static void ath12k_qmi_free_mem_region(struct ath12k_base *ab,
+				       struct ath12k_fw_mem_region *mem)
+{
+	if (mem->vaddr)
+		dma_free_coherent(ab->dev, mem->total_size, mem->vaddr, mem->paddr);
+	*mem = (struct ath12k_fw_mem_region){};
+}
+
 static void ath12k_qmi_m3_free(struct ath12k_base *ab)
 {
-	struct m3_mem_region *m3_mem = &ab->qmi.m3_mem;
+	if (ab->hw_params->fw.m3_loader != ath12k_m3_fw_loader_remoteproc)
+		ath12k_qmi_free_mem_region(ab, &ab->qmi.m3_mem);
+}
 
-	if (ab->hw_params->fw.m3_loader == ath12k_m3_fw_loader_remoteproc)
-		return;
+static void ath12k_qmi_aux_uc_free(struct ath12k_base *ab)
+{
+	ath12k_qmi_free_mem_region(ab, &ab->qmi.aux_uc_mem);
+}
 
-	if (!m3_mem->vaddr)
-		return;
+/* One allocation per image. Keep the allocation length distinct from
+ * the size advertised to firmware on reuse.
+ */
+static int ath12k_qmi_fw_mem_load(struct ath12k_base *ab,
+				  struct ath12k_fw_mem_region *mem, const char *name,
+				  const void *data, size_t len)
+{
+	const struct firmware *fw = NULL;
+	int ret = 0;
 
-	dma_free_coherent(ab->dev, m3_mem->total_size,
-			  m3_mem->vaddr, m3_mem->paddr);
-	m3_mem->vaddr = NULL;
-	m3_mem->total_size = 0;
-	m3_mem->size = 0;
+	if (!data || !len) {
+		fw = ath12k_core_firmware_request(ab, name);
+		if (IS_ERR(fw))
+			return PTR_ERR(fw);
+		data = fw->data;
+		len = fw->size;
+	}
+
+	if (!len || len > U32_MAX) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (mem->vaddr && mem->total_size < len)
+		ath12k_qmi_free_mem_region(ab, mem);
+
+	if (!mem->vaddr) {
+		mem->vaddr = dma_alloc_coherent(ab->dev, len, &mem->paddr, GFP_KERNEL);
+		if (!mem->vaddr) {
+			mem->paddr = 0;
+			ret = -ENOMEM;
+			goto out;
+		}
+		mem->total_size = len;
+	}
+	memcpy(mem->vaddr, data, len);
+	mem->size = len;
+out:
+	release_firmware(fw);
+	return ret;
 }
 
 static int ath12k_qmi_m3_load(struct ath12k_base *ab)
 {
-	struct m3_mem_region *m3_mem = &ab->qmi.m3_mem;
-	const struct firmware *fw = NULL;
-	const void *m3_data;
-	char path[100];
-	size_t m3_len;
-	int ret;
+	return ath12k_qmi_fw_mem_load(ab, &ab->qmi.m3_mem, ATH12K_M3_FILE,
+				       ab->fw.m3_data, ab->fw.m3_len);
+}
 
-	if (ab->fw.m3_data && ab->fw.m3_len > 0) {
-		/* firmware-N.bin had a m3 firmware file so use that */
-		m3_data = ab->fw.m3_data;
-		m3_len = ab->fw.m3_len;
-	} else {
-		/* No m3 file in firmware-N.bin so try to request old
-		 * separate m3.bin.
-		 */
-		fw = ath12k_core_firmware_request(ab, ATH12K_M3_FILE);
-		if (IS_ERR(fw)) {
-			ret = PTR_ERR(fw);
-			ath12k_core_create_firmware_path(ab, ATH12K_M3_FILE,
-							 path, sizeof(path));
-			ath12k_err(ab, "failed to load %s: %d\n", path, ret);
-			return ret;
-		}
+static int ath12k_qmi_aux_uc_load(struct ath12k_base *ab)
+{
+	return ath12k_qmi_fw_mem_load(ab, &ab->qmi.aux_uc_mem, ATH12K_AUX_UC_FILE,
+				       ab->fw.aux_uc_data, ab->fw.aux_uc_len);
+}
 
-		m3_data = fw->data;
-		m3_len = fw->size;
-	}
+static bool ath12k_qmi_region_valid(const struct ath12k_fw_mem_region *mem, u64 mask)
+{
+	return mem->vaddr && mem->size && mem->size <= mem->total_size &&
+	       mem->paddr <= mask && mem->total_size - 1 <= mask - mem->paddr;
+}
 
-	/* In recovery/resume cases, M3 buffer is not freed, try to reuse that */
-	if (m3_mem->vaddr) {
-		if (m3_mem->total_size >= m3_len)
-			goto skip_m3_alloc;
+static bool ath12k_qmi_images_valid(const struct ath12k_fw_mem_region *m3,
+				    const struct ath12k_fw_mem_region *aux, u64 mask)
+{
+	if (!ath12k_qmi_region_valid(m3, mask) || !ath12k_qmi_region_valid(aux, mask))
+		return false;
 
-		/* Old buffer is too small, free and reallocate */
-		ath12k_qmi_m3_free(ab);
-	}
-
-	m3_mem->vaddr = dma_alloc_coherent(ab->dev,
-					   m3_len, &m3_mem->paddr,
-					   GFP_KERNEL);
-	if (!m3_mem->vaddr) {
-		ath12k_err(ab, "failed to allocate memory for M3 with size %zu\n",
-			   m3_len);
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	m3_mem->total_size = m3_len;
-
-skip_m3_alloc:
-	memcpy(m3_mem->vaddr, m3_data, m3_len);
-	m3_mem->size = m3_len;
-
-	ret = 0;
-
-out:
-	release_firmware(fw);
-
-	return ret;
+	return m3->paddr + m3->total_size - 1 < aux->paddr ||
+	       aux->paddr + aux->total_size - 1 < m3->paddr;
 }
 
 /* clang stack usage explodes if this is inlined */
 static noinline_for_stack
-int ath12k_qmi_wlanfw_m3_info_send(struct ath12k_base *ab)
+int ath12k_qmi_wlanfw_m3_info_send(struct ath12k_base *ab, bool stage_aux)
 {
-	struct m3_mem_region *m3_mem = &ab->qmi.m3_mem;
+	struct ath12k_fw_mem_region *m3_mem = &ab->qmi.m3_mem;
 	struct qmi_wlanfw_m3_info_req_msg_v01 req = {};
 	struct qmi_wlanfw_m3_info_resp_msg_v01 resp = {};
 	struct qmi_txn txn;
@@ -3323,6 +3614,30 @@ int ath12k_qmi_wlanfw_m3_info_send(struct ath12k_base *ab)
 		}
 		req.addr = m3_mem->paddr;
 		req.size = m3_mem->size;
+	}
+
+	/* Prepare locally before M3. Keep the CNSS wire order and require
+	 * successful M3 completion before publishing any AUX address.
+	 */
+	if (stage_aux) {
+		struct ath12k_fw_mem_region *aux = &ab->qmi.aux_uc_mem;
+		u64 mask = ab->dev->coherent_dma_mask;
+
+		ret = ath12k_qmi_aux_uc_load(ab);
+		if (ret) {
+			ath12k_err(ab, "Peach failed to stage AUX_UC: %d\n", ret);
+			return ret;
+		}
+		if (!ath12k_qmi_images_valid(m3_mem, aux, mask)) {
+			ath12k_err(ab, "Peach invalid coherent firmware regions\n");
+			return -ERANGE;
+		}
+		ath12k_info(ab, "Peach DMA coherent=%u stream=%u separate=1 M3_alloc=%u AUX_alloc=%u aligned4k=%d/%d\n",
+			    fls64(mask), fls64(dma_get_mask(ab->dev)),
+			    m3_mem->total_size, aux->total_size,
+			    IS_ALIGNED(m3_mem->paddr, SZ_4K), IS_ALIGNED(aux->paddr, SZ_4K));
+		ath12k_info(ab, "Peach staged M3=%u AUX_UC=%u bytes\n",
+			    req.size, ab->qmi.aux_uc_mem.size);
 	}
 
 	ret = qmi_txn_init(&ab->qmi.handle, &txn,
@@ -3357,94 +3672,23 @@ out:
 	return ret;
 }
 
-static void ath12k_qmi_aux_uc_free(struct ath12k_base *ab)
-{
-	struct m3_mem_region *aux_uc_mem = &ab->qmi.aux_uc_mem;
-
-	if (!aux_uc_mem->vaddr)
-		return;
-
-	dma_free_coherent(ab->dev, aux_uc_mem->total_size,
-			  aux_uc_mem->vaddr, aux_uc_mem->paddr);
-	aux_uc_mem->vaddr = NULL;
-	aux_uc_mem->total_size = 0;
-	aux_uc_mem->size = 0;
-}
-
-static int ath12k_qmi_aux_uc_load(struct ath12k_base *ab)
-{
-	struct m3_mem_region *aux_uc_mem = &ab->qmi.aux_uc_mem;
-	const struct firmware *fw = NULL;
-	const void *aux_uc_data;
-	char path[100];
-	size_t aux_uc_len;
-	int ret;
-
-	if (ab->fw.aux_uc_data && ab->fw.aux_uc_len > 0) {
-		/* firmware-N.bin had a aux_uc firmware file so use that */
-		aux_uc_data = ab->fw.aux_uc_data;
-		aux_uc_len = ab->fw.aux_uc_len;
-	} else {
-		/*
-		 * No aux_uc file in firmware-N.bin so try to request old
-		 * separate aux_ucode.bin.
-		 */
-		fw = ath12k_core_firmware_request(ab, ATH12K_AUX_UC_FILE);
-		if (IS_ERR(fw)) {
-			ret = PTR_ERR(fw);
-			ath12k_core_create_firmware_path(ab, ATH12K_AUX_UC_FILE,
-							 path, sizeof(path));
-			ath12k_err(ab, "failed to load %s: %d\n", path, ret);
-			return ret;
-		}
-
-		aux_uc_data = fw->data;
-		aux_uc_len = fw->size;
-	}
-
-	/* In recovery/resume cases, AUX_UC buffer is not freed, try to reuse that */
-	if (aux_uc_mem->vaddr) {
-		if (aux_uc_mem->total_size >= aux_uc_len)
-			goto copy;
-
-		/* Old buffer is too small, free and reallocate */
-		ath12k_qmi_aux_uc_free(ab);
-	}
-
-	aux_uc_mem->vaddr = dma_alloc_coherent(ab->dev, aux_uc_len,
-					       &aux_uc_mem->paddr, GFP_KERNEL);
-	if (!aux_uc_mem->vaddr) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	aux_uc_mem->total_size = aux_uc_len;
-
-copy:
-	memcpy(aux_uc_mem->vaddr, aux_uc_data, aux_uc_len);
-	aux_uc_mem->size = aux_uc_len;
-
-	ret = 0;
-
-out:
-	release_firmware(fw);
-
-	return ret;
-}
-
 static noinline_for_stack
-int ath12k_qmi_wlanfw_aux_uc_info_send(struct ath12k_base *ab)
+int ath12k_qmi_wlanfw_aux_uc_info_send(struct ath12k_base *ab,
+					      bool staged, u64 m3_ns)
 {
-	struct m3_mem_region *aux_uc_mem = &ab->qmi.aux_uc_mem;
+	struct ath12k_fw_mem_region *aux_uc_mem = &ab->qmi.aux_uc_mem;
 	struct qmi_wlanfw_aux_uc_info_req_msg_v01 req = {};
 	struct qmi_wlanfw_aux_uc_info_resp_msg_v01 resp = {};
 	struct qmi_txn txn;
-	int ret = 0;
+	u64 send_ns = 0, sent_ns = 0, wait_ns = 0;
+	int ret;
 
-	ret = ath12k_qmi_aux_uc_load(ab);
-	if (ret) {
-		ath12k_err(ab, "failed to load aux_uc firmware: %d\n", ret);
-		return ret;
+	if (!staged) {
+		ret = ath12k_qmi_aux_uc_load(ab);
+		if (ret) {
+			ath12k_err(ab, "failed to load aux_uc firmware: %d\n", ret);
+			return ret;
+		}
 	}
 
 	req.addr = aux_uc_mem->paddr;
@@ -3455,10 +3699,14 @@ int ath12k_qmi_wlanfw_aux_uc_info_send(struct ath12k_base *ab)
 	if (ret < 0)
 		goto out;
 
+	if (staged)
+		send_ns = ktime_get_ns();
 	ret = qmi_send_request(&ab->qmi.handle, NULL, &txn,
 			       QMI_WLANFW_AUX_UC_INFO_REQ_V01,
 			       QMI_WLANFW_AUX_UC_INFO_REQ_MSG_V01_MAX_MSG_LEN,
 			       qmi_wlanfw_aux_uc_info_req_msg_v01_ei, &req);
+	if (staged)
+		sent_ns = ktime_get_ns();
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		ath12k_warn(ab, "qmi failed to send AUX_UC information request, err = %d\n",
@@ -3467,6 +3715,8 @@ int ath12k_qmi_wlanfw_aux_uc_info_send(struct ath12k_base *ab)
 	}
 
 	ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
+	if (staged)
+		wait_ns = ktime_get_ns();
 	if (ret < 0) {
 		ath12k_warn(ab, "qmi failed AUX_UC information request %d\n", ret);
 		goto out;
@@ -3479,6 +3729,82 @@ int ath12k_qmi_wlanfw_aux_uc_info_send(struct ath12k_base *ab)
 		goto out;
 	}
 out:
+	if (staged)
+		ath12k_info(ab, "Peach host ns m3_ok=%llu aux_enter=%llu aux_sent_ret=%llu aux_wait_ret=%llu rc=%d\n",
+			    m3_ns, send_ns, sent_ns, wait_ns, ret);
+	return ret;
+}
+
+/* Configuration download only. Never request trace mode or trace memory. */
+static int ath12k_qmi_peach_qdss_config(struct ath12k_base *ab)
+{
+	struct qmi_wlanfw_qdss_config_req_msg_v01 *req;
+	const struct firmware *fw;
+	struct qmi_txn txn;
+	size_t offset = 0;
+	int ret = 0;
+
+	fw = ath12k_core_firmware_request(ab, ATH12K_PEACH_QDSS_FILE);
+	if (IS_ERR(fw))
+		return PTR_ERR(fw);
+
+	req = kzalloc_obj(*req);
+	if (!req) {
+		ret = -ENOMEM;
+		goto release;
+	}
+
+	req->total_size_valid = 1;
+	req->seg_id_valid = 1;
+	req->data_valid = 1;
+	req->end_valid = 1;
+	while (offset < fw->size) {
+		struct qmi_wlanfw_qdss_config_resp_msg_v01 resp = {
+			.resp.result = QMI_RESULT_FAILURE_V01,
+		};
+
+		/* CNSS supplies bytes remaining, including this segment. */
+		req->total_size = fw->size - offset;
+		req->data_len = min_t(u32, req->total_size, sizeof(req->data));
+		req->end = req->data_len == req->total_size;
+		memcpy(req->data, fw->data + offset, req->data_len);
+
+		ret = qmi_txn_init(&ab->qmi.handle, &txn,
+				   qmi_wlanfw_qdss_config_resp_msg_v01_ei, &resp);
+		if (ret < 0)
+			break;
+
+		ret = qmi_send_request(&ab->qmi.handle, NULL, &txn,
+				       QMI_WLANFW_QDSS_CONFIG_REQ_V01,
+				       QMI_WLANFW_QDSS_CONFIG_REQ_V01_MAX_LEN,
+				       qmi_wlanfw_qdss_config_req_msg_v01_ei, req);
+		if (ret < 0) {
+			qmi_txn_cancel(&txn);
+			break;
+		}
+
+		ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
+		if (ret < 0)
+			break;
+
+		ath12k_info(ab, "Peach QDSS config seg=%u rem=%u len=%u end=%u result=%u err=%u\n",
+			    req->seg_id, req->total_size, req->data_len, req->end,
+			    resp.resp.result, resp.resp.error);
+		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
+			ret = -EREMOTEIO;
+			break;
+		}
+		ret = 0;
+		offset += req->data_len;
+		req->seg_id++;
+	}
+	if (ret < 0)
+		ath12k_warn(ab, "Peach QDSS config failed seg=%u rc=%d\n",
+			    req->seg_id, ret);
+
+	kfree(req);
+release:
+	release_firmware(fw);
 	return ret;
 }
 
@@ -3705,6 +4031,9 @@ int ath12k_qmi_firmware_start(struct ath12k_base *ab,
 		return ret;
 	}
 
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach WLFW configured mode=%u\n", mode);
+
 	return 0;
 }
 
@@ -3847,9 +4176,11 @@ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
 {
 	struct ath12k_base *ab = qmi->ab;
 	const struct ath12k_hw_params *hw_params = ab->hw_params;
+	bool download_aux, stage_aux;
+	u64 m3_ns = 0;
 	int ret;
 
-	ret = ath12k_qmi_request_target_cap(ab);
+	ret = ath12k_qmi_request_target_cap(ab, &download_aux);
 	if (ret < 0) {
 		ath12k_warn(ab, "qmi failed to req target capabilities:%d\n", ret);
 		return ret;
@@ -3873,18 +4204,34 @@ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
 			ath12k_warn(ab, "qmi failed to load calibrated data :%d\n", ret);
 	}
 
-	ret = ath12k_qmi_wlanfw_m3_info_send(ab);
+	stage_aux = download_aux && ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+		    of_machine_is_compatible("honor,ylp-w00");
+	ret = ath12k_qmi_wlanfw_m3_info_send(ab, stage_aux);
 	if (ret < 0) {
 		ath12k_warn(ab, "qmi failed to send m3 info req:%d\n", ret);
 		return ret;
 	}
 
-	if (hw_params->fw.download_aux_ucode) {
-		ret = ath12k_qmi_wlanfw_aux_uc_info_send(ab);
+	if (stage_aux)
+		m3_ns = ktime_get_ns();
+	else if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach M3 accepted, AUX_UC %s\n",
+			    download_aux ? "send" : "skip");
+
+	if (download_aux) {
+		ret = ath12k_qmi_wlanfw_aux_uc_info_send(ab, stage_aux, m3_ns);
 		if (ret < 0) {
 			ath12k_warn(ab, "qmi failed to send aux_uc info req: %d\n", ret);
 			return ret;
 		}
+		if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+			ath12k_info(ab, "Peach AUX_UC accepted\n");
+	}
+
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+	    of_machine_is_compatible("honor,ylp-w00")) {
+		ret = ath12k_qmi_peach_qdss_config(ab);
+		ath12k_info(ab, "Peach QDSS config complete rc=%d\n", ret);
 	}
 
 	return ret;
@@ -3944,6 +4291,9 @@ static void ath12k_qmi_msg_mem_ready_cb(struct qmi_handle *qmi_hdl,
 	struct ath12k_base *ab = qmi->ab;
 
 	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi firmware memory ready indication\n");
+	if (qmi->ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(qmi->ab, "Peach indication 0x37 host_ns=%llu\n", ktime_get_ns());
+
 	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_FW_MEM_READY, NULL);
 }
 
@@ -3955,11 +4305,32 @@ static void ath12k_qmi_msg_fw_ready_cb(struct qmi_handle *qmi_hdl,
 	struct ath12k_qmi *qmi = container_of(qmi_hdl, struct ath12k_qmi, handle);
 	struct ath12k_base *ab = qmi->ab;
 
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach FW_READY indication (WLFW init done 0x38) host_ns=%llu\n",
+			    ktime_get_ns());
 	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi firmware ready\n");
 	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_FW_READY, NULL);
 }
 
+/* Observe legacy readiness separately. Only init-done drives the state machine. */
+static void ath12k_qmi_legacy_ready_cb(struct qmi_handle *hdl,
+				      struct sockaddr_qrtr *sq,
+				      struct qmi_txn *txn, const void *decoded)
+{
+	struct ath12k_qmi *qmi = container_of(hdl, struct ath12k_qmi, handle);
+
+	if (qmi->ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(qmi->ab, "Peach indication 0x21 host_ns=%llu\n", ktime_get_ns());
+}
+
 static const struct qmi_msg_handler ath12k_qmi_msg_handlers[] = {
+	{
+		.type = QMI_INDICATION,
+		.msg_id = 0x21,
+		.ei = qmi_wlanfw_fw_ready_ind_msg_v01_ei,
+		.decoded_size = sizeof(struct qmi_wlanfw_fw_ready_ind_msg_v01),
+		.fn = ath12k_qmi_legacy_ready_cb,
+	},
 	{
 		.type = QMI_INDICATION,
 		.msg_id = QMI_WLFW_REQUEST_MEM_IND_V01,
@@ -4079,6 +4450,16 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 				set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
 			break;
 		case ATH12K_QMI_EVENT_FW_READY:
+			/* A queued init indication must not erase a failed download
+			 * and submit WLAN mode on the first YLP bring-up.
+			 */
+			if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+			    test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags) &&
+			    !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags) &&
+			    of_machine_is_compatible("honor,ylp-w00")) {
+				ath12k_warn(ab, "Peach initial QMI rejection, WLAN mode withheld\n");
+				break;
+			}
 			clear_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
 			if (test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags)) {
 				if (ab->is_reset)
@@ -4092,6 +4473,8 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 			clear_bit(ATH12K_FLAG_CRASH_FLUSH,
 				  &ab->dev_flags);
 			ret = ath12k_core_qmi_firmware_ready(ab);
+			if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+				ath12k_info(ab, "Peach firmware start rc=%d\n", ret);
 			if (!ret)
 				set_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE,
 					&ab->dev_flags);

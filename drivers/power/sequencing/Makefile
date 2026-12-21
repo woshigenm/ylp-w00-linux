@@ -8,3 +8,4 @@ obj-$(CONFIG_POWER_SEQUENCING_RENESAS_PWRRDY) += pwrseq-renesas-pwrrdy.o
 obj-$(CONFIG_POWER_SEQUENCING_TH1520_GPU) += pwrseq-thead-gpu.o
 obj-$(CONFIG_POWER_SEQUENCING_PCIE_M2)	+= pwrseq-pcie-m2.o
 obj-$(CONFIG_POWER_SEQUENCING_KUNIT)	+= pwrseq-kunit.o
+obj-$(CONFIG_POWER_SEQUENCING_YLP_WCN7861) += pwrseq-ylp-wcn7861.o

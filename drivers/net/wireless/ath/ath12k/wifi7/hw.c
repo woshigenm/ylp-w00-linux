@@ -559,20 +559,20 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
 
 		.max_radios = 1,
 		.single_pdev_only = true,
-		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7850,
+		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7861,
 		.qmi_max_chunk_size = SZ_512K,
 		.internal_sleep_clock = true,
 
 		.hw_ops = &qcc2072_ops,
 		.ring_mask = &ath12k_wifi7_hw_ring_mask_wcn7850,
 
-		.host_ce_config = ath12k_wifi7_host_ce_config_wcn7850,
+		.host_ce_config = ath12k_wifi7_host_ce_config_peach,
 		.ce_count = 9,
-		.target_ce_config = ath12k_wifi7_target_ce_config_wlan_wcn7850,
+		.target_ce_config = ath12k_wifi7_target_ce_config_wlan_peach,
 		.target_ce_count = 9,
 		.svc_to_ce_map =
-			ath12k_wifi7_target_service_to_ce_map_wlan_wcn7850,
-		.svc_to_ce_map_len = 14,
+			ath12k_wifi7_target_service_to_ce_map_wlan_peach,
+		.svc_to_ce_map_len = 15,
 
 		.rxdma1_enable = false,
 		.num_rxdma_per_pdev = 2,
@@ -580,12 +580,8 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
 		.rx_mac_buf_ring = true,
 		.vdev_start_delay = true,
 
-		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
-				   BIT(NL80211_IFTYPE_AP) |
-				   BIT(NL80211_IFTYPE_P2P_DEVICE) |
-				   BIT(NL80211_IFTYPE_P2P_CLIENT) |
-				   BIT(NL80211_IFTYPE_P2P_GO),
-		.supports_monitor = true,
+		.interface_modes = BIT(NL80211_IFTYPE_STATION),
+		.supports_monitor = false,
 		.supports_cong_ctrl_max_msdus = false,
 
 		.idle_ps = true,
@@ -619,7 +615,6 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
 
 		.supports_sta_ps = true,
 
-		.acpi_guid = &wcn7850_uuid,
 		.supports_dynamic_smps_6ghz = false,
 
 		.iova_mask = 0,

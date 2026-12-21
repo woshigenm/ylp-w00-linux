@@ -4,6 +4,8 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <crypto/sha2.h>
+#include <linux/hex.h>
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -147,8 +149,9 @@ static int ath12k_core_continue_suspend_resume(struct ath12k_base *ab)
 	 * so pass 0 as a dummy pdev_id here.
 	 */
 	ar = ab->pdevs[0].ar;
+	/* Peach has no WoWLAN path. Refuse to suspend a live HIF. */
 	if (!ar || !ar->ah || ar->ah->state != ATH12K_HW_STATE_OFF)
-		return 0;
+		return ab->hw_rev == ATH12K_HW_WCN7861_HW20 ? -EBUSY : 0;
 
 	return 1;
 }
@@ -314,6 +317,77 @@ static int ath12k_core_create_bus_type_board_name(struct ath12k_base *ab, char *
 	return __ath12k_core_create_board_name(ab, name, name_len, false, true, true);
 }
 
+/* YLP-W00 VB stock profile. Keep the original file names, including W10.
+ * Check the same buffer that is subsequently passed to MHI or WLFW.
+ */
+static const struct peach_file {
+	const char *key;
+	const char *name;
+	size_t size;
+	const char *digest;
+} peach_files[] = {
+	{ ATH12K_AMSS_FILE, "amss20.bin", 7331904,
+	  "3f5ba8a9a6c578628a40213454c533fbf6f6d1fb6c6989126bae392747a021bf" },
+	{ "ylp_w10_bdwlan.elf", "ylp_w10_bdwlan.elf", 125432,
+	  "03e4883fea8747a93fce5c4423120d2fc4e270c6546786ae216e60e600565155" },
+	{ ATH12K_REGDB_FILE_NAME, "regdb.bin", 24278,
+	  "0adb724bc932a8e1aa9aadea35d9a9b68295c7a5d779c69aecea0d1ea773ecab" },
+	{ ATH12K_AUX_UC_FILE, "aux_ucode20.elf", 61440,
+	  "65be6319f01593673b576bb4a420ec7d19554f529c5d5cb7b6e83d612ef2c7a8" },
+	{ ATH12K_PEACH_QDSS_FILE, ATH12K_PEACH_QDSS_FILE, 6245,
+	  "4683d8683437a11172723dc5820801aaaf5eb082336875a7664142582cc90cbb" },
+	{ ATH12K_M3_FILE, "phy_ucode20.elf", 290816,
+	  "a743050f00790ebc40a07bb11b46c414f9fc3aaa58e8d447f87cf64a50e4324c" },
+};
+
+static const struct firmware *ath12k_peach_request(struct ath12k_base *ab,
+						   const char *file)
+{
+	u8 expected[SHA256_DIGEST_SIZE], digest[SHA256_DIGEST_SIZE];
+	const struct firmware *fw;
+	char path[100];
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(peach_files); i++) {
+		const struct peach_file *f = &peach_files[i];
+
+		if (strcmp(f->key, file))
+			continue;
+		ath12k_core_create_firmware_path(ab, f->name, path, sizeof(path));
+		ret = request_firmware(&fw, path, ab->dev);
+		if (ret)
+			return ERR_PTR(ret);
+		sha256(fw->data, fw->size, digest);
+		if (fw->size != f->size || hex2bin(expected, f->digest, sizeof(expected)) ||
+		    memcmp(expected, digest, sizeof(expected))) {
+			ath12k_err(ab, "Peach rejected %s\n", path);
+			release_firmware(fw);
+			return ERR_PTR(-EBADMSG);
+		}
+		ath12k_info(ab, "Peach verified %s (%zu bytes)\n", f->name, fw->size);
+		return fw;
+	}
+	return ERR_PTR(-ENOENT);
+}
+
+/* Reject an incomplete deployment before allocating MHI resources. */
+int ath12k_core_peach_preflight(struct ath12k_base *ab)
+{
+	const struct firmware *fw;
+	int i;
+
+	if (ab->hw_rev != ATH12K_HW_WCN7861_HW20)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(peach_files); i++) {
+		fw = ath12k_peach_request(ab, peach_files[i].key);
+		if (IS_ERR(fw))
+			return PTR_ERR(fw);
+		release_firmware(fw);
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ath12k_core_peach_preflight);
+
 const struct firmware *ath12k_core_firmware_request(struct ath12k_base *ab,
 						    const char *file)
 {
@@ -323,6 +397,9 @@ const struct firmware *ath12k_core_firmware_request(struct ath12k_base *ab,
 
 	if (!file)
 		return ERR_PTR(-ENOENT);
+
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		return ath12k_peach_request(ab, file);
 
 	ath12k_core_create_firmware_path(ab, file, path, sizeof(path));
 
@@ -562,6 +639,9 @@ int ath12k_core_fetch_bdf(struct ath12k_base *ab, struct ath12k_board_data *bd)
 	int bd_api;
 	int ret;
 
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		return ath12k_core_fetch_board_data_api_1(ab, bd, "ylp_w10_bdwlan.elf");
+
 	filename = ATH12K_BOARD_API2_FILE;
 
 	ret = ath12k_core_create_board_name(ab, boardname, sizeof(boardname));
@@ -617,6 +697,9 @@ int ath12k_core_fetch_regdb(struct ath12k_base *ab, struct ath12k_board_data *bd
 {
 	char boardname[BOARD_NAME_SIZE], default_boardname[BOARD_NAME_SIZE];
 	int ret;
+
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		return ath12k_core_fetch_board_data_api_1(ab, bd, ATH12K_REGDB_FILE_NAME);
 
 	ret = ath12k_core_create_board_name(ab, boardname, BOARD_NAME_SIZE);
 	if (ret) {
@@ -949,6 +1032,9 @@ static int ath12k_core_start(struct ath12k_base *ab)
 		goto err_hif_stop;
 	}
 
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach HTC target ready\n");
+
 	ret = ath12k_dp_htt_connect(ath12k_ab_to_dp(ab));
 	if (ret) {
 		ath12k_err(ab, "failed to connect to HTT: %d\n", ret);
@@ -974,6 +1060,9 @@ static int ath12k_core_start(struct ath12k_base *ab)
 		goto err_hif_stop;
 	}
 
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach WMI service ready\n");
+
 	ath12k_hal_cc_config(ab);
 
 	ret = ath12k_dp_rx_pdev_reo_setup(ab);
@@ -994,6 +1083,9 @@ static int ath12k_core_start(struct ath12k_base *ab)
 			   ret);
 		goto err_reo_cleanup;
 	}
+
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_info(ab, "Peach WMI unified ready\n");
 
 	/* put hardware to DBS mode */
 	if (ab->hw_params->single_pdev_only) {
@@ -1827,6 +1919,17 @@ int ath12k_core_pre_init(struct ath12k_base *ab)
 
 	param = &ath12k_mem_profile_based_param[ab->target_mem_mode];
 	ab->profile_param = param;
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
+		const struct firmware *fw = ath12k_peach_request(ab, ATH12K_AMSS_FILE);
+
+		if (IS_ERR(fw))
+			return PTR_ERR(fw);
+		ab->fw.api_version = 1;
+		ab->fw.fw = fw;
+		ab->fw.amss_data = fw->data;
+		ab->fw.amss_len = fw->size;
+		return 0;
+	}
 	ath12k_fw_map(ab);
 
 	return 0;

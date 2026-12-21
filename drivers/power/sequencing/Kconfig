@@ -13,6 +13,16 @@ menuconfig POWER_SEQUENCING
 
 if POWER_SEQUENCING
 
+config POWER_SEQUENCING_YLP_WCN7861
+	tristate "Honor YLP-W00 WCN7861 power sequencer"
+	depends on I2C && OF && GPIOLIB && REGULATOR
+	select REGMAP_I2C
+	help
+	  Manage YLP-W00 VB radio supplies and the shared SD360TR PA
+	  converter. Only the Bluetooth target is currently exposed.
+	  The converter uses stock always-on operation. This driver must
+	  not be used with other converter types or board revisions.
+
 config POWER_SEQUENCING_QCOM_WCN
 	tristate "Qualcomm WCN family PMU driver"
 	default m if ARCH_QCOM

@@ -6,6 +6,8 @@
 #ifndef ATH12K_PCI_H
 #define ATH12K_PCI_H
 
+#define WCN7861_DEVICE_ID		0x110e
+
 #include <linux/mhi.h>
 #include <linux/pci.h>
 
@@ -137,6 +139,7 @@ struct ath12k_pci {
 	const struct ath12k_pci_reg_base *reg_base;
 
 	u32 window_reg_addr;
+	int resume_error;
 };
 
 struct ath12k_pci_driver {

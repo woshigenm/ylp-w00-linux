@@ -14585,6 +14585,8 @@ ath12k_mac_setup_global_iface_comb(struct ath12k_hw *ah,
 static
 void ath12k_mac_cleanup_iface_comb(const struct ieee80211_iface_combination *iface_comb)
 {
+	if (!iface_comb)
+		return;
 	kfree(iface_comb[0].limits);
 	kfree(iface_comb);
 }
@@ -14617,6 +14619,10 @@ static int ath12k_mac_setup_iface_combinations(struct ath12k_hw *ah)
 
 	if (ah->num_radio == 1) {
 		ar = &ah->radio[0];
+
+		/* cfg80211 needs no combination for a single station. */
+		if (ar->ab->hw_params->interface_modes == BIT(NL80211_IFTYPE_STATION))
+			return 0;
 
 		if (ar->ab->hw_params->single_pdev_only)
 			n_combinations = 2;

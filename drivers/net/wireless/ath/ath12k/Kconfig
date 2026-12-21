@@ -2,6 +2,7 @@
 config ATH12K
 	tristate "Qualcomm Wi-Fi 7 support (ath12k)"
 	depends on MAC80211 && HAS_DMA && PCI
+	select CRYPTO_LIB_SHA256
 	select QCOM_QMI_HELPERS
 	select MHI_BUS
 	select QRTR

@@ -647,6 +647,64 @@ const struct ce_attr ath12k_wifi7_host_ce_config_wcn7850[] = {
 	},
 };
 
+/* Peach v2 normal (non direct-link) configuration. CE7 is inbound
+ * diagnostic WMI. CE5 has no posted buffers in this profile.
+ */
+#define PEACH_PIPE(n, dir, entries, bytes, flags) \
+	{ __cpu_to_le32(n), __cpu_to_le32(PIPEDIR_##dir), __cpu_to_le32(entries), \
+	  __cpu_to_le32(bytes), __cpu_to_le32(flags), 0 }
+
+const struct ce_pipe_config ath12k_wifi7_target_ce_config_wlan_peach[] = {
+	PEACH_PIPE(0, OUT, 32, 2048, 0),
+	PEACH_PIPE(1, IN, 32, 2048, 0),
+	PEACH_PIPE(2, IN, 32, 3520, 0),
+	PEACH_PIPE(3, OUT, 32, 3520, 0),
+	PEACH_PIPE(4, OUT, 256, 256, CE_ATTR_DIS_INTR),
+	PEACH_PIPE(5, IN, 0, 2048, 0),
+	PEACH_PIPE(6, INOUT, 32, 16384, 0),
+	PEACH_PIPE(7, IN, 32, 2048, 0),
+	PEACH_PIPE(8, INOUT, 32, 16384, 0),
+};
+#undef PEACH_PIPE
+
+#define PEACH_SVC(id, dir, n) \
+	{ __cpu_to_le32(ATH12K_HTC_SVC_ID_##id), __cpu_to_le32(PIPEDIR_##dir), \
+	  __cpu_to_le32(n) }
+
+const struct service_to_pipe ath12k_wifi7_target_service_to_ce_map_wlan_peach[] = {
+	PEACH_SVC(WMI_DATA_VO, OUT, 3),
+	PEACH_SVC(WMI_DATA_VO, IN, 2),
+	PEACH_SVC(WMI_DATA_BK, OUT, 3),
+	PEACH_SVC(WMI_DATA_BK, IN, 2),
+	PEACH_SVC(WMI_DATA_BE, OUT, 3),
+	PEACH_SVC(WMI_DATA_BE, IN, 2),
+	PEACH_SVC(WMI_DATA_VI, OUT, 3),
+	PEACH_SVC(WMI_DATA_VI, IN, 2),
+	PEACH_SVC(WMI_CONTROL, OUT, 3),
+	PEACH_SVC(WMI_CONTROL, IN, 2),
+	PEACH_SVC(RSVD_CTRL, OUT, 0),
+	PEACH_SVC(RSVD_CTRL, IN, 2),
+	PEACH_SVC(HTT_DATA_MSG, OUT, 4),
+	PEACH_SVC(HTT_DATA_MSG, IN, 1),
+	PEACH_SVC(WMI_CONTROL_DIAG, IN, 7),
+};
+#undef PEACH_SVC
+
+const struct ce_attr ath12k_wifi7_host_ce_config_peach[] = {
+	[0] = { .src_nentries = 16, .src_sz_max = 2048 },
+	[1] = { .src_sz_max = 2048, .dest_nentries = 512,
+		.recv_cb = ath12k_htc_rx_completion_handler },
+	[2] = { .src_sz_max = 3520, .dest_nentries = 256,
+		.recv_cb = ath12k_htc_rx_completion_handler },
+	[3] = { .src_nentries = 32, .src_sz_max = 3520 },
+	[4] = { .flags = CE_ATTR_DIS_INTR, .src_nentries = 256, .src_sz_max = 256 },
+	[5] = { .flags = CE_ATTR_DIS_INTR, .src_sz_max = 2048 },
+	[6] = { .flags = CE_ATTR_DIS_INTR },
+	[7] = { .src_sz_max = 2048, .dest_nentries = 32,
+		.recv_cb = ath12k_htc_rx_completion_handler },
+	[8] = { .flags = CE_ATTR_DIS_INTR },
+};
+
 /* Copy Engine (CE) configs for IPQ5332 */
 /* Target firmware's Copy Engine configuration. */
 const struct ce_pipe_config ath12k_wifi7_target_ce_config_wlan_ipq5332[] = {
