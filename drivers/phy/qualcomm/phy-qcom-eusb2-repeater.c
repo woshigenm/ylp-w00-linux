@@ -138,56 +138,84 @@ static int eusb2_repeater_init_vregs(struct eusb2_repeater *rptr)
 	return devm_regulator_bulk_get(dev, num, rptr->vregs);
 }
 
+struct eusb2_tune {
+	const char *property;
+	u8 reg;
+	u8 mask;
+};
+
+static const struct eusb2_tune eusb2_tunes[] = {
+	{ "qcom,tune-usb2-amplitude", EUSB2_TUNE_IUSB2, GENMASK(3, 0) },
+	{ "qcom,squelch-detector-bp", EUSB2_TUNE_SQUELCH_U, GENMASK(2, 0) },
+	{ NULL, EUSB2_TUNE_USB2_SLEW, GENMASK(2, 0) },
+	{ "qcom,tune-usb2-preem", EUSB2_TUNE_USB2_PREEM, GENMASK(2, 0) },
+	{ "qcom,tune-usb2-disc-thres", EUSB2_TUNE_HSDISC, GENMASK(2, 0) },
+	{ "qcom,tune-res-fsdif", EUSB2_TUNE_RES_FSDIF, GENMASK(2, 0) },
+};
+
+static int eusb2_repeater_tune(struct eusb2_repeater *rptr, const struct eusb2_tune *tune)
+{
+	struct device_node *np = rptr->dev->of_node;
+	s32 bp;
+	u8 val;
+	int i;
+
+	if (tune->reg == EUSB2_TUNE_SQUELCH_U) {
+		if (!of_property_read_s32(np, tune->property, &bp)) {
+			for (i = 0; i < ARRAY_SIZE(squelch_detector); i++)
+				if (squelch_detector[i] == bp)
+					return regmap_update_bits(rptr->regmap, tune->reg,
+								  tune->mask, i);
+			return -EINVAL;
+		}
+	} else if (tune->property && !of_property_read_u8(np, tune->property, &val)) {
+		if (val & ~tune->mask)
+			return -EINVAL;
+		return regmap_update_bits(rptr->regmap, tune->reg, tune->mask, val);
+	}
+
+	for (i = 0; i < rptr->cfg->init_tbl_num; i++) {
+		const struct eusb2_repeater_init_tbl_reg *init = &rptr->cfg->init_tbl[i];
+
+		if (init->reg == tune->reg)
+			return regmap_update_bits(rptr->regmap, tune->reg, tune->mask, init->value);
+	}
+	return 0;
+}
+
 static int eusb2_repeater_init(struct phy *phy)
 {
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
-	struct device_node *np = rptr->dev->of_node;
 	struct regmap *regmap = rptr->regmap;
-	u32 poll_val;
-	s32 dt_val;
-	int ret;
-	int i;
-	u8 val;
+	unsigned int status;
+	int i, ret;
 
 	ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
 	if (ret)
 		return ret;
 
-	regmap_write(regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN);
+	ret = regmap_update_bits(regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN, EUSB2_RPTR_EN);
+	if (ret)
+		goto disable_vregs;
 
-	/* Write registers from init table */
-	for (int i = 0; i < rptr->cfg->init_tbl_num; i++)
-		regmap_write(regmap, rptr->cfg->init_tbl[i].reg,
-			     rptr->cfg->init_tbl[i].value);
-
-	/* Override registers from devicetree values */
-	if (!of_property_read_u8(np, "qcom,tune-usb2-preem", &val))
-		regmap_write(regmap, EUSB2_TUNE_USB2_PREEM, val);
-
-	if (!of_property_read_u8(np, "qcom,tune-usb2-disc-thres", &val))
-		regmap_write(regmap, EUSB2_TUNE_HSDISC, val);
-
-	if (!of_property_read_u8(np, "qcom,tune-usb2-amplitude", &val))
-		regmap_write(regmap, EUSB2_TUNE_IUSB2, val);
-
-	if (!of_property_read_u8(np, "qcom,tune-res-fsdif", &val))
-		regmap_write(regmap, EUSB2_TUNE_RES_FSDIF, val);
-
-	if (!of_property_read_s32(np, "qcom,squelch-detector-bp", &dt_val)) {
-		for (i = 0; i < ARRAY_SIZE(squelch_detector); i++) {
-			if (squelch_detector[i] == dt_val) {
-				regmap_write(regmap, EUSB2_TUNE_SQUELCH_U, i);
-				break;
-			}
+	/* Apply the board setting or its PMIC default once per field. */
+	for (i = 0; i < ARRAY_SIZE(eusb2_tunes); i++) {
+		ret = eusb2_repeater_tune(rptr, &eusb2_tunes[i]);
+		if (ret) {
+			dev_err(rptr->dev, "failed to tune register %#x: %d\n",
+				eusb2_tunes[i].reg, ret);
+			goto disable_vregs;
 		}
 	}
 
-	/* Wait for status OK */
-	ret = regmap_read_poll_timeout(regmap, EUSB2_RPTR_STATUS, poll_val,
-				       poll_val & RPTR_OK, 10, 5);
-	if (ret)
-		dev_err(rptr->dev, "initialization timed-out\n");
+	ret = regmap_read_poll_timeout(regmap, EUSB2_RPTR_STATUS, status,
+				       status & RPTR_OK, 10, 5);
+	if (!ret)
+		return 0;
+	dev_err(rptr->dev, "failed to obtain repeater ready status: %d\n", ret);
 
+disable_vregs:
+	regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
 	return ret;
 }
 
@@ -195,33 +223,28 @@ static int eusb2_repeater_set_mode(struct phy *phy,
 				   enum phy_mode mode, int submode)
 {
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
-	struct regmap *regmap = rptr->regmap;
+	bool force;
+	int ret;
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
-		/*
-		 * CM.Lx is prohibited when repeater is already into Lx state as
-		 * per eUSB 1.2 Spec. Below implement software workaround until
-		 * PHY and controller is fixing seen observation.
-		 */
-		regmap_write(regmap, EUSB2_FORCE_EN_5, F_CLK_19P2M_EN);
-		regmap_write(regmap, EUSB2_FORCE_VAL_5, V_CLK_19P2M_EN);
+		/* Avoid CM.Lx while the repeater is already in Lx. */
+		force = true;
 		break;
 	case PHY_MODE_USB_DEVICE:
-		/*
-		 * In device mode clear host mode related workaround as there
-		 * is no repeater reset available, and enable/disable of
-		 * repeater doesn't clear previous value due to shared
-		 * regulators (say host <-> device mode switch).
-		 */
-		regmap_write(regmap, EUSB2_FORCE_EN_5, 0);
-		regmap_write(regmap, EUSB2_FORCE_VAL_5, 0);
+		/* Shared rails can leave the host override set across role changes. */
+		force = false;
 		break;
 	default:
 		return -EINVAL;
 	}
 
-	return 0;
+	ret = regmap_update_bits(rptr->regmap, EUSB2_FORCE_EN_5, F_CLK_19P2M_EN,
+				 force ? F_CLK_19P2M_EN : 0);
+	if (ret)
+		return ret;
+	return regmap_update_bits(rptr->regmap, EUSB2_FORCE_VAL_5, V_CLK_19P2M_EN,
+				  force ? V_CLK_19P2M_EN : 0);
 }
 
 static int eusb2_repeater_exit(struct phy *phy)
@@ -302,16 +325,6 @@ static int eusb2_repeater_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static void eusb2_repeater_remove(struct platform_device *pdev)
-{
-	struct eusb2_repeater *rptr = platform_get_drvdata(pdev);
-
-	if (!rptr)
-		return;
-
-	eusb2_repeater_exit(rptr->phy);
-}
-
 static const struct of_device_id eusb2_repeater_of_match_table[] = {
 	{
 		.compatible = "qcom,pm8550b-eusb2-repeater",
@@ -335,7 +348,6 @@ MODULE_DEVICE_TABLE(of, eusb2_repeater_of_match_table);
 
 static struct platform_driver eusb2_repeater_driver = {
 	.probe		= eusb2_repeater_probe,
-	.remove		= eusb2_repeater_remove,
 	.driver = {
 		.name	= "qcom-eusb2-repeater",
 		.of_match_table = eusb2_repeater_of_match_table,

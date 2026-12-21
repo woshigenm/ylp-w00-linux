@@ -13,6 +13,8 @@
 #include <linux/kernel.h>
 #include <linux/interconnect.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/suspend.h>
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
@@ -81,10 +83,17 @@ struct dwc3_qcom {
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
+	bool			prepare_ref;
+	bool			keep_alive;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 
 	enum usb_role		current_role;
+};
+
+struct dwc3_qcom_hold {
+	struct notifier_block	nb;
+	struct dwc3_qcom	*qcom;
 };
 
 #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
@@ -227,6 +236,56 @@ static void dwc3_qcom_interconnect_exit(struct dwc3_qcom *qcom)
 static bool dwc3_qcom_is_host(struct dwc3_qcom *qcom)
 {
 	return qcom->dwc.xhci;
+}
+
+/*
+ * Keep a bound peripheral gadget enumerated across s2idle. The DWC3 core and
+ * PHY stay initialized and the USB GDSC must not be gated by genpd, otherwise
+ * the host sees a disconnect until the next wakeup.
+ */
+static bool dwc3_qcom_keep_gadget_alive(struct dwc3_qcom *qcom)
+{
+	struct dwc3 *dwc = &qcom->dwc;
+
+	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	       of_machine_is_compatible("honor,ylp-w00") &&
+	       !dwc3_qcom_is_host(qcom) &&
+	       (dwc->softconnect || dwc->connected || dwc->pending_events);
+}
+
+static int dwc3_qcom_genpd_keep(struct notifier_block *nb, unsigned long event,
+				void *data)
+{
+	struct dwc3_qcom_hold *hold = container_of(nb, struct dwc3_qcom_hold, nb);
+
+	if (event != GENPD_NOTIFY_PRE_OFF ||
+	    !dwc3_qcom_keep_gadget_alive(hold->qcom))
+		return NOTIFY_DONE;
+
+	return notifier_from_errno(-EBUSY);
+}
+
+static void dwc3_qcom_remove_hold(void *data)
+{
+	dev_pm_genpd_remove_notifier(data);
+}
+
+static int dwc3_qcom_add_hold(struct device *dev, struct dwc3_qcom *qcom)
+{
+	struct dwc3_qcom_hold *hold;
+	int ret;
+
+	hold = devm_kzalloc(dev, sizeof(*hold), GFP_KERNEL);
+	if (!hold)
+		return -ENOMEM;
+
+	hold->qcom = qcom;
+	hold->nb.notifier_call = dwc3_qcom_genpd_keep;
+	ret = dev_pm_genpd_add_notifier(dev, &hold->nb);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, dwc3_qcom_remove_hold, dev);
 }
 
 static enum usb_device_speed dwc3_qcom_read_usb2_speed(struct dwc3_qcom *qcom, int port_index)
@@ -377,16 +436,22 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (!qcom->is_suspended)
 		return 0;
 
+	if (of_machine_is_compatible("honor,ylp-w00") && !dev_pm_genpd_is_on(qcom->dev))
+		return -EIO;
+
 	if (dwc3_qcom_is_host(qcom) && wakeup)
 		dwc3_qcom_disable_interrupts(qcom);
 
 	ret = clk_bulk_prepare_enable(qcom->num_clocks, qcom->clks);
 	if (ret < 0)
-		return ret;
+		goto restore_wake;
 
 	ret = dwc3_qcom_interconnect_enable(qcom);
-	if (ret)
-		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
+	if (ret) {
+		dev_err(qcom->dev, "failed to enable interconnect: %d\n", ret);
+		clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+		goto restore_wake;
+	}
 
 	/* Clear existing events from PHY related to L2 in/out */
 	for (i = 0; i < qcom->num_ports; i++) {
@@ -398,6 +463,11 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	qcom->is_suspended = false;
 
 	return 0;
+
+restore_wake:
+	if (dwc3_qcom_is_host(qcom) && wakeup)
+		dwc3_qcom_enable_interrupts(qcom);
+	return ret;
 }
 
 static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
@@ -718,6 +788,14 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
 	device_init_wakeup(&pdev->dev, wakeup_source);
 
+	if (of_machine_is_compatible("honor,ylp-w00")) {
+		ret = dwc3_qcom_add_hold(dev, qcom);
+		if (ret) {
+			dev_err_probe(dev, ret, "failed to keep USB powered during s2idle\n");
+			goto remove_core;
+		}
+	}
+
 	qcom->is_suspended = false;
 
 	return 0;
@@ -752,6 +830,16 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	if (dwc3_qcom_keep_gadget_alive(qcom)) {
+		qcom->keep_alive = true;
+		return 0;
+	}
+	qcom->keep_alive = false;
+
+	/* Never enter another disconnect after a failed wrapper resume. */
+	if (qcom->pm_suspended)
+		return -EIO;
+
 	ret = dwc3_pm_suspend(&qcom->dwc);
 	if (ret)
 		return ret;
@@ -772,9 +860,23 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	if (qcom->keep_alive) {
+		qcom->keep_alive = false;
+		return 0;
+	}
+
 	ret = dwc3_qcom_resume(qcom, wakeup);
-	if (ret)
+	if (ret) {
+		/*
+		 * The core resume callback did not run. A later runtime get
+		 * (including shutdown) must restore the wrapper before MMIO.
+		 */
+		dev_err(dev, "YLP block path=qscratch rc=%d\n", ret);
+		pm_runtime_disable(dev);
+		pm_runtime_set_suspended(dev);
+		pm_runtime_enable(dev);
 		return ret;
+	}
 
 	qcom->pm_suspended = false;
 
@@ -788,14 +890,31 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 static void dwc3_qcom_complete(struct device *dev)
 {
 	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 
-	dwc3_pm_complete(dwc);
+	if (!qcom->is_suspended)
+		dwc3_pm_complete(dwc);
+	qcom->keep_alive = false;
+	if (qcom->prepare_ref) {
+		qcom->prepare_ref = false;
+		pm_runtime_put_autosuspend(dev);
+	}
 }
 
 static int dwc3_qcom_prepare(struct device *dev)
 {
 	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+	int ret;
 
+	/* Never issue a second disconnect against a clock-gated wrapper. */
+	if (of_machine_is_compatible("honor,ylp-w00")) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0)
+			return ret;
+		qcom->prepare_ref = true;
+		return 0;
+	}
 	return dwc3_pm_prepare(dwc);
 }
 
@@ -804,6 +923,13 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
 	struct dwc3 *dwc = dev_get_drvdata(dev);
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 	int ret;
+
+	if (qcom->is_suspended)
+		return 0;
+
+	if (of_machine_is_compatible("honor,ylp-w00") &&
+	    (dwc->softconnect || dwc->connected || dwc->pending_events))
+		return -EBUSY;
 
 	ret = dwc3_runtime_suspend(&qcom->dwc);
 	if (ret)
@@ -822,6 +948,7 @@ static int dwc3_qcom_runtime_resume(struct device *dev)
 	if (ret)
 		return ret;
 
+	qcom->pm_suspended = false;
 	return dwc3_runtime_resume(&qcom->dwc);
 }
 

@@ -1043,6 +1043,9 @@ struct dwc3_glue_ops {
  * @fladj: frame length adjustment
  * @ref_clk_per: reference clock period configuration
  * @irq_gadget: peripheral controller's IRQ number
+ * @phy_exit_error: unknown PHY state after partial shutdown
+ * @reconnect_pending: core is live, retry only the gadget
+ * @gadget_irq_blocked: system sleep has fenced gadget event registers
  * @otg_irq: IRQ number for OTG IRQs
  * @current_otg_role: current role of operation while using the OTG block
  * @desired_otg_role: desired role of operation while using the OTG block
@@ -1279,6 +1282,9 @@ struct dwc3 {
 	u32			fladj;
 	u32			ref_clk_per;
 	u32			irq_gadget;
+	bool			gadget_irq_blocked;
+	bool			reconnect_pending;
+	int			phy_exit_error;
 	u32			otg_irq;
 	u32			current_otg_role;
 	u32			desired_otg_role;

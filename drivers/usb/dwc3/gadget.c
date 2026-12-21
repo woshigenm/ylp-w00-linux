@@ -2843,7 +2843,10 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 		return ret;
 
 	dwc3_event_buffers_setup(dwc);
-	__dwc3_gadget_start(dwc);
+	ret = __dwc3_gadget_start(dwc);
+	if (ret)
+		return ret;
+
 	return dwc3_gadget_run_stop(dwc, true);
 }
 
@@ -4732,6 +4735,10 @@ static irqreturn_t dwc3_check_event_buf(struct dwc3_event_buffer *evt)
 	struct dwc3 *dwc = evt->dwc;
 	u32 amount;
 	u32 count;
+
+	/* Acquire core setup before touching event registers on a shared IRQ. */
+	if (smp_load_acquire(&dwc->gadget_irq_blocked))
+		return IRQ_NONE;
 
 	if (pm_runtime_suspended(dwc->dev)) {
 		dwc->pending_events = true;

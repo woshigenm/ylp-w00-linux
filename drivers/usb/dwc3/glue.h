@@ -106,7 +106,7 @@ int dwc3_core_init(struct dwc3 *dwc);
  * and only after dwc3_core_init. Afterwards, dwc3_core_init may be called
  * again.
  */
-void dwc3_core_exit(struct dwc3 *dwc);
+int dwc3_core_exit(struct dwc3 *dwc);
 
 /**
  * dwc3_host_init - Initialize host mode operation

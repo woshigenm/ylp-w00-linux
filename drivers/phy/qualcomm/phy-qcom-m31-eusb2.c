@@ -113,6 +113,7 @@ static const struct regulator_bulk_data m31_eusb_phy_vregs[] = {
 #define M31_EUSB_NUM_VREGS		ARRAY_SIZE(m31_eusb_phy_vregs)
 
 struct m31eusb2_phy {
+	int exit_error;
 	struct phy			 *phy;
 	void __iomem			 *base;
 	const struct m31_eusb2_priv_data *data;
@@ -123,6 +124,7 @@ struct m31eusb2_phy {
 	struct reset_control		 *reset;
 
 	struct phy			 *repeater;
+	bool				 needs_refclk_settle;
 };
 
 static int m31eusb2_phy_write_readback(void __iomem *base, u32 offset,
@@ -141,8 +143,9 @@ static int m31eusb2_phy_write_readback(void __iomem *base, u32 offset,
 	tmp &= mask;
 
 	if (tmp != val) {
-		pr_err("write: %x to offset: %x FAILED\n", val, offset);
-		return -EINVAL;
+		pr_err("write: %x to offset: %x FAILED (read %x, mask %x)\n",
+		       val, offset, tmp, mask);
+		return -EIO;
 	}
 
 	return 0;
@@ -202,20 +205,44 @@ static int m31eusb2_phy_init(struct phy *uphy)
 		goto disable_repeater;
 	}
 
-	/* Perform phy reset */
-	reset_control_assert(phy->reset);
-	udelay(5);
-	reset_control_deassert(phy->reset);
+	/* Allow the Kaanapali reference clock to settle before asserting BCR. */
+	if (phy->needs_refclk_settle)
+		usleep_range(1500, 2000);
 
-	m31eusb2_phy_write_sequence(phy, data->setup_seq, data->setup_seq_nregs);
-	m31eusb2_phy_write_readback(phy->base,
-				    USB_PHY_HS_PHY_CTRL_COMMON0, FSEL,
-				    FIELD_PREP(FSEL, data->fsel));
-	m31eusb2_phy_write_sequence(phy, data->override_seq, data->override_seq_nregs);
-	m31eusb2_phy_write_sequence(phy, data->reset_seq, data->reset_seq_nregs);
+	ret = reset_control_assert(phy->reset);
+	if (ret) {
+		dev_err(uphy->dev.parent, "failed to assert PHY reset: %d\n", ret);
+		goto disable_clk;
+	}
+	if (phy->needs_refclk_settle)
+		usleep_range(100, 150);
+	else
+		udelay(5);
+
+	ret = reset_control_deassert(phy->reset);
+	if (ret) {
+		dev_err(uphy->dev.parent, "failed to deassert PHY reset: %d\n", ret);
+		goto disable_clk;
+	}
+
+	ret = m31eusb2_phy_write_sequence(phy, data->setup_seq, data->setup_seq_nregs);
+	if (ret)
+		goto disable_clk;
+	ret = m31eusb2_phy_write_readback(phy->base, USB_PHY_HS_PHY_CTRL_COMMON0,
+					  FSEL, FIELD_PREP(FSEL, data->fsel));
+	if (ret)
+		goto disable_clk;
+	ret = m31eusb2_phy_write_sequence(phy, data->override_seq, data->override_seq_nregs);
+	if (ret)
+		goto disable_clk;
+	ret = m31eusb2_phy_write_sequence(phy, data->reset_seq, data->reset_seq_nregs);
+	if (ret)
+		goto disable_clk;
 
 	return 0;
 
+disable_clk:
+	clk_disable_unprepare(phy->clk);
 disable_repeater:
 	phy_exit(phy->repeater);
 disable_vreg:
@@ -227,12 +254,20 @@ disable_vreg:
 static int m31eusb2_phy_exit(struct phy *uphy)
 {
 	struct m31eusb2_phy *phy = phy_get_drvdata(uphy);
+	int ret;
 
+	/* phy_exit keeps init_count on error. Never put a stage twice. */
+	if (phy->exit_error)
+		return phy->exit_error;
 	clk_disable_unprepare(phy->clk);
-	regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
-	phy_exit(phy->repeater);
-
-	return 0;
+	ret = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
+	if (!ret)
+		ret = phy_exit(phy->repeater);
+	if (ret) {
+		phy->exit_error = ret;
+		dev_err(&uphy->dev, "partial eUSB2 shutdown, reprobe required: %d\n", ret);
+	}
+	return ret;
 }
 
 static const struct phy_ops m31eusb2_phy_gen_ops = {
@@ -258,6 +293,8 @@ static int m31eusb2_phy_probe(struct platform_device *pdev)
 	if (!data)
 		return -EINVAL;
 	phy->data = data;
+	phy->needs_refclk_settle = of_device_is_compatible(dev->of_node,
+							   "qcom,kaanapali-m31-eusb2-phy");
 
 	phy->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(phy->base))
