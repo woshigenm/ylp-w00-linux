@@ -1196,10 +1196,12 @@ static int qcom_swrm_port_enable(struct sdw_bus *bus,
 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
 	u32 val;
 	u32 offset = ctrl->reg_layout[SWRM_OFFSET_DP_PORT_CTRL_BANK];
+	int ret;
 
 	reg = SWRM_DPn_PORT_CTRL_BANK(offset, enable_ch->port_num, bank);
-
-	ctrl->reg_read(ctrl, reg, &val);
+	ret = ctrl->reg_read(ctrl, reg, &val);
+	if (ret)
+		return ret;
 
 	if (enable_ch->enable)
 		val |= (enable_ch->ch_mask << SWRM_DP_PORT_CTRL_EN_CHAN_SHFT);
@@ -1344,7 +1346,8 @@ static int qcom_swrm_stream_alloc_ports(struct qcom_swrm_ctrl *ctrl,
 			continue;
 
 		port_mask = &ctrl->port_mask;
-		maxport = ctrl->nports;
+		/* Port zero is reserved. pconfig[1..nports] are all usable. */
+		maxport = ctrl->nports + 1;
 
 		list_for_each_entry(s_rt, &m_rt->slave_rt_list, m_rt_node) {
 			slave = s_rt->slave;
@@ -1356,7 +1359,7 @@ static int qcom_swrm_stream_alloc_ports(struct qcom_swrm_ctrl *ctrl,
 				else
 					pn = find_first_zero_bit(port_mask, maxport);
 
-				if (pn >= maxport) {
+				if (pn >= maxport || nports >= ctrl->nports) {
 					dev_err(ctrl->dev, "All ports busy\n");
 					return -EBUSY;
 				}
@@ -1368,10 +1371,8 @@ static int qcom_swrm_stream_alloc_ports(struct qcom_swrm_ctrl *ctrl,
 		}
 	}
 
-	sdw_stream_add_master(&ctrl->bus, &sconfig, pconfig,
-			      nports, stream);
-
-	return 0;
+	return sdw_stream_add_master(&ctrl->bus, &sconfig, pconfig, nports,
+				     stream);
 }
 
 static int qcom_swrm_hw_params(struct snd_pcm_substream *substream,
