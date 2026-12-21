@@ -670,18 +670,11 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		}
 	}
 
-	/* setup 10ms latency to accommodate DSP restrictions */
-	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
-	if (ret < 0) {
-		dev_err(dev, "constraint for period bytes step ret = %d\n", ret);
-		goto err;
-	}
-
-	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 480);
-	if (ret < 0) {
-		dev_err(dev, "constraint for buffer bytes step ret = %d\n", ret);
-		goto err;
-	}
+	/*
+	 * Allow AOSP ALSA HAL period/buffer sizes (period 512/2048 frames,
+	 * buffer 2048/8192 frames) to match the HAL burst without 480-frame
+	 * rounding, which otherwise causes unaligned periods and XRUNs.
+	 */
 
 	runtime->private_data = prtd;
 	runtime->dma_bytes = pdata->has_reserved_mem ? pdata->reserved_buf_size :
