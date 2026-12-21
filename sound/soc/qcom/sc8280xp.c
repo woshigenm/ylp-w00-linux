@@ -4,6 +4,7 @@
 #include <dt-bindings/sound/qcom,lpass.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <sound/soc.h>
@@ -30,6 +31,11 @@
 #define ADAU1977_SYSCLK 0
 #define ADAU1977_SYSCLK_SRC_MCLK 0
 #define ADAU1977_SYSCLK_SRC_LRCLK 1
+
+static bool ylp_tdm_s32;
+module_param(ylp_tdm_s32, bool, 0444);
+MODULE_PARM_DESC(ylp_tdm_s32,
+		 "Use S32_LE instead of S24_LE for the YLP-W00 VA TDM speaker link");
 
 static struct snd_soc_dapm_widget sc8280xp_dapm_widgets[] = {
 	SND_SOC_DAPM_HP("Headphone Jack", NULL),
@@ -319,6 +325,18 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		unsigned int mask;
 		int ret;
 
+		if (cpu_dai->id == AIF_TDM_RX_0 &&
+		    of_machine_is_compatible("honor,ylp-w00")) {
+			/* YLP-W00 speakers: 8-slot 32-bit TDM on VA QAIF IF0. */
+			snd_mask_none(fmt);
+			snd_mask_set_format(fmt, ylp_tdm_s32 ?
+					    SNDRV_PCM_FORMAT_S32_LE :
+					    SNDRV_PCM_FORMAT_S24_LE);
+			channels->min = 8;
+			channels->max = 8;
+			break;
+		}
+
 		ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
 		if (ret == -ENOENT)
 			break;
@@ -326,7 +344,12 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			return ret;
 
 		/* Same slot mask selection as q6tdm_set_tdm_slot() */
-		mask = (cpu_dai->id & 0x1) ? cpu_cfg.tx_mask : cpu_cfg.rx_mask;
+		if (cpu_dai->id >= AIF_TDM_RX_0)
+			mask = (cpu_dai->id & 0x1) ? cpu_cfg.rx_mask :
+						     cpu_cfg.tx_mask;
+		else
+			mask = (cpu_dai->id & 0x1) ? cpu_cfg.tx_mask :
+						     cpu_cfg.rx_mask;
 		if (mask) {
 			channels->min = hweight32(mask);
 			channels->max = channels->min;
@@ -751,6 +774,11 @@ static const struct qcom_snd_soc_common kaanapali_priv_data = {
 	.dapm_widgets = sc8280xp_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
 	.wcd_jack = true,
+	SC8280XP_DAI_DATA({
+			.id = AIF_TDM_RX_0,
+			.mi2s_bclk_enable = true,
+		}
+	),
 };
 
 static const struct qcom_snd_soc_common maili_priv_data = {
