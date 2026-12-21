@@ -1023,6 +1023,10 @@ EXPORT_SYMBOL(ath12k_wow_op_resume);
 
 int ath12k_wow_init(struct ath12k *ar)
 {
+	/* Peach uses the full mac80211 stop and PCI resume path. */
+	if (ar->ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		return 0;
+
 	if (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map))
 		return 0;
 

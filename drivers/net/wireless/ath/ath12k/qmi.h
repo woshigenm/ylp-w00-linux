@@ -16,6 +16,7 @@
 #define ATH12K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01	128
 #define ATH12K_QMI_WLFW_SERVICE_VERS_V01	0x01
 #define ATH12K_QMI_WLFW_SERVICE_INS_ID_V01	0x02
+#define ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7861 0x1
 #define ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7850 0x1
 
 #define ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_QCN9274	0x07
@@ -548,6 +549,8 @@ struct qmi_wlanfw_bdf_download_req_msg_v01 {
 
 struct qmi_wlanfw_bdf_download_resp_msg_v01 {
 	struct qmi_response_type_v01 resp;
+	u8 flags_valid;
+	u64 flags;
 };
 
 #define QMI_WLANFW_M3_INFO_REQ_MSG_V01_MAX_MSG_LEN	18
@@ -559,6 +562,26 @@ struct qmi_wlanfw_m3_info_req_msg_v01 {
 };
 
 struct qmi_wlanfw_m3_info_resp_msg_v01 {
+	struct qmi_response_type_v01 resp;
+};
+
+#define ATH12K_PEACH_QDSS_FILE				"qdss_trace_config_v2.cfg"
+#define QMI_WLANFW_QDSS_CONFIG_REQ_V01			0x0044
+#define QMI_WLANFW_QDSS_CONFIG_REQ_V01_MAX_LEN		6167
+
+struct qmi_wlanfw_qdss_config_req_msg_v01 {
+	u8 total_size_valid;
+	u32 total_size;
+	u8 seg_id_valid;
+	u32 seg_id;
+	u8 data_valid;
+	u32 data_len;
+	u8 data[QMI_WLANFW_MAX_DATA_SIZE_V01];
+	u8 end_valid;
+	u8 end;
+};
+
+struct qmi_wlanfw_qdss_config_resp_msg_v01 {
 	struct qmi_response_type_v01 resp;
 };
 

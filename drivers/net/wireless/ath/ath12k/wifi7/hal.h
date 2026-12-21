@@ -551,5 +551,6 @@ void ath12k_wifi7_hal_write_reoq_lut_addr(struct ath12k_base *ab,
 					  dma_addr_t paddr);
 void ath12k_wifi7_hal_write_ml_reoq_lut_addr(struct ath12k_base *ab,
 					     dma_addr_t paddr);
+int ath12k_wifi7_peach_check(void);
 u32 ath12k_wifi7_hal_reo_qdesc_size(u32 ba_window_size, u8 tid);
 #endif

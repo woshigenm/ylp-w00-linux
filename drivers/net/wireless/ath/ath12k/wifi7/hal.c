@@ -73,6 +73,81 @@ static const struct ath12k_hw_version_map ath12k_wifi7_hw_ver_map[] = {
 	},
 };
 
+/* Compare the live HAL constructors with the nonempty host-facing rows
+ * of Peach v2 hw_srng_table_peach. No BAR, IRQ or DMA access here.
+ */
+int ath12k_wifi7_peach_check(void)
+{
+	static const struct {
+		u16 type, id, count, words, dir;
+		u32 base, head, step, head_step;
+	} expected[] = {
+		{ HAL_REO_DST, 1, 8, 8, HAL_SRNG_DIR_DST,
+		  0xa38500, 0xa3b048, 120, 8 },
+		{ HAL_REO_EXCEPTION, 0, 1, 8, HAL_SRNG_DIR_DST,
+		  0xa388c0, 0xa3b088, 0, 0 },
+		{ HAL_REO_REINJECT, 16, 1, 8, HAL_SRNG_DIR_SRC,
+		  0xa38320, 0xa3b028, 0, 0 },
+		{ HAL_REO_CMD, 20, 1, 10, HAL_SRNG_DIR_SRC,
+		  0xa382a8, 0xa3b020, 0, 0 },
+		{ HAL_REO_STATUS, 21, 1, 28, HAL_SRNG_DIR_DST,
+		  0xa38aa0, 0xa3b0a8, 0, 0 },
+		{ HAL_TCL_DATA, 24, 5, 8, HAL_SRNG_DIR_SRC,
+		  0xa44918, 0xa46000, 120, 8 },
+		{ HAL_CE_SRC, 64, 12, 4, HAL_SRNG_DIR_SRC,
+		  0x1b80000, 0x1b80400, 8192, 8192 },
+		{ HAL_CE_DST, 81, 12, 2, HAL_SRNG_DIR_SRC,
+		  0x1b81000, 0x1b81400, 8192, 8192 },
+		{ HAL_CE_DST_STATUS, 100, 12, 4, HAL_SRNG_DIR_DST,
+		  0x1b81058, 0x1b81408, 8192, 8192 },
+		{ HAL_WBM_IDLE_LINK, 120, 1, 2, HAL_SRNG_DIR_SRC,
+		  0xa34d3c, 0xa370b8, 0, 0 },
+		{ HAL_SW2WBM_RELEASE, 121, 1, 8, HAL_SRNG_DIR_SRC,
+		  0xa3437c, 0xa37010, 0, 0 },
+		{ HAL_WBM2SW_RELEASE, 128, 8, 8, HAL_SRNG_DIR_DST,
+		  0xa34e08, 0xa370c8, 120, 8 },
+	};
+	const struct ath12k_hw_version_map *map =
+		&ath12k_wifi7_hw_ver_map[ATH12K_HW_WCN7861_HW20];
+	struct ath12k_hal *hal;
+	int i, ret;
+	u32 qos;
+
+	hal = kzalloc(sizeof(*hal), GFP_KERNEL);
+	if (!hal)
+		return -ENOMEM;
+	hal->regs = map->hw_regs;
+	hal->ops = map->hal_ops;
+	ret = hal->ops->create_srng_config(hal);
+	if (ret)
+		goto out;
+	for (i = 0; i < ARRAY_SIZE(expected); i++) {
+		const typeof(*expected) *e = &expected[i];
+		struct hal_srng_config *s = &hal->srng_config[e->type];
+
+		if (s->start_ring_id != e->id || s->max_rings != e->count ||
+		    s->entry_size != e->words || s->ring_dir != e->dir ||
+		    s->reg_start[0] != e->base || s->reg_start[1] != e->head ||
+		    (e->count > 1 && (s->reg_size[0] != e->step ||
+				      s->reg_size[1] != e->head_step))) {
+			pr_err("Peach row %d: id=%d count=%u words=%u dir=%d regs=%#x/%#x steps=%u/%u\n",
+			       i, s->start_ring_id, s->max_rings, s->entry_size,
+			       s->ring_dir, s->reg_start[0], s->reg_start[1],
+			       s->reg_size[0], s->reg_size[1]);
+			ret = -EINVAL;
+		}
+	}
+	qos = ath12k_wifi7_hal_reo_qdesc_size(DP_BA_WIN_SZ_MAX, 0);
+	if (qos != 1536 || ath12k_wifi7_hal_reo_qdesc_size(1, HAL_DESC_REO_NON_QOS_TID) != 128)
+		ret = -EINVAL;
+	if (!ret)
+		pr_info("Peach host rings=12 QoS=%u non-QoS(min)=128\n", qos);
+out:
+	kfree(hal->srng_config);
+	kfree(hal);
+	return ret;
+}
+
 int ath12k_wifi7_hal_init(struct ath12k_base *ab)
 {
 	struct ath12k_hal *hal = &ab->hal;

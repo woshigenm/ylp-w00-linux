@@ -6,7 +6,9 @@
 
 #include <linux/module.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/msi.h>
+#include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/time.h>
 #include <linux/vmalloc.h>
@@ -1594,6 +1596,12 @@ static int ath12k_pci_probe(struct pci_dev *pdev,
 	struct ath12k_base *ab;
 	int ret;
 
+	if (pci_dev->device == WCN7861_DEVICE_ID &&
+	    (!of_machine_is_compatible("honor,ylp-w00") ||
+	     !of_device_is_compatible(pdev->dev.of_node, "pci17cb,110e") ||
+	     !of_property_present(pdev->dev.of_node, "honor,radio-sequencer")))
+		return -ENODEV;
+
 	ab = ath12k_core_alloc(&pdev->dev, sizeof(*ab_pci), ATH12K_BUS_PCI);
 	if (!ab) {
 		dev_err(&pdev->dev, "failed to allocate ath12k base\n");
@@ -1735,6 +1743,8 @@ err_irq_affinity_cleanup:
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
 
 err_pci_msi_free:
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+		ath12k_fw_unmap(ab);
 	ath12k_pci_msi_free(ab_pci);
 
 err_pci_free_region:
