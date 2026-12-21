@@ -645,7 +645,14 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 		}
 	}
 
-	dpu_encoder_helper_phys_cleanup(phys_enc);
+	/*
+	 * In bonded split-DSI mode the slave phys shares the CTL with the
+	 * master. Leave the shared CTL/DSC cleanup to the master after its
+	 * timing engine has stopped so the still-running master scanout is
+	 * not reset underneath.
+	 */
+	if (dpu_encoder_phys_vid_is_master(phys_enc))
+		dpu_encoder_helper_phys_cleanup(phys_enc);
 	phys_enc->enable_state = DPU_ENC_DISABLED;
 }
 
