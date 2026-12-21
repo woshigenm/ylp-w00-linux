@@ -367,6 +367,31 @@ void dpu_hw_setup_format_impl(struct dpu_sw_pipe *pipe, const struct msm_format 
 	DPU_REG_WRITE(c, op_mode_off, opmode);
 
 	/* clear previous UBWC error */
+	{
+		u32 ubwc_err = DPU_REG_READ(c, ubwc_error_off);
+		u32 meta_err = DPU_REG_READ(c, ubwc_error_off - 4);
+
+		if (ubwc_err || meta_err) {
+			u32 rec_off = ubwc_error_off - 0xd0;
+			u32 addr0 = 0, addr2 = 0, ystride0 = 0, size = 0, xy = 0;
+
+			if (ctx->mdss_ver->core_major_ver >= 13) {
+				addr0 = DPU_REG_READ(c, rec_off + 0x4c);
+				addr2 = DPU_REG_READ(c, rec_off + 0x54);
+				ystride0 = DPU_REG_READ(c, rec_off + 0x5c);
+				size = DPU_REG_READ(c, rec_off + 0x14);
+				xy = DPU_REG_READ(c, rec_off + 0x18);
+			}
+			pr_err_ratelimited("SSPP %s rect%d fmt=%p4cc fm=%d flags=0x%lx bpp=%d ubwc=0x%x meta=0x%x ctrl=0x%x srcfmt=0x%x opmode=0x%x addr0=0x%x addr2=0x%x ystride0=0x%x size=0x%x xy=0x%x\n",
+				ctx->cap->name, pipe->multirect_index,
+				&fmt->pixel_format, fmt->fetch_mode, fmt->flags,
+				fmt->bpp, ubwc_err, meta_err,
+				DPU_REG_READ(c, ubwc_ctrl_off),
+				DPU_REG_READ(c, format_off),
+				DPU_REG_READ(c, op_mode_off),
+				addr0, addr2, ystride0, size, xy);
+		}
+	}
 	DPU_REG_WRITE(c, ubwc_error_off, BIT(31));
 }
 
