@@ -847,9 +847,9 @@ static int smci_cbo_dispatch(struct qcomtee_object_invoke_ctx *oic,
 	txn->u_handle = cbo->u_handle;
 	txn->op = op;
 
-	if (smci_log())
-		pr_err("%s: callback op=%u nargs=%d handle=%lld txn=%llu\n",
-			current->comm, op, nargs, cbo->u_handle, txn->txn_id);
+	pr_debug_ratelimited("%s: callback op=%u nargs=%d handle=%lld txn=%llu\n",
+			     current->comm, op, nargs, cbo->u_handle,
+			     txn->txn_id);
 
 	if (nargs) {
 		errno = smci_dispatcher_marshal_in(txn, args);
@@ -928,11 +928,10 @@ static long smci_process_accept_req(struct smci_server *si,
 	struct smci_cb_txn *txn;
 	int ret, errno;
 
-	if (smci_log())
-		pr_err("%s: accept has_resp=%u txn=%llu cbobj=%lld op=%u counts=0x%x argsize=%u buf_len=%llu\n",
-			current->comm, accept->has_resp, accept->txn_id,
-			accept->cbobj_id, accept->op, accept->counts,
-			accept->argsize, accept->buf_len);
+	pr_debug_ratelimited("%s: accept has_resp=%u txn=%llu cbobj=%lld op=%u counts=0x%x argsize=%u buf_len=%llu\n",
+			     current->comm, accept->has_resp, accept->txn_id,
+			     accept->cbobj_id, accept->op, accept->counts,
+			     accept->argsize, accept->buf_len);
 
 	if (accept->argsize != sizeof(union smcinvoke_arg))
 		return -EINVAL;
@@ -1095,11 +1094,11 @@ static long smci_process_invoke_req(struct qcomtee_object *target,
 	if (u_req.argsize != sizeof(union smcinvoke_arg))
 		return -EINVAL;
 
-	if (smci_log())
-		pr_err("%s: invoke %s op=%u counts=0x%x argsize=%u\n",
-			current->comm,
-			target == ROOT_QCOMTEE_OBJECT ? "root" : qcomtee_object_name(target),
-			u_req.op, u_req.counts, u_req.argsize);
+	pr_debug_ratelimited("%s: invoke %s op=%u counts=0x%x argsize=%u\n",
+			     current->comm,
+			     target == ROOT_QCOMTEE_OBJECT ? "root" :
+			     qcomtee_object_name(target),
+			     u_req.op, u_req.counts, u_req.argsize);
 
 	if (target == ROOT_QCOMTEE_OBJECT) {
 		if (u_req.op == SMCI_OP_notify_domain_change ||
@@ -1309,9 +1308,8 @@ static long smci_process_invoke_req(struct qcomtee_object *target,
 		goto out_free_oic;
 	}
 
-	if (smci_log())
-		pr_err("%s: invoke ret=%d result=0x%x\n", current->comm,
-			ret, (u32)u_req.result);
+	pr_debug_ratelimited("%s: invoke ret=%d result=0x%x\n",
+			     current->comm, ret, (u32)u_req.result);
 
 	ret = 0;
 
@@ -1399,9 +1397,8 @@ static long smci_process_server_req(unsigned int cmd, unsigned long arg)
 		return ret;
 	}
 
-	if (smci_log())
-		pr_err("%s: server_req fd=%lld cb_buf_size=%llu\n", current->comm,
-			fd, req.cb_buf_size);
+	pr_debug_ratelimited("%s: server_req fd=%lld cb_buf_size=%llu\n",
+			     current->comm, fd, req.cb_buf_size);
 
 	return fd;
 }
@@ -1424,8 +1421,7 @@ static long smci_process_log(unsigned int cmd, unsigned long arg)
 
 static int smci_root_open(struct inode *inode, struct file *filp)
 {
-	if (smci_log())
-		pr_err("%s: open /dev/smcinvoke\n", current->comm);
+	pr_debug_ratelimited("%s: open /dev/smcinvoke\n", current->comm);
 	filp->private_data = ROOT_QCOMTEE_OBJECT;
 
 	return 0;
