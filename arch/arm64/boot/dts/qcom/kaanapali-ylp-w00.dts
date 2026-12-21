@@ -352,6 +352,7 @@
 	bt_peach: bt-peach {
 		compatible = "qcom,peach-bt";
 		honor,bt-chipset = "peach";
+		status = "disabled";
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&bt_default>, <&sw_ctrl_default>, <&wlan_en>;
@@ -369,7 +370,6 @@
 		bt-vdd12-io-supply = <&vreg_l3g_1p2>;
 		bt-vdd-rfa1p25-supply = <&vreg_s7f_1p2>;
 		bt-vdd-rfa1p8-supply = <&vreg_s8f_1p8>;
-		bt-pa-boostbypass-supply = <&boostbypass_bt>;
 	};
 };
 
@@ -634,7 +634,7 @@
 		vreg_s7f_1p2: smps7 {
 			regulator-name = "vreg_s7f_1p2";
 			regulator-min-microvolt = <1224000>;
-			regulator-max-microvolt = <1372000>;
+			regulator-max-microvolt = <1430000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -1309,6 +1309,90 @@
 	remote-endpoint = <&pmic_glink_hs_in>;
 };
 
+&pcie0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&ylp_pcie0_default>;
+	status = "okay";
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vreg_l3i_0p8>;
+	vdda-pll-supply = <&vreg_l1d_1p2>;
+	status = "okay";
+};
+
+&pcie_port0 {
+	reset-gpios = <&tlmm 102 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 104 GPIO_ACTIVE_LOW>;
+
+	wifi@0 {
+		compatible = "pci17cb,110e";
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+
+		vddaon-supply = <&vreg_l2g_1p8>;
+		honor,radio-sequencer = <&ylp_radio>;
+		status = "okay";
+	};
+};
+
+&tlmm {
+	ylp_pcie0_default: pcie0-default-state {
+		perst-n-pins {
+			pins = "gpio102";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		clkreq-n-pins {
+			pins = "gpio103";
+			function = "pcie0_clk_req_n";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		wake-n-pins {
+			pins = "gpio104";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	ylp_wlan_on: wlan-on-state {
+		pins = "gpio16";
+		function = "gpio";
+		bias-pull-up;
+		drive-strength = <16>;
+		output-high;
+	};
+
+	ylp_wlan_off: wlan-off-state {
+		pins = "gpio16";
+		function = "gpio";
+		bias-pull-down;
+		drive-strength = <2>;
+		output-low;
+	};
+
+	ylp_sw_ctrl: wl-sw-ctrl-state {
+		pins = "gpio18";
+		function = "wcn_sw_ctrl";
+	};
+
+	ylp_wl_cx: wl-cx-state {
+		pins = "gpio19";
+		function = "wcn_sw";
+	};
+
+	ylp_host_sol: host-sol-state {
+		pins = "gpio204";
+		function = "gpio";
+		bias-pull-down;
+		drive-strength = <4>;
+	};
+};
+
 &mdss {
 	status = "okay";
 };
@@ -1424,9 +1508,16 @@
 		compatible = "qcom,kaanapali-sndcard", "qcom,sm8450-sndcard";
 		model = "YLP-W00-Audio";
 
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_tdm1_active>;
+
 		audio-routing = "IN1_HPHL", "HPHL_OUT",
 				"IN2_HPHR", "HPHR_OUT",
+				"AMIC1", "MIC BIAS1",
 				"AMIC2", "MIC BIAS2",
+				"AMIC3", "MIC BIAS3",
+				"AMIC4", "MIC BIAS3",
+				"AMIC5", "MIC BIAS4",
 				"TX SWR_INPUT1", "ADC2_OUTPUT";
 
 		wcd-playback-dai-link {
@@ -1456,6 +1547,32 @@
 
 			cpu {
 				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		speaker-dai-link {
+			link-name = "Speakers VA TDM";
+
+			codec {
+				sound-dai = <&ylp_pa0>, <&ylp_pa1>,
+					    <&ylp_pa2>, <&ylp_pa3>,
+					    <&ylp_pa4>, <&ylp_pa5>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <32>;
+				dai-tdm-slot-rx-mask = <1 1 1 1 1 1 1 1>;
+				dai-tdm-slot-tx-mask = <1 1 1 1 1 1 1 1>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai AIF_TDM_RX_0>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <32>;
+				dai-tdm-slot-rx-mask = <1 1 1 1 1 1 1 1>;
+				dai-tdm-slot-tx-mask = <1 1 1 1 1 1 1 1>;
 			};
 
 			platform {
@@ -1957,27 +2074,24 @@
 	status = "okay";
 	clock-frequency = <400000>;
 
-	wlan_boostbypass: wlan-boostbypass@75 {
-		compatible = "honor,wlan_boostbypass";
+	ylp_radio: power-sequencer@75 {
+		compatible = "honor,ylp-w00-sd360tr";
 		reg = <0x75>;
-		#address-cells = <1>;
-		#size-cells = <0>;
 
-		regulator-boostbypass-wifi {
-			regulator-name = "boostbypass_wifi";
-			regulator-min-microvolt = <2850000>;
-			regulator-max-microvolt = <4850000>;
-			init-voltage = <2850000>;
-			regulator-always-on;
-		};
+		pinctrl-names = "default", "wlan-on", "wlan-off";
+		pinctrl-0 = <&ylp_wlan_off>, <&ylp_sw_ctrl>,
+			    <&ylp_wl_cx>, <&ylp_host_sol>;
+		pinctrl-1 = <&ylp_wlan_on>, <&ylp_sw_ctrl>,
+			    <&ylp_wl_cx>, <&ylp_host_sol>;
+		pinctrl-2 = <&ylp_wlan_off>, <&ylp_sw_ctrl>,
+			    <&ylp_wl_cx>, <&ylp_host_sol>;
 
-		boostbypass_bt: regulator-boostbypass-bt {
-			regulator-name = "boostbypass_bt";
-			regulator-min-microvolt = <2850000>;
-			regulator-max-microvolt = <4850000>;
-			init-voltage = <2850000>;
-			regulator-always-on;
-		};
+		vdd18-aon-supply = <&vreg_l2g_1p8>;
+		vdd12-io-supply = <&vreg_l3g_1p2>;
+		vdd-cx-supply = <&vreg_s1j_0p8>;
+		vdd-dig-supply = <&vreg_s2j_0p8>;
+		vdd-rfa1p25-supply = <&vreg_s7f_1p2>;
+		vdd-rfa1p8-supply = <&vreg_s8f_1p8>;
 	};
 };
 
@@ -2258,5 +2372,164 @@
 			trip = <&pmih0108_trip0>;
 			cooling-device = <&pmic_glink THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 		};
+	};
+};
+
+/* YLP-W00 Si-in smart PA array on VA TDM (LPI i2s1: gpio6 clk, gpio7 ws,
+ * gpio8 data0, gpio9 data1; matches stock quin_mi2s_pinctrl).
+ */
+&lpass_tlmm {
+	ylp_tdm1_active: ylp-tdm1-active-state {
+		clk-pins {
+			pins = "gpio6";
+			function = "i2s1_clk";
+			drive-strength = <4>;
+			bias-disable;
+			output-high;
+		};
+
+		ws-pins {
+			pins = "gpio7";
+			function = "i2s1_ws";
+			drive-strength = <4>;
+			bias-disable;
+			output-high;
+		};
+
+		data-pins {
+			pins = "gpio8", "gpio9";
+			function = "i2s1_data";
+			drive-strength = <4>;
+			bias-disable;
+			output-high;
+		};
+	};
+};
+
+&pmh0110_d_e0_gpios {
+	ylp_pa0_boost: ylp-pa0-boost-state {
+		pins = "gpio11";
+		function = "normal";
+		power-source = <0>;
+		output-enable;
+		input-disable;
+		output-low;
+	};
+
+	ylp_pa1_boost: ylp-pa1-boost-state {
+		pins = "gpio12";
+		function = "normal";
+		power-source = <0>;
+		output-enable;
+		input-disable;
+		output-low;
+	};
+};
+
+&pmh0110_f_e0_gpios {
+	ylp_pa3_boost: ylp-pa3-boost-state {
+		pins = "gpio10";
+		function = "normal";
+		power-source = <1>;
+		output-enable;
+		input-disable;
+		output-low;
+	};
+
+	ylp_pa4_boost: ylp-pa4-boost-state {
+		pins = "gpio9";
+		function = "normal";
+		power-source = <1>;
+		output-enable;
+		input-disable;
+		output-low;
+	};
+};
+
+&i2c_hub_4 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	ylp_pa0: amplifier@6b {
+		compatible = "si,sia91xx";
+		reg = <0x6b>;
+		channel = <0>;
+		reset-group = <0>;
+		reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
+		boost-gpios = <&pmh0110_d_e0_gpios 11 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_pa0_boost>;
+		#sound-dai-cells = <0>;
+	};
+
+	ylp_pa1: amplifier@6c {
+		compatible = "si,sia91xx";
+		reg = <0x6c>;
+		channel = <1>;
+		reset-group = <0>;
+		reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
+		boost-gpios = <&pmh0110_d_e0_gpios 12 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_pa1_boost>;
+		#sound-dai-cells = <0>;
+	};
+
+	ylp_pa2: amplifier@6d {
+		compatible = "si,sia91xx";
+		reg = <0x6d>;
+		channel = <2>;
+		reset-group = <1>;
+		reset-gpios = <&tlmm 176 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+&i2c22 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	ylp_pa3: amplifier@6c {
+		compatible = "si,sia91xx";
+		reg = <0x6c>;
+		channel = <3>;
+		reset-group = <0>;
+		reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
+		boost-gpios = <&pmh0110_f_e0_gpios 10 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_pa3_boost>;
+		#sound-dai-cells = <0>;
+	};
+
+	ylp_pa4: amplifier@6b {
+		compatible = "si,sia91xx";
+		reg = <0x6b>;
+		channel = <4>;
+		reset-group = <0>;
+		reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
+		boost-gpios = <&pmh0110_f_e0_gpios 9 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_pa4_boost>;
+		#sound-dai-cells = <0>;
+	};
+
+	ylp_pa5: amplifier@6d {
+		compatible = "si,sia91xx";
+		reg = <0x6d>;
+		channel = <5>;
+		reset-group = <1>;
+		reset-gpios = <&tlmm 176 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+&q6apmbedai {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	dai@b3 {
+		reg = <AIF_TDM_RX_0>;
+		clocks = <&q6prmcc LPASS_CLK_ID_QUIN_TDM_IBIT
+				   LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "bclk";
 	};
 };
