@@ -102,12 +102,17 @@ struct msm_sde_compat {
 
 	struct list_head pending_fences;
 	spinlock_t pending_lock;
+	u32 fence_commit_count;
+	u32 fence_done_count;
+	u32 output_fence_offset;
+	u32 retire_fence_offset;
 };
 
 struct msm_sde_soft_fence {
 	struct dma_fence base;
 	spinlock_t lock;
 	struct list_head node;
+	u32 trigger;
 };
 
 static atomic64_t msm_sde_fence_context = ATOMIC64_INIT(0);
@@ -143,7 +148,8 @@ static const struct dma_fence_ops msm_sde_soft_fence_ops = {
 	.release = msm_sde_soft_fence_release,
 };
 
-static int msm_sde_compat_install_fence(struct drm_device *dev, u64 user_ptr)
+static int msm_sde_compat_install_fence(struct drm_device *dev, u64 user_ptr,
+					u32 offset)
 {
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_sde_compat *c = priv ? priv->sde_compat : NULL;
@@ -189,6 +195,7 @@ static int msm_sde_compat_install_fence(struct drm_device *dev, u64 user_ptr)
 	fd_install(fd, sync_file->file);
 
 	spin_lock(&c->pending_lock);
+	sf->trigger = c->fence_commit_count + offset;
 	list_add_tail(&sf->node, &c->pending_fences);
 	spin_unlock(&c->pending_lock);
 
@@ -202,6 +209,51 @@ err_put:
 	return ret;
 }
 
+static void msm_sde_compat_signal_list(struct list_head *local)
+{
+	struct msm_sde_soft_fence *sf, *tmp;
+
+	list_for_each_entry_safe(sf, tmp, local, node) {
+		list_del_init(&sf->node);
+		dma_fence_signal(&sf->base);
+		dma_fence_put(&sf->base);
+	}
+}
+
+/*
+ * Match the stock SDE fence timeline: fences created during an atomic commit
+ * are bound to a commit sequence number at creation time and only signal once
+ * that commit and its offset have completed.  SDM submits the next atomic
+ * request before the previous commit finishes, so a list-based "defer one
+ * completed commit" scheme can release a fence too early.
+ */
+void msm_sde_compat_prepare_fence(struct drm_device *dev)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_sde_compat *c = priv ? priv->sde_compat : NULL;
+
+	if (!c)
+		return;
+
+	spin_lock(&c->pending_lock);
+	c->fence_commit_count++;
+	spin_unlock(&c->pending_lock);
+}
+
+void msm_sde_compat_abort_fence(struct drm_device *dev)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_sde_compat *c = priv ? priv->sde_compat : NULL;
+
+	if (!c)
+		return;
+
+	spin_lock(&c->pending_lock);
+	if (c->fence_commit_count > c->fence_done_count)
+		c->fence_commit_count--;
+	spin_unlock(&c->pending_lock);
+}
+
 void msm_sde_compat_signal_fences(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -213,14 +265,35 @@ void msm_sde_compat_signal_fences(struct drm_device *dev)
 		return;
 
 	spin_lock(&c->pending_lock);
-	list_splice_init(&c->pending_fences, &local);
+	if (c->fence_done_count < c->fence_commit_count)
+		c->fence_done_count++;
+
+	list_for_each_entry_safe(sf, tmp, &c->pending_fences, node) {
+		if ((s32)(sf->trigger - c->fence_done_count) <= 0) {
+			list_del_init(&sf->node);
+			list_add_tail(&sf->node, &local);
+		}
+	}
 	spin_unlock(&c->pending_lock);
 
-	list_for_each_entry_safe(sf, tmp, &local, node) {
-		list_del_init(&sf->node);
-		dma_fence_signal(&sf->base);
-		dma_fence_put(&sf->base);
-	}
+	msm_sde_compat_signal_list(&local);
+}
+
+void msm_sde_compat_flush_fences(struct drm_device *dev)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_sde_compat *c = priv ? priv->sde_compat : NULL;
+	LIST_HEAD(local);
+
+	if (!c)
+		return;
+
+	spin_lock(&c->pending_lock);
+	list_splice_init(&c->pending_fences, &local);
+	c->fence_done_count = c->fence_commit_count;
+	spin_unlock(&c->pending_lock);
+
+	msm_sde_compat_signal_list(&local);
 }
 
 static struct msm_sde_compat *msm_sde_compat_get(struct drm_device *dev)
@@ -753,11 +826,22 @@ static int msm_sde_compat_connector_set_prop(struct drm_connector *connector,
 	if (property == c->conn_lp)
 		return 0;
 
-	if (property == c->conn_retire_fence)
-		return msm_sde_compat_install_fence(dev, val);
+	if (property == c->conn_retire_fence) {
+		/*
+		 * Stock _sde_connector_set_prop_retire_fence() adds the
+		 * SDM-supplied offset (1 for unified GPU draw) plus one to
+		 * account for the timeline increment during prepare_commit.
+		 */
+		return msm_sde_compat_install_fence(dev, val,
+						    c->retire_fence_offset + 1);
+	}
 
-	if (property == c->conn_retire_fence_offset ||
-	    property == c->conn_dst_x || property == c->conn_dst_y ||
+	if (property == c->conn_retire_fence_offset) {
+		c->retire_fence_offset = val;
+		return 0;
+	}
+
+	if (property == c->conn_dst_x || property == c->conn_dst_y ||
 	    property == c->conn_dst_w || property == c->conn_dst_h ||
 	    property == c->conn_fb_id || property == c->conn_autorefresh ||
 	    property == c->conn_hdr_metadata ||
@@ -788,6 +872,8 @@ static int msm_sde_compat_connector_get_prop(struct drm_connector *connector,
 
 	if (property == c->conn_retire_fence)
 		*val = ~0ULL;
+	else if (property == c->conn_retire_fence_offset)
+		*val = c->retire_fence_offset;
 	else
 		*val = 0;
 
@@ -992,8 +1078,20 @@ int msm_sde_compat_crtc_set_property(struct drm_crtc *crtc,
 	if (!c)
 		return -EINVAL;
 
-	if (property == c->crtc_output_fence)
-		return msm_sde_compat_install_fence(dev, val);
+	if (property == c->crtc_output_fence) {
+		/*
+		 * Stock _sde_crtc_get_output_fence() adds one for video mode
+		 * (release fence signals after the next frame update) and one
+		 * for the timeline increment during prepare_commit.
+		 */
+		return msm_sde_compat_install_fence(dev, val,
+						    c->output_fence_offset + 2);
+	}
+
+	if (property == c->crtc_output_fence_offset) {
+		c->output_fence_offset = val;
+		return 0;
+	}
 
 	if (property == c->crtc_input_fence_timeout ||
 	    property == c->crtc_fence_error_handle_flag ||
@@ -1010,7 +1108,6 @@ int msm_sde_compat_crtc_set_property(struct drm_crtc *crtc,
 	    property == c->crtc_rot_clk ||
 	    property == c->crtc_security_level ||
 	    property == c->crtc_idle_time ||
-	    property == c->crtc_output_fence_offset ||
 	    property == c->crtc_cache_state)
 		return 0;
 
@@ -1028,6 +1125,11 @@ int msm_sde_compat_crtc_get_property(struct drm_crtc *crtc,
 	if (!c)
 		return -EINVAL;
 
+	if (property == c->crtc_output_fence_offset) {
+		*val = c->output_fence_offset;
+		return 0;
+	}
+
 	if (property == c->crtc_input_fence_timeout ||
 	    property == c->crtc_fence_error_handle_flag ||
 	    property == c->crtc_roi_v1 ||
@@ -1043,7 +1145,6 @@ int msm_sde_compat_crtc_get_property(struct drm_crtc *crtc,
 	    property == c->crtc_rot_clk ||
 	    property == c->crtc_security_level ||
 	    property == c->crtc_idle_time ||
-	    property == c->crtc_output_fence_offset ||
 	    property == c->crtc_output_fence ||
 	    property == c->crtc_cache_state) {
 		*val = 0;

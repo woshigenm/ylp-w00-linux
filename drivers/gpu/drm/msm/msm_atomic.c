@@ -4,6 +4,7 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_vblank.h>
 
@@ -11,6 +12,7 @@
 #include "msm_drv.h"
 #include "msm_gem.h"
 #include "msm_kms.h"
+#include "msm_sde_compat.h"
 
 /*
  * Helpers to control vblanks while we flush.. basically just to ensure
@@ -179,6 +181,63 @@ static unsigned get_crtc_mask(struct drm_atomic_commit *state)
 		mask |= drm_crtc_mask(crtc);
 
 	return mask;
+}
+
+/*
+ * Wait for the previous commit on each affected CRTC to complete its flip
+ * before queueing a new nonblocking commit. SDM treats -EBUSY from a
+ * nonblocking commit as a fatal error and falls back to a null commit, so
+ * serialize here like the downstream SDE commit path instead.
+ */
+static void msm_atomic_wait_for_previous_commit(struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *new_crtc_state;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+		struct drm_crtc_commit *commit;
+
+		spin_lock(&crtc->commit_lock);
+		commit = list_first_entry_or_null(&crtc->commit_list,
+						  struct drm_crtc_commit,
+						  commit_entry);
+		if (commit)
+			drm_crtc_commit_get(commit);
+		spin_unlock(&crtc->commit_lock);
+
+		if (!commit)
+			continue;
+
+		if (!wait_for_completion_timeout(&commit->flip_done, HZ))
+			DRM_ERROR_RATELIMITED("%s: previous commit timed out\n",
+					      crtc->name);
+		drm_crtc_commit_put(commit);
+	}
+}
+
+int msm_atomic_commit(struct drm_device *dev,
+		      struct drm_atomic_commit *state, bool nonblock)
+{
+	struct drm_crtc_state *crtc_state;
+	struct drm_crtc *crtc;
+	bool has_crtc = false;
+	int i, ret;
+
+	if (nonblock)
+		msm_atomic_wait_for_previous_commit(state);
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		has_crtc = true;
+		break;
+	}
+	if (has_crtc)
+		msm_sde_compat_prepare_fence(dev);
+	ret = drm_atomic_helper_commit(dev, state, nonblock);
+	if (ret && has_crtc)
+		msm_sde_compat_abort_fence(dev);
+
+	return ret;
 }
 
 int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
