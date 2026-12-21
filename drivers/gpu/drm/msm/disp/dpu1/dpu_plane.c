@@ -139,10 +139,13 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 	scale_factor = src_height > dst_height ?
 		mult_frac(src_height, 1, dst_height) : 1;
 
-	plane_pixel_rate = src_width * mode->vtotal * fps;
+	plane_pixel_rate = (u64)src_width * mode->vtotal * fps;
 	plane_bit_rate = plane_pixel_rate * fmt->bpp;
 
 	plane_bw = plane_bit_rate * scale_factor;
+
+	if (!hw_latency_lines)
+		return plane_bw;
 
 	plane_prefill_bw = plane_bw * hw_latency_lines;
 
@@ -728,6 +731,7 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
 		const struct drm_display_mode *mode,
 		struct drm_plane_state *new_plane_state)
 {
+	struct dpu_plane_state *pstate = to_dpu_plane_state(new_plane_state);
 	uint32_t min_src_size;
 	struct dpu_kms *kms = _dpu_plane_get_kms(&pdpu->base);
 	int ret;
@@ -735,6 +739,7 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
 	uint32_t supported_rotations;
 	const struct dpu_sspp_cfg *pipe_hw_caps;
 	const struct dpu_sspp_sub_blks *sblk;
+	u64 pipe_clk;
 
 	pipe_hw_caps = pipe->sspp->cap;
 	sblk = pipe->sspp->cap->sblk;
@@ -803,10 +808,18 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
 	}
 
 	/* max clk check */
-	if (_dpu_plane_calc_clk(mode, pipe_cfg) > kms->perf.max_core_clk_rate) {
+	pipe_clk = _dpu_plane_calc_clk(mode, pipe_cfg);
+	if (pipe_clk > kms->perf.max_core_clk_rate) {
 		DPU_DEBUG_PLANE(pdpu, "plane exceeds max mdp core clk limits\n");
 		return -E2BIG;
 	}
+
+	/* A nonzero prefill requirement needs at least one blanking line. */
+	if (pdpu->catalog->perf->min_prefill_lines && mode->vtotal <= mode->vdisplay)
+		return -EINVAL;
+
+	pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt, mode, pipe_cfg);
+	pstate->plane_clk = max(pstate->plane_clk, pipe_clk);
 
 	return 0;
 }
@@ -1062,6 +1075,10 @@ static int dpu_plane_atomic_check_sspp(struct drm_plane *plane,
 	struct dpu_sw_pipe *pipe;
 	struct dpu_sw_pipe_cfg *pipe_cfg;
 	int ret = 0, i;
+
+	/* Rebuild the candidate's demand after splitting, before the CRTC check. */
+	pstate->plane_fetch_bw = 0;
+	pstate->plane_clk = 0;
 
 	for (i = 0; i < PIPES_PER_PLANE; i++) {
 		pipe = &pstate->pipe[i];
@@ -1576,19 +1593,6 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 
 	if (pstate->needs_qos_remap)
 		pstate->needs_qos_remap = false;
-
-	pstate->plane_fetch_bw = 0;
-	pstate->plane_clk = 0;
-	for (i = 0; i < PIPES_PER_PLANE; i++) {
-		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
-			continue;
-		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
-							     &crtc->mode, &pstate->pipe_cfg[i]);
-
-		pstate->plane_clk = max(pstate->plane_clk,
-					_dpu_plane_calc_clk(&crtc->mode,
-							    &pstate->pipe_cfg[i]));
-	}
 }
 
 static void _dpu_plane_atomic_disable(struct drm_plane *plane)
