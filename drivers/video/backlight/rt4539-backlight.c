@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/rt4539-backlight.h>
 
 #define RT4539_REG_BL_MSB	0x04
 #define RT4539_REG_BL_LSB	0x05
@@ -21,6 +22,7 @@ struct rt4539_backlight {
 	struct gpio_desc *enable_gpio;
 	struct backlight_device *bd;
 	struct list_head node;
+	bool owns_panel_bd;
 };
 
 static DEFINE_MUTEX(rt4539_shared_lock);
@@ -106,15 +108,16 @@ static int rt4539_chip_set_brightness(struct rt4539_backlight *bl,
 	if (!brightness) {
 		rt4539_write(bl->client, RT4539_REG_BL_MSB, 0);
 		rt4539_write(bl->client, RT4539_REG_BL_LSB, 0);
-		if (bl->enable_gpio)
-			gpiod_set_value_cansleep(bl->enable_gpio, 0);
 		return 0;
 	}
 
-	if (bl->enable_gpio) {
-		gpiod_set_value_cansleep(bl->enable_gpio, 1);
-		msleep(15);
-	}
+	/*
+	 * The shared enable line is raised once at probe and kept high while
+	 * the panel is powered (brightness 0 only clears the current DAC
+	 * registers).  Do not re-assert it and sleep here: this runs on every
+	 * brightness update for both chips, and the added delay stalled
+	 * Android's brightness slider updates.
+	 */
 
 	ret = rt4539_write(bl->client, RT4539_REG_BL_MSB, msb);
 	if (ret < 0)
@@ -165,6 +168,54 @@ static const struct backlight_ops rt4539_panel_backlight_ops = {
 	.update_status = rt4539_panel_update_status,
 };
 
+/*
+ * The panel supplies are powered down while the panel is unprepared, which
+ * resets the RT4539 registers. Restore the init sequence and current
+ * brightness when the panel is prepared again.
+ */
+void rt4539_reinit(void)
+{
+	struct rt4539_backlight *bl;
+	bool enabled = false;
+
+	mutex_lock(&rt4539_shared_lock);
+
+	list_for_each_entry(bl, &rt4539_chips, node) {
+		if (bl->enable_gpio) {
+			gpiod_set_value_cansleep(bl->enable_gpio, 1);
+			enabled = true;
+			break;
+		}
+	}
+	if (enabled)
+		msleep(15);
+
+	list_for_each_entry(bl, &rt4539_chips, node) {
+		unsigned int brightness;
+		int ret;
+
+		ret = rt4539_init(bl);
+		if (ret < 0) {
+			dev_warn(&bl->client->dev, "reinit failed: %d\n", ret);
+			continue;
+		}
+
+		brightness = bl->bd ? bl->bd->props.brightness : 0;
+		ret = rt4539_chip_set_brightness(bl, brightness);
+		if (ret < 0) {
+			dev_warn(&bl->client->dev,
+				 "restore brightness %u failed: %d\n",
+				 brightness, ret);
+		} else {
+			dev_info(&bl->client->dev,
+				 "reinit brightness %u ok\n", brightness);
+		}
+	}
+
+	mutex_unlock(&rt4539_shared_lock);
+}
+EXPORT_SYMBOL_GPL(rt4539_reinit);
+
 static int rt4539_probe(struct i2c_client *client)
 {
 	struct backlight_properties props = {
@@ -184,6 +235,7 @@ static int rt4539_probe(struct i2c_client *client)
 	if (!bl)
 		return -ENOMEM;
 
+	i2c_set_clientdata(client, bl);
 	bl->client = client;
 	INIT_LIST_HEAD(&bl->node);
 
@@ -248,10 +300,24 @@ static int rt4539_probe(struct i2c_client *client)
 					     "failed to register panel0-backlight\n");
 		}
 		rt4539_panel_bd = panel_bd;
+		bl->owns_panel_bd = true;
 	}
 	mutex_unlock(&rt4539_shared_lock);
 
 	return 0;
+}
+
+static void rt4539_remove(struct i2c_client *client)
+{
+	struct rt4539_backlight *bl = i2c_get_clientdata(client);
+
+	mutex_lock(&rt4539_shared_lock);
+	list_del(&bl->node);
+	if (bl->owns_panel_bd) {
+		rt4539_panel_bd = NULL;
+		bl->owns_panel_bd = false;
+	}
+	mutex_unlock(&rt4539_shared_lock);
 }
 
 static const struct of_device_id rt4539_of_match[] = {
@@ -273,6 +339,7 @@ static struct i2c_driver rt4539_driver = {
 		.of_match_table = rt4539_of_match,
 	},
 	.probe = rt4539_probe,
+	.remove = rt4539_remove,
 	.id_table = rt4539_id,
 };
 module_i2c_driver(rt4539_driver);

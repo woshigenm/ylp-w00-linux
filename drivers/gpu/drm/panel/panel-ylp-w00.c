@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
+#include <linux/rt4539-backlight.h>
 
 #include <video/mipi_display.h>
 
@@ -162,6 +163,8 @@ static int ylp_panel_prepare(struct drm_panel *panel)
 		dev_err(panel->dev, "failed to send PPS: %d\n", ret);
 		goto err_out;
 	}
+
+	rt4539_reinit();
 
 	dev_dbg(panel->dev, "ylp panel prepare done\n");
 	return 0;
