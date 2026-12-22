@@ -27,6 +27,7 @@ struct q6apm_graph;
 #define MODULE_ID_SAL			0x07001010
 #define MODULE_ID_MFC			0x07001015
 #define MODULE_ID_DATA_LOGGING		0x0700101A
+#define MODULE_ID_VOL_CTRL		0x0700101B
 #define MODULE_ID_AAC_DEC		0x0700101F
 #define MODULE_ID_CODEC_DMA_SINK	0x07001023
 #define MODULE_ID_CODEC_DMA_SOURCE	0x07001024
@@ -992,6 +993,7 @@ struct audioreach_module {
 
 	/* GAIN/Vol Control Module */
 	uint16_t gain;
+	bool active;
 
 	/* Logging */
 	uint32_t log_code;
