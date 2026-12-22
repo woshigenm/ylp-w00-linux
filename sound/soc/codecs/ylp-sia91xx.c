@@ -454,9 +454,21 @@ static void ylp_pa_power_off(struct ylp_pa *pa)
 		return;
 
 	ret = ylp_pa_run_proc(pa, pa->tbl->off, pa->tbl->off_len);
-	if (ret)
+	if (ret) {
 		dev_warn(pa->dev, "ch%d chip off sequence failed: %d\n",
 			 pa->channel, ret);
+		/*
+		 * Vendor sia91xx_mute(): on SIA9196 (type 7) a failed off
+		 * sequence (e.g. reg0x01 status not yet 5 during an early
+		 * hw_clean mute) asserts the shared reset line and holds it
+		 * 5-6 ms, so the next startup sees a clean reset release and
+		 * reg0x01 low nibble 0.
+		 */
+		if (pa->type == 7) {
+			gpiod_set_raw_value_cansleep(pa->reset_gpio, 1);
+			usleep_range(5000, 6000);
+		}
+	}
 
 	if (pa->type == 21 && pa->boost_gpio)
 		gpiod_set_raw_value_cansleep(pa->boost_gpio, 0);
