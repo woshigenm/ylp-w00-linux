@@ -2141,6 +2141,20 @@
 		project-id = "T174BJ320";
 		abs-max-x = <2136>;
 		abs-max-y = <3200>;
+
+		support_dynamic_resolution = <1>;
+		res_scale = <10>;
+		res_scale_pen = <10>;
+		pen_supported = <1>;
+		pen_mt_enable_flag = <1>;
+		support_pen_wakeup_gesture = <1>;
+
+		thp_pen_input_dev {
+			compatible = "honor,thp_pen_input";
+			max_x = <2136>;
+			max_y = <3200>;
+			max_pressure = <4096>;
+		};
 	};
 };
 
