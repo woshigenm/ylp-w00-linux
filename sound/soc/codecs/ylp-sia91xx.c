@@ -75,6 +75,50 @@ static unsigned int ylp_pa_id_reg(struct ylp_pa *pa)
 	return pa->type == 7 ? 0x06 : 0x00;
 }
 
+/*
+ * Vendor sipa_read_reg()/sipa_write_reg(): retry a failed I2C transfer up to
+ * five more times with 5 ms sleeps (six attempts total).
+ */
+static int ylp_pa_reg_read(struct ylp_pa *pa, unsigned int reg,
+			   unsigned int *val)
+{
+	int ret = 0;
+	int i;
+
+	for (i = 0; i < 6; i++) {
+		ret = regmap_read(pa->regmap, reg, val);
+		if (!ret)
+			return 0;
+		if (i < 5) {
+			dev_dbg(pa->dev,
+				"ch%d reg 0x%02x read retry %d: %d\n",
+				pa->channel, reg, i + 1, ret);
+			usleep_range(5000, 5100);
+		}
+	}
+	return ret;
+}
+
+static int ylp_pa_reg_write(struct ylp_pa *pa, unsigned int reg,
+			    unsigned int val)
+{
+	int ret = 0;
+	int i;
+
+	for (i = 0; i < 6; i++) {
+		ret = regmap_write(pa->regmap, reg, val);
+		if (!ret)
+			return 0;
+		if (i < 5) {
+			dev_dbg(pa->dev,
+				"ch%d reg 0x%02x write 0x%04x retry %d: %d\n",
+				pa->channel, reg, val, i + 1, ret);
+			usleep_range(5000, 5100);
+		}
+	}
+	return ret;
+}
+
 static struct gpio_desc *ylp_pa_get_shared_gpio(struct device *dev,
 						int group)
 {
@@ -148,7 +192,7 @@ static int ylp_pa_write_defaults(struct ylp_pa *pa)
 		const struct ylp_pa_common_reg *reg = &pa->tbl->common[i];
 		u16 val = reg->vals[pa->scene];
 
-		ret = regmap_write(pa->regmap, reg->addr, val);
+		ret = ylp_pa_reg_write(pa, reg->addr, val);
 		if (ret) {
 			dev_err(pa->dev,
 				"ch%d default write 0x%02x=0x%04x failed: %d\n",
@@ -180,7 +224,7 @@ static int ylp_pa_run_proc(struct ylp_pa *pa,
 
 		switch (reg->op) {
 		case YLP_PA_OP_READ:
-			ret = regmap_read(pa->regmap, reg->addr, &read_val);
+			ret = ylp_pa_reg_read(pa, reg->addr, &read_val);
 			if (ret) {
 				dev_err(pa->dev,
 					"ch%d reg 0x%02x read failed: %d\n",
@@ -194,8 +238,8 @@ static int ylp_pa_run_proc(struct ylp_pa *pa,
 			if (reg->mask == 0xffff) {
 				out_val = val;
 			} else {
-				ret = regmap_read(pa->regmap, reg->addr,
-						  &read_val);
+				ret = ylp_pa_reg_read(pa, reg->addr,
+						      &read_val);
 				if (ret) {
 					dev_err(pa->dev,
 						"ch%d reg 0x%02x read failed: %d\n",
@@ -205,7 +249,7 @@ static int ylp_pa_run_proc(struct ylp_pa *pa,
 				out_val = (read_val & ~(unsigned int)reg->mask) |
 					  (val & reg->mask);
 			}
-			ret = regmap_write(pa->regmap, reg->addr, out_val);
+			ret = ylp_pa_reg_write(pa, reg->addr, out_val);
 			if (ret) {
 				dev_err(pa->dev,
 					"ch%d reg 0x%02x write 0x%04x failed: %d\n",
@@ -216,7 +260,7 @@ static int ylp_pa_run_proc(struct ylp_pa *pa,
 				pa->channel, reg->addr, out_val);
 			break;
 		case YLP_PA_OP_CHECK:
-			ret = regmap_read(pa->regmap, reg->addr, &read_val);
+			ret = ylp_pa_reg_read(pa, reg->addr, &read_val);
 			if (ret) {
 				dev_err(pa->dev,
 					"ch%d reg 0x%02x read failed: %d\n",
@@ -271,7 +315,7 @@ static int ylp_pa_pack_trim_regs(struct ylp_pa *pa,
 	for (i = 0; i < len; i++) {
 		unsigned int val;
 
-		ret = regmap_read(pa->regmap, regs[i].addr, &val);
+		ret = ylp_pa_reg_read(pa, regs[i].addr, &val);
 		if (ret) {
 			dev_err(pa->dev,
 				"ch%d trim reg 0x%02x read failed: %d\n",
@@ -397,6 +441,7 @@ static int ylp_pa_power_on(struct ylp_pa *pa)
 {
 	unsigned int val;
 	int ret;
+	int attempt;
 
 	guard(mutex)(&pa->lock);
 	if (pa->powered)
@@ -417,7 +462,7 @@ static int ylp_pa_power_on(struct ylp_pa *pa)
 		goto err_power;
 	usleep_range(100, 200);
 
-	ret = regmap_read(pa->regmap, ylp_pa_id_reg(pa), &val);
+	ret = ylp_pa_reg_read(pa, ylp_pa_id_reg(pa), &val);
 	if (ret) {
 		dev_err(pa->dev, "ch%d chip id read failed: %d\n",
 			pa->channel, ret);
@@ -428,7 +473,17 @@ static int ylp_pa_power_on(struct ylp_pa *pa)
 		dev_warn(pa->dev, "ch%d unexpected chip id 0x%04x\n",
 			 pa->channel, val);
 
-	ret = ylp_pa_run_proc(pa, pa->tbl->on, pa->tbl->on_len);
+	/*
+	 * Vendor sia91xx_startup()/sia91xx_smartpa_start() retry the full ON
+	 * procedure up to five times; the register writes are idempotent.
+	 */
+	for (attempt = 0; attempt < 5; attempt++) {
+		ret = ylp_pa_run_proc(pa, pa->tbl->on, pa->tbl->on_len);
+		if (!ret)
+			break;
+		dev_warn(pa->dev, "ch%d SIA on attempt %d failed: %d\n",
+			 pa->channel, attempt + 1, ret);
+	}
 	if (ret)
 		goto err_power;
 
@@ -474,6 +529,46 @@ static void ylp_pa_power_off(struct ylp_pa *pa)
 		gpiod_set_raw_value_cansleep(pa->boost_gpio, 0);
 
 	pa->powered = false;
+}
+
+static int ylp_pa_status_info(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 0xff;
+	return 0;
+}
+
+static int ylp_pa_status_get(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = pa->status;
+	return 0;
+}
+
+static int ylp_pa_type_info(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 0x64;
+	return 0;
+}
+
+static int ylp_pa_type_get(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = pa->type;
+	return 0;
 }
 
 static int ylp_pa_mute_get(struct snd_kcontrol *kcontrol,
@@ -553,7 +648,7 @@ static int ylp_pa_component_probe(struct snd_soc_component *component)
 
 	snd_soc_component_set_drvdata(component, pa);
 
-	ctrls = devm_kcalloc(dev, 2, sizeof(*ctrls), GFP_KERNEL);
+	ctrls = devm_kcalloc(dev, 4, sizeof(*ctrls), GFP_KERNEL);
 	if (!ctrls)
 		return -ENOMEM;
 
@@ -587,6 +682,31 @@ static int ylp_pa_component_probe(struct snd_soc_component *component)
 	if (ret)
 		return ret;
 	ret = snd_soc_add_component_controls(component, &ctrls[1].kctl, 1);
+	if (ret)
+		return ret;
+
+	ctrls[2].kctl.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	ctrls[2].kctl.name = devm_kasprintf(dev, GFP_KERNEL,
+					    "Spkr_ch_%d Sipa Status",
+					    pa->channel);
+	if (!ctrls[2].kctl.name)
+		return -ENOMEM;
+	ctrls[2].kctl.info = ylp_pa_status_info;
+	ctrls[2].kctl.get = ylp_pa_status_get;
+
+	ctrls[3].kctl.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	ctrls[3].kctl.name = devm_kasprintf(dev, GFP_KERNEL,
+					    "Spkr_ch_%d Sipa Type",
+					    pa->channel);
+	if (!ctrls[3].kctl.name)
+		return -ENOMEM;
+	ctrls[3].kctl.info = ylp_pa_type_info;
+	ctrls[3].kctl.get = ylp_pa_type_get;
+
+	ret = snd_soc_add_component_controls(component, &ctrls[2].kctl, 1);
+	if (ret)
+		return ret;
+	ret = snd_soc_add_component_controls(component, &ctrls[3].kctl, 1);
 	if (ret)
 		return ret;
 	return 0;
@@ -803,7 +923,7 @@ static int ylp_pa_i2c_probe(struct i2c_client *client)
 	else
 		usleep_range(1000, 1200);
 
-	ret = regmap_read(pa->regmap, ylp_pa_id_reg(pa), &id);
+	ret = ylp_pa_reg_read(pa, ylp_pa_id_reg(pa), &id);
 	if (ret) {
 		dev_err(dev, "ch%d chip id read failed: %d\n",
 			pa->channel, ret);
