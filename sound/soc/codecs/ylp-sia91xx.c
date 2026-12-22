@@ -11,9 +11,11 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/regmap.h>
 #include <sound/control.h>
 #include <sound/pcm_params.h>
@@ -49,6 +51,7 @@ struct ylp_pa {
 	struct gpio_desc *reset_gpio;
 	int reset_group;
 	struct gpio_desc *boost_gpio;
+	int irq;
 
 	struct mutex lock;
 	bool powered;
@@ -117,6 +120,57 @@ static int ylp_pa_reg_write(struct ylp_pa *pa, unsigned int reg,
 		}
 	}
 	return ret;
+}
+
+/*
+ * Vendor sia91xx IRQ handler reads reg 0x0a (IntReg), reg 0x11 (mask) and
+ * reg 0x08, logs a DSM event and writes reg 0x09 = low16(reg 0x0a).  Phase A
+ * keeps this read/log-only: register bit semantics and any side effect of ack
+ * write are not documented in vendor binaries, so do not write reg 0x09 until
+ * validated with vendor/datasheet evidence.
+ */
+static irqreturn_t ylp_pa_irq_handler(int irq, void *data)
+{
+	return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t ylp_pa_irq_thread(int irq, void *data)
+{
+	struct ylp_pa *pa = data;
+	unsigned int int_reg = 0, mask_reg = 0, info_reg = 0;
+	int ret;
+
+	guard(mutex)(&pa->lock);
+	if (!pa->powered)
+		return IRQ_HANDLED;
+
+	ret = ylp_pa_reg_read(pa, 0x0a, &int_reg);
+	if (ret) {
+		dev_warn_ratelimited(pa->dev,
+				     "ch%d irq read 0x0a failed: %d\n",
+				     pa->channel, ret);
+		return IRQ_HANDLED;
+	}
+	ret = ylp_pa_reg_read(pa, 0x11, &mask_reg);
+	if (ret)
+		dev_warn_ratelimited(pa->dev,
+				     "ch%d irq read 0x11 failed: %d\n",
+				     pa->channel, ret);
+	if ((int_reg & mask_reg) == 0) {
+		dev_warn_ratelimited(pa->dev,
+				     "ch%d interrupt source error IntReg=0x%04x IntMask=0x%04x\n",
+				     pa->channel, int_reg, mask_reg);
+		return IRQ_HANDLED;
+	}
+	ret = ylp_pa_reg_read(pa, 0x08, &info_reg);
+	if (ret)
+		dev_warn_ratelimited(pa->dev,
+				     "ch%d irq read 0x08 failed: %d\n",
+				     pa->channel, ret);
+	dev_warn_ratelimited(pa->dev,
+			     "ch%d irq IntReg=0x%04x IntMask=0x%04x Reg08=0x%04x (read-only)\n",
+			     pa->channel, int_reg, mask_reg, info_reg);
+	return IRQ_HANDLED;
 }
 
 static struct gpio_desc *ylp_pa_get_shared_gpio(struct device *dev,
@@ -946,6 +1000,39 @@ static int ylp_pa_i2c_probe(struct i2c_client *client)
 		dev_err(dev, "component register failed: %d\n", ret);
 		ylp_pa_put_shared_gpio(pa->reset_group);
 		return ret;
+	}
+
+	/* Optional vendor GPIO175/180 shared falling-edge IRQ (diagnostics). */
+	pa->irq = client->irq;
+	if (pa->irq <= 0) {
+		int irq = of_irq_get(dev->of_node, 0);
+
+		if (irq > 0)
+			pa->irq = irq;
+		else if (irq != -ENOENT)
+			dev_dbg(dev, "ch%d no irq (%d)\n", pa->channel, irq);
+	}
+	if (pa->irq > 0) {
+		const char *irq_name = devm_kasprintf(dev, GFP_KERNEL,
+						      "sipa_irq_ch_%d",
+						      pa->channel);
+
+		ret = devm_request_threaded_irq(dev, pa->irq,
+						ylp_pa_irq_handler,
+						ylp_pa_irq_thread,
+						IRQF_SHARED |
+						IRQF_TRIGGER_FALLING |
+						IRQF_ONESHOT,
+						irq_name ? irq_name : dev_name(dev),
+						pa);
+		if (ret)
+			dev_warn(dev,
+				 "ch%d request irq %d failed: %d (continuing without irq)\n",
+				 pa->channel, pa->irq, ret);
+		else
+			dev_info(dev,
+				 "ch%d irq %d registered (shared, read-only telemetry)\n",
+				 pa->channel, pa->irq);
 	}
 
 	return 0;
