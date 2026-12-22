@@ -3505,6 +3505,11 @@ int snd_soc_dapm_put_volsw(struct snd_kcontrol *kcontrol,
 	struct snd_soc_dapm_update *pupdate = NULL;
 	int ret = 0;
 
+	if (ucontrol->value.integer.value[0] < 0 ||
+	    (mc->platform_max &&
+	     ucontrol->value.integer.value[0] > mc->platform_max))
+		return -EINVAL;
+
 	val = (ucontrol->value.integer.value[0] & mask);
 	connect = !!val;
 
@@ -3512,6 +3517,10 @@ int snd_soc_dapm_put_volsw(struct snd_kcontrol *kcontrol,
 		val = max - val;
 
 	if (snd_soc_volsw_is_stereo(mc)) {
+		if (ucontrol->value.integer.value[1] < 0 ||
+		    (mc->platform_max &&
+		     ucontrol->value.integer.value[1] > mc->platform_max))
+			return -EINVAL;
 		rval = (ucontrol->value.integer.value[1] & mask);
 		rconnect = !!rval;
 		if (invert)
