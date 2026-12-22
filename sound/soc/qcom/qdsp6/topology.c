@@ -1383,9 +1383,15 @@ static int audioreach_put_vol_ctrl_audio_mixer(struct snd_kcontrol *kcontrol,
 					       struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_dapm_widget *dw = snd_soc_dapm_kcontrol_to_widget(kcontrol);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
 	struct audioreach_module *mod = dw->dobj.private;
+	long val = ucontrol->value.integer.value[0];
 
-	mod->gain = ucontrol->value.integer.value[0];
+	if (val < 0 || (mc->platform_max && val > mc->platform_max))
+		return -EINVAL;
+
+	mod->gain = val;
 
 	return 1;
 }
