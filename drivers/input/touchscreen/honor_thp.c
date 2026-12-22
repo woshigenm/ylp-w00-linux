@@ -333,6 +333,7 @@ struct thp_state {
 	struct pinctrl_state *pinctrl_idle;
 	struct mutex spi_lock;
 	struct mutex frame_lock;
+	struct mutex event_lock;
 	bool hw_locked;
 	struct list_head frame_list;
 	wait_queue_head_t frame_wq;
@@ -1171,17 +1172,43 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 			return -EINVAL;
 		if (copy_from_user(&val, uarg, sizeof(val)))
 			return -EFAULT;
+		mutex_lock(&st->event_lock);
 		st->event = val;
 		st->event_flag = true;
+		mutex_unlock(&st->event_lock);
+		wake_up_interruptible(&st->wrapper_wq);
 		return 0;
 	}
-	case THP_INPUT_MT_WRAPPER_IOCTL_CMD_GET_EVENTS:
+	case THP_INPUT_MT_WRAPPER_IOCTL_CMD_GET_EVENTS: {
+		u32 val;
+
 		if (!uarg)
 			return -EINVAL;
-		if (copy_to_user(uarg, &st->event, sizeof(st->event)))
+		/*
+		 * Match stock thp.ko: GET_EVENTS is a blocking one-shot read.
+		 * The vendor TP HAL polls it in a loop; returning the stale
+		 * event immediately makes the HAL spin forever and flood
+		 * system_server/HwSideTouchManager listeners with the same
+		 * event, which in turn makes HnBluetoothPencilManager flood
+		 * the BLE HOGP pen with GATT writes until the link times out.
+		 */
+		for (;;) {
+			if (wait_event_interruptible(st->wrapper_wq,
+						    READ_ONCE(st->event_flag)))
+				return -ERESTARTSYS;
+			mutex_lock(&st->event_lock);
+			if (st->event_flag) {
+				val = st->event;
+				st->event_flag = false;
+				mutex_unlock(&st->event_lock);
+				break;
+			}
+			mutex_unlock(&st->event_lock);
+		}
+		if (copy_to_user(uarg, &val, sizeof(val)))
 			return -EFAULT;
-		st->event_flag = false;
 		return 0;
+	}
 	case THP_INPUT_MT_WRAPPER_IOCTL_SET_ROI_DATA:
 		if (!uarg)
 			return -EINVAL;
@@ -2141,6 +2168,7 @@ static int thp_probe(struct spi_device *spi)
 	st->spi = spi;
 	mutex_init(&st->spi_lock);
 	mutex_init(&st->frame_lock);
+	mutex_init(&st->event_lock);
 	INIT_LIST_HEAD(&st->frame_list);
 	init_waitqueue_head(&st->frame_wq);
 	init_waitqueue_head(&st->wrapper_wq);
