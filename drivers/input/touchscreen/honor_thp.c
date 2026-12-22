@@ -98,6 +98,23 @@ struct thp_mt_wrapper_ioctl_touch_data {
 	int down_num;
 };
 
+/* Vendor final pen frame; layout matches stock thp.ko (44 bytes). */
+struct thp_mt_wrapper_ioctl_pen_data {
+	int pen_inrange_status;	/* +0  */
+	int tip_status;		/* +4  */
+	int x;			/* +8  */
+	int y;			/* +12 */
+	int pressure;		/* +16 */
+	s8  tilt_x;		/* +20 */
+	s8  tilt_y;		/* +21 */
+	u16 aux;		/* +22 */
+	int tool_type;		/* +24 */
+	int btn0_status;	/* +28 */
+	int btn0_key;		/* +32 */
+	int btn1_status;	/* +36 */
+	int btn1_key;		/* +40 */
+};
+
 struct thp_input_dev_config {
 	int abs_max_x;
 	int abs_max_y;
@@ -223,6 +240,11 @@ struct thp_callback_event {
 #define THP_STATUS_WINDOW_UPDATE	6
 #define THP_STATUS_TOUCH_SCENE		7
 #define THP_STATUS_STYLUS		12
+#define THP_STATUS_STYLUS3		15
+
+#define THP_ABS_PEN_AUX			0x1d
+#define THP_KEY_STYLUS_WAKEUP		197
+#define THP_KEY_STYLUS_POWERON		198
 
 /* Values returned by the stock wrapper's GET_SCREEN_STATUS ioctl. */
 #define THP_SCREEN_STATUS_ON		8
@@ -347,6 +369,21 @@ struct thp_state {
 	int noise;
 	unsigned int platform_type;
 	unsigned int res_scale;
+	unsigned int res_scale_pen;
+	bool pen_supported;
+	bool pen_mt_enable_flag;
+	bool support_pen_wakeup;
+	bool support_dynamic_resolution;
+	struct input_dev *pen_input;
+	unsigned int pen_max_x;
+	unsigned int pen_max_y;
+	unsigned int pen_max_pressure;
+	int pen_max_tilt_x;
+	int pen_max_tilt_y;
+	u32 stylus3_status;
+	bool stylus3_valid;
+	bool stylus_gesture_status;
+	u32 stylus_wakeup_value;
 	unsigned int screen_status;
 	unsigned int large_object_event;
 	unsigned int volume_side;
@@ -1053,6 +1090,30 @@ static void thp_report_touches(struct thp_state *st,
 	input_sync(input);
 }
 
+static void thp_report_pen(struct thp_state *st,
+			   const struct thp_mt_wrapper_ioctl_pen_data *p)
+{
+	struct input_dev *input = st->pen_input;
+
+	/* Stock emits optional pen buttons first, then axes/contact/tool. */
+	if (p->btn0_status && p->btn0_key)
+		input_event(input, EV_KEY, p->btn0_key, p->btn0_status == 0x40);
+	if (p->btn1_status && p->btn1_key)
+		input_event(input, EV_KEY, p->btn1_key, p->btn1_status == 0x40);
+
+	input_event(input, EV_ABS, ABS_X, p->x);
+	input_event(input, EV_ABS, ABS_Y, p->y);
+	input_event(input, EV_ABS, ABS_PRESSURE, p->pressure);
+	input_event(input, EV_ABS, ABS_TILT_X, (int)p->tilt_x);
+	input_event(input, EV_ABS, ABS_TILT_Y, (int)p->tilt_y);
+	if (p->aux & 0x8000)
+		input_event(input, EV_ABS, THP_ABS_PEN_AUX, p->aux & 0x7fff);
+	input_event(input, EV_KEY, BTN_TOUCH, p->tip_status != 0);
+	input_event(input, EV_KEY, p->tool_type ? p->tool_type : BTN_TOOL_PEN,
+		    p->pen_inrange_status != 0);
+	input_event(input, EV_SYN, SYN_REPORT, 0);
+}
+
 static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 			      unsigned long arg)
 {
@@ -1130,16 +1191,47 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 	case THP_INPUT_MT_WRAPPER_IOCTL_CMD_REPORT_KEYEVENT:
 	case THP_INPUT_MT_WRAPPER_IOCTL_REPORT_SYSTEM_KEYEVENT:
 		return 0;
-	case THP_INPUT_MT_WRAPPER_IOCTL_CMD_REPORT_PEN:
-		return -EOPNOTSUPP;
-	case THP_INPUT_MT_IOCTL_CMD_GET_STYLUS3_CONNECT_STATUS: {
-		unsigned int v = 0;
+	case THP_INPUT_MT_WRAPPER_IOCTL_CMD_REPORT_PEN: {
+		struct thp_mt_wrapper_ioctl_pen_data pen;
 
-		if (uarg && copy_to_user(uarg, &v, sizeof(v)))
+		if (!uarg)
+			return -EINVAL;
+		if (copy_from_user(&pen, uarg, sizeof(pen)))
+			return -EFAULT;
+		if (!st->pen_supported)
+			return 0;
+		if (!st->pen_input)
+			return -EINVAL;
+		thp_report_pen(st, &pen);
+		return 0;
+	}
+	case THP_INPUT_MT_IOCTL_CMD_GET_STYLUS3_CONNECT_STATUS: {
+		unsigned int v;
+
+		if (!uarg)
+			return -EINVAL;
+		if (!st->pen_supported || !st->pen_mt_enable_flag)
+			return 0;
+		v = st->stylus3_status;
+		if (copy_to_user(uarg, &v, sizeof(v)))
 			return -EFAULT;
 		return 0;
 	}
-	case THP_INPUT_MT_IOCTL_CMD_SET_STYLUS3_CONNECT_STATUS:
+	case THP_INPUT_MT_IOCTL_CMD_SET_STYLUS3_CONNECT_STATUS: {
+		unsigned int v;
+
+		if (!uarg)
+			return -EINVAL;
+		if (copy_from_user(&v, uarg, sizeof(v)))
+			return -EFAULT;
+		if (!st->pen_supported || !st->pen_mt_enable_flag)
+			return 0;
+		dev_info(st->dev, "stylus3_status = %u\n", v);
+		thp_set_status(st, THP_STATUS_STYLUS3, v & 2);
+		st->stylus3_status = v;
+		st->stylus3_valid = true;
+		return 0;
+	}
 	case THP_INPUT_MT_IOCTL_CMD_SET_DAEMON_INIT_PROTECT:
 	case THP_INPUT_MT_IOCTL_CMD_SET_DAEMON_POWER_RESET:
 	case THP_INPUT_MT_IOCTL_CMD_SET_STYLUS3_PLAM_SUPPRESSION_STATUS:
@@ -1188,7 +1280,7 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 		return 0;
 	}
 	case THP_INPUT_MT_WRAPPER_IOCTL_GET_RES_SCALE_PEN: {
-		u32 v = 10;
+		u32 v = st->res_scale_pen ? st->res_scale_pen : 10;
 
 		if (uarg && copy_to_user(uarg, &v, sizeof(v)))
 			return -EFAULT;
@@ -1690,6 +1782,72 @@ static ssize_t thp_generic_store(struct device *dev,
 	return count;
 }
 
+static ssize_t thp_stylus_wakeup_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct thp_state *st = g_thp;
+
+	if (!st)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", st->stylus_wakeup_value);
+}
+
+static ssize_t thp_stylus_wakeup_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct thp_state *st = g_thp;
+	unsigned int val;
+
+	if (!st)
+		return -ENODEV;
+	if (kstrtouint(buf, 0, &val))
+		return -EINVAL;
+	if (!st->pen_supported) {
+		dev_warn(st->dev, "stylus_wakeup_ctrl ignored: pen unsupported\n");
+		return -EINVAL;
+	}
+	switch (val) {
+	case 0:
+		thp_set_status(st, THP_STATUS_STYLUS, 0);
+		st->stylus_wakeup_value = 0;
+		break;
+	case 1:
+	case 2:
+		thp_set_status(st, THP_STATUS_STYLUS, 1);
+		st->stylus_wakeup_value = val;
+		break;
+	case 3:
+	case 4:
+		dev_info(st->dev,
+			 "stylus_wakeup_ctrl param %u (status save/restore not implemented)\n",
+			 val);
+		st->stylus_wakeup_value = val;
+		break;
+	case 5:
+		if (st->support_pen_wakeup) {
+			st->stylus_gesture_status = true;
+			dev_info(st->dev, "stylus gesture setting enable\n");
+		}
+		st->stylus_wakeup_value = val;
+		break;
+	case 6:
+		if (st->support_pen_wakeup) {
+			st->stylus_gesture_status = false;
+			dev_info(st->dev, "stylus gesture setting disable\n");
+		}
+		st->stylus_wakeup_value = val;
+		break;
+	default:
+		dev_info(st->dev, "stylus_wakeup_ctrl unknown param %u\n", val);
+		break;
+	}
+	return count;
+}
+
+static DEVICE_ATTR(stylus_wakeup_ctrl, 0644, thp_stylus_wakeup_show,
+		   thp_stylus_wakeup_store);
+
 #define THP_GENERIC_ATTR(name) \
 	static DEVICE_ATTR(name, 0644, thp_generic_show, thp_generic_store)
 
@@ -1699,7 +1857,6 @@ THP_GENERIC_ATTR(touch_sensitivity);
 THP_GENERIC_ATTR(easy_wakeup_gesture);
 THP_GENERIC_ATTR(easy_wakeup_control);
 THP_GENERIC_ATTR(easy_wakeup_position);
-THP_GENERIC_ATTR(stylus_wakeup_ctrl);
 THP_GENERIC_ATTR(fingerprint_switch_ctrl);
 THP_GENERIC_ATTR(fingerprint_int_ctrl);
 THP_GENERIC_ATTR(ring_switch_ctrl);
@@ -1877,6 +2034,46 @@ static void thp_exit_sysfs(struct thp_state *st)
 	st->tp_pdev = NULL;
 }
 
+static int thp_pen_input_register(struct thp_state *st)
+{
+	struct input_dev *input;
+	unsigned int scale;
+
+	input = devm_input_allocate_device(st->dev);
+	if (!input)
+		return -ENOMEM;
+	input->name = "honor,ts_pen";
+	input->id.vendor = 0x2888;
+	input->id.product = 0x3001;
+	input->id.version = 0x0001;
+
+	__set_bit(EV_SYN, input->evbit);
+	__set_bit(EV_KEY, input->evbit);
+	__set_bit(EV_ABS, input->evbit);
+	__set_bit(BTN_TOOL_PEN, input->keybit);
+	__set_bit(BTN_TOUCH, input->keybit);
+	__set_bit(BTN_STYLUS, input->keybit);
+	__set_bit(THP_KEY_STYLUS_WAKEUP, input->keybit);
+	__set_bit(THP_KEY_STYLUS_POWERON, input->keybit);
+	__set_bit(INPUT_PROP_DIRECT, input->propbit);
+
+	scale = st->support_dynamic_resolution && st->res_scale_pen ?
+		st->res_scale_pen : 1;
+	input_set_abs_params(input, ABS_X, 0, st->pen_max_x * scale, 0, 0);
+	input_set_abs_params(input, ABS_Y, 0, st->pen_max_y * scale, 0, 0);
+	input_set_abs_params(input, ABS_PRESSURE, 0, st->pen_max_pressure, 0, 0);
+	input_set_abs_params(input, ABS_TILT_X, -st->pen_max_tilt_x,
+			     st->pen_max_tilt_x, 0, 0);
+	input_set_abs_params(input, ABS_TILT_Y, -st->pen_max_tilt_y,
+			     st->pen_max_tilt_y, 0, 0);
+	input_set_abs_params(input, THP_ABS_PEN_AUX, 0, 0x7fff, 0, 0);
+
+	if (input_register_device(input))
+		return -ENODEV;
+	st->pen_input = input;
+	return 0;
+}
+
 static int thp_input_register(struct thp_state *st)
 {
 	struct input_dev *input;
@@ -1929,6 +2126,9 @@ static int thp_probe(struct spi_device *spi)
 	struct device *dev = &spi->dev;
 	struct thp_state *st;
 	const char *str;
+	struct device_node *child, *pen_np = NULL;
+	bool pen_node_found = false;
+	u32 v;
 	int ret;
 
 	if (g_thp)
@@ -1951,6 +2151,47 @@ static int thp_probe(struct spi_device *spi)
 	st->block = true;
 	st->finger_magnification = 1;
 	st->res_scale = 10;
+	st->res_scale_pen = 10;
+	st->pen_supported = !of_property_read_u32(dev->of_node,
+						  "pen_supported", &v) && v;
+	st->pen_mt_enable_flag = !of_property_read_u32(dev->of_node,
+						       "pen_mt_enable_flag", &v) && v;
+	st->support_pen_wakeup = !of_property_read_u32(dev->of_node,
+						       "support_pen_wakeup_gesture",
+						       &v) && v;
+	if (of_property_read_u32(dev->of_node, "support_dynamic_resolution", &v))
+		st->support_dynamic_resolution = true;
+	else
+		st->support_dynamic_resolution = !!v;
+	if (st->support_dynamic_resolution) {
+		if (!of_property_read_u32(dev->of_node, "res_scale", &v))
+			st->res_scale = v;
+		if (!of_property_read_u32(dev->of_node, "res_scale_pen", &v))
+			st->res_scale_pen = v;
+	}
+	st->pen_max_x = THP_MT_WRAPPER_MAX_X;
+	st->pen_max_y = THP_MT_WRAPPER_MAX_Y;
+	st->pen_max_pressure = 4096;
+	st->pen_max_tilt_x = 90;
+	st->pen_max_tilt_y = 90;
+	for_each_child_of_node(dev->of_node, child) {
+		if (of_device_is_compatible(child, "honor,thp_pen_input")) {
+			pen_np = child;
+			break;
+		}
+	}
+	if (pen_np) {
+		of_property_read_u32(pen_np, "max_x", &st->pen_max_x);
+		of_property_read_u32(pen_np, "max_y", &st->pen_max_y);
+		of_property_read_u32(pen_np, "max_pressure",
+				     &st->pen_max_pressure);
+		of_property_read_u32(pen_np, "max_tilt_x",
+				     &st->pen_max_tilt_x);
+		of_property_read_u32(pen_np, "max_tilt_y",
+				     &st->pen_max_tilt_y);
+		pen_node_found = true;
+		of_node_put(pen_np);
+	}
 	st->platform_type = 0;
 	st->status = BIT(THP_STATUS_POWER) | BIT(THP_STATUS_CHARGER) |
 		     BIT(THP_STATUS_WINDOW_UPDATE) |
@@ -2031,6 +2272,13 @@ static int thp_probe(struct spi_device *spi)
 	if (ret) {
 		g_thp = NULL;
 		return ret;
+	}
+	if (st->pen_supported && pen_node_found) {
+		ret = thp_pen_input_register(st);
+		if (ret)
+			dev_warn(dev, "pen input register failed: %d\n", ret);
+	} else if (st->pen_supported) {
+		dev_warn(dev, "honor,thp_pen_input node missing; pen input disabled\n");
 	}
 
 	ret = thp_init_sysfs(st);
