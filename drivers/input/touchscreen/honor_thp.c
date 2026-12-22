@@ -334,6 +334,7 @@ struct thp_state {
 	struct mutex spi_lock;
 	struct mutex frame_lock;
 	struct mutex event_lock;
+	struct mutex cb_lock;
 	bool hw_locked;
 	struct list_head frame_list;
 	wait_queue_head_t frame_wq;
@@ -353,6 +354,7 @@ struct thp_state {
 	char chip_info[40];
 	u32 event;
 	bool event_flag;
+	bool cb_pending;
 	bool status_updated;
 	wait_queue_head_t wrapper_wq;
 	struct mutex grip_lock;
@@ -1288,17 +1290,51 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 			return -EFAULT;
 		return 0;
 	}
-	case THP_INPUT_MT_IOCTL_CMD_GET_CALLBACK_EVENTS:
+	case THP_INPUT_MT_IOCTL_CMD_GET_CALLBACK_EVENTS: {
+		struct thp_callback_event ev;
+
 		if (!uarg)
 			return -EINVAL;
-		return copy_to_user(uarg, &st->cb_event,
-				    sizeof(st->cb_event)) ? -EFAULT : 0;
-	case THP_INPUT_MT_IOCTL_CMD_SET_CALLBACK_EVENTS:
-		if (!uarg)
+		if (!st->pen_supported || !st->pen_mt_enable_flag)
 			return -EINVAL;
-		if (copy_from_user(&st->cb_event, uarg, sizeof(st->cb_event)))
+		/*
+		 * Match stock thp.ko: the vendor TP HAL keeps dedicated
+		 * threads blocked here until libthp publishes a new callback
+		 * event with SET_CALLBACK_EVENTS.  Returning the cached event
+		 * immediately makes those threads spam notifyTPEvents() and
+		 * HwSideTouchManager listeners forever (BLE HOGP pen flood).
+		 */
+		for (;;) {
+			if (wait_event_interruptible(st->wrapper_wq,
+						     READ_ONCE(st->cb_pending)))
+				return -ERESTARTSYS;
+			mutex_lock(&st->cb_lock);
+			if (st->cb_pending) {
+				ev = st->cb_event;
+				st->cb_pending = false;
+				mutex_unlock(&st->cb_lock);
+				break;
+			}
+			mutex_unlock(&st->cb_lock);
+		}
+		if (copy_to_user(uarg, &ev, sizeof(ev)))
 			return -EFAULT;
 		return 0;
+	}
+	case THP_INPUT_MT_IOCTL_CMD_SET_CALLBACK_EVENTS: {
+		struct thp_callback_event ev;
+
+		if (!uarg)
+			return -EINVAL;
+		if (copy_from_user(&ev, uarg, sizeof(ev)))
+			return -EFAULT;
+		mutex_lock(&st->cb_lock);
+		st->cb_event = ev;
+		st->cb_pending = true;
+		mutex_unlock(&st->cb_lock);
+		wake_up_interruptible(&st->wrapper_wq);
+		return 0;
+	}
 	case THP_INPUT_MT_WRAPPER_IOCTL_GET_RES_SCALE: {
 		u32 v = st->res_scale;
 
@@ -2169,6 +2205,7 @@ static int thp_probe(struct spi_device *spi)
 	mutex_init(&st->spi_lock);
 	mutex_init(&st->frame_lock);
 	mutex_init(&st->event_lock);
+	mutex_init(&st->cb_lock);
 	INIT_LIST_HEAD(&st->frame_list);
 	init_waitqueue_head(&st->frame_wq);
 	init_waitqueue_head(&st->wrapper_wq);
