@@ -469,8 +469,7 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 				const u8 *data, enum qca_tlv_dnld_mode mode,
-				enum qca_btsoc_type soc_type,
-				bool current_baud_download)
+				enum qca_btsoc_type soc_type)
 {
 	struct sk_buff *skb;
 	struct edl_event_hdr *edl;
@@ -485,22 +484,9 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 	cmd[1] = seg_size;
 	memcpy(cmd + 2, data, seg_size);
 
-	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE) {
-		err = __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
-				     cmd);
-		/*
-		 * The Peach tuple exemption keeps the live transport below the
-		 * operating rate until the peripheral setup switches it to 8 Mbps.
-		 * Pace unacknowledged packets so the final synchronous command is
-		 * not queued behind the entire 219-KiB rampatch while its fixed HCI
-		 * command timer is already running. At this point the UART is active
-		 * at 8 Mbps after peripheral setup.
-		 */
-		if (!err && current_baud_download)
-			usleep_range(24000, 25000);
-
-		return err;
-	}
+	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE)
+		return __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
+				      cmd);
 
 	/* Unlike other SoC's sending version command response as payload to
 	 * VSE event. WCN3991 sends version command response as a payload to
@@ -583,6 +569,9 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	u8 *data;
 	const u8 *segment;
 	int ret, size, remain, i = 0;
+	u32 start_tx = 0, queued = 0;
+	unsigned long deadline = 0;
+	bool pace;
 
 	bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
 
@@ -623,6 +612,19 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	if (ret)
 		goto out;
 
+	/* The Peach peripheral setup already switched the shared UART to the
+	 * 8 Mbps operating rate, so pacing every segment for a 115200-baud link
+	 * makes the rampatch download unnecessarily slow. Instead bound the
+	 * amount of unacknowledged patch data queued in the HCI UART and let the
+	 * final synchronous segment wait behind only a small window.
+	 */
+	pace = soc_type == QCA_WCN7861 && config->type == ELF_TYPE_PATCH &&
+	       config->dnld_type == QCA_SKIP_EVT_VSE_CC;
+	if (pace) {
+		start_tx = READ_ONCE(hdev->stat.byte_tx);
+		deadline = jiffies + HCI_INIT_TIMEOUT;
+	}
+
 	segment = data;
 	remain = size;
 	while (remain > 0) {
@@ -636,12 +638,28 @@ static int qca_download_firmware(struct hci_dev *hdev,
 			config->dnld_mode = QCA_SKIP_EVT_NONE;
 
 		ret = qca_tlv_send_segment(hdev, segsize, segment,
-					   config->dnld_mode, soc_type,
-					   config->current_baud_download);
+					   config->dnld_mode, soc_type);
 		if (ret)
 			goto out;
 
 		segment += segsize;
+		if (!pace)
+			continue;
+
+		/* 1 H4 type, 3-byte HCI command header, 2-byte EDL header. */
+		queued += segsize + 1 + HCI_COMMAND_HDR_SIZE + 2;
+		if (remain && (remain <= MAX_SIZE_PER_TLV_SEGMENT ||
+			       !((segment - data) % (32 * MAX_SIZE_PER_TLV_SEGMENT)))) {
+			while (READ_ONCE(hdev->stat.byte_tx) - start_tx < queued) {
+				if (time_after_eq(jiffies, deadline)) {
+					bt_dev_err(hdev, "QCA patch TX stalled queued=%u sent=%u",
+						   queued, READ_ONCE(hdev->stat.byte_tx) - start_tx);
+					ret = -ETIMEDOUT;
+					goto out;
+				}
+				usleep_range(500, 1000);
+			}
+		}
 	}
 
 	/* Latest qualcomm chipsets are not sending a command complete event
@@ -789,16 +807,6 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	bt_dev_info(hdev, "QCA controller version 0x%08x", soc_ver);
 
 	config.user_baud_rate = baudrate;
-	if (soc_type == QCA_WCN7861) {
-		u32 product_id = le32_to_cpu(ver.product_id);
-		u32 soc_id = le32_to_cpu(ver.soc_id);
-		u16 tuple_rom = le16_to_cpu(ver.rom_ver);
-
-		config.current_baud_download =
-			((soc_id == 0x40210100 && tuple_rom == 0x0100) ||
-			 (soc_id == 0x40210200 && tuple_rom == 0x0200)) &&
-			(product_id == 0x1e || product_id == 0x21);
-	}
 
 	/* Firmware files to download are based on ROM version.
 	 * ROM version is derived from last two bytes of soc_ver.
