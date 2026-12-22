@@ -1587,6 +1587,9 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 	case MODULE_ID_GAIN:
 		rc = audioreach_gain_set(graph, module);
 		break;
+	case MODULE_ID_VOL_CTRL:
+		rc = audioreach_gain_set_vol_ctrl(graph->apm, module, module->gain);
+		break;
 	case MODULE_ID_CODEC_DMA_SINK:
 	case MODULE_ID_CODEC_DMA_SOURCE:
 		rc = audioreach_codec_dma_set_media_format(graph, module, cfg);

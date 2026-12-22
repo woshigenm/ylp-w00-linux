@@ -808,6 +808,23 @@ int q6apm_graph_prepare(struct q6apm_graph *graph)
 }
 EXPORT_SYMBOL_GPL(q6apm_graph_prepare);
 
+static void q6apm_set_vol_ctrl_active(struct audioreach_graph_info *info,
+				      bool active)
+{
+	struct audioreach_sub_graph *sgs;
+	struct audioreach_container *container;
+	struct audioreach_module *module;
+
+	list_for_each_entry(sgs, &info->sg_list, node) {
+		list_for_each_entry(container, &sgs->container_list, node) {
+			list_for_each_entry(module, &container->modules_list, node) {
+				if (module->module_id == MODULE_ID_VOL_CTRL)
+					module->active = active;
+			}
+		}
+	}
+}
+
 int q6apm_graph_start(struct q6apm_graph *graph)
 {
 	struct audioreach_graph *ar_graph = graph->ar_graph;
@@ -817,6 +834,7 @@ int q6apm_graph_start(struct q6apm_graph *graph)
 		ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_START);
 		if (ret)
 			return ret;
+		q6apm_set_vol_ctrl_active(ar_graph->info, true);
 	}
 
 	ar_graph->start_count++;
@@ -834,6 +852,8 @@ int q6apm_graph_stop(struct q6apm_graph *graph)
 
 	if (--ar_graph->start_count > 0)
 		return 0;
+
+	q6apm_set_vol_ctrl_active(ar_graph->info, false);
 
 	return audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
 }
