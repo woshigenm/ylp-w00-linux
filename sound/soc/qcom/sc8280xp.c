@@ -540,6 +540,26 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
 static const struct qcom_snd_soc_common monza_priv_data;
 static const struct qcom_snd_soc_common qcs8275_priv_data;
 
+static void sc8280xp_card_fixup_controls(struct snd_soc_card *card)
+{
+	int ret;
+
+	/*
+	 * YLP-W00 speaker stream: cap MultiMedia3 playback volume at 0 dB
+	 * (8192, Q13) as a static safety net until active ADSP smartpa
+	 * protection is available.  Called after DAPM/topology controls are
+	 * created (card->fixup_controls hook); the ALSA kcontrol name is
+	 * truncated to the 44-byte limit by topology.
+	 */
+	ret = snd_soc_limit_volume(card,
+				   "stream2.vol_ctrl2 MultiMedia3 Playback Volu",
+				   8192);
+	if (ret)
+		dev_dbg(card->dev,
+			"YLP-W00 speaker volume cap control not found: %d\n",
+			ret);
+}
+
 static int sc8280xp_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -585,6 +605,7 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 		return ret;
 
 	card->driver_name = data->priv->driver_name;
+	card->fixup_controls = sc8280xp_card_fixup_controls;
 	sc8280xp_add_be_ops(card);
 	return devm_snd_soc_register_card(dev, card);
 }
