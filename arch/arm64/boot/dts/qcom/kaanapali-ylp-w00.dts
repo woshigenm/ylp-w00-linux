@@ -7,6 +7,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/clock/qcom,rpmh.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/phy/phy.h>
@@ -2248,6 +2249,22 @@
 		bias-pull-down;
 		output-low;
 	};
+
+	ylp_smartpa_pri_irq_default: ylp-smartpa-pri-irq-default-state {
+		pins = "gpio175";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	ylp_smartpa_sec_irq_default: ylp-smartpa-sec-irq-default-state {
+		pins = "gpio180";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
 };
 
 &pmh0110_g_e0_gpios {
@@ -2457,8 +2474,9 @@
 		reset-group = <0>;
 		reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
 		boost-gpios = <&pmh0110_d_e0_gpios 11 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&tlmm 175 IRQ_TYPE_EDGE_FALLING>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&ylp_pa0_boost>;
+		pinctrl-0 = <&ylp_pa0_boost>, <&ylp_smartpa_pri_irq_default>;
 		#sound-dai-cells = <0>;
 	};
 
@@ -2469,8 +2487,9 @@
 		reset-group = <0>;
 		reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
 		boost-gpios = <&pmh0110_d_e0_gpios 12 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&tlmm 175 IRQ_TYPE_EDGE_FALLING>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&ylp_pa1_boost>;
+		pinctrl-0 = <&ylp_pa1_boost>, <&ylp_smartpa_pri_irq_default>;
 		#sound-dai-cells = <0>;
 	};
 
@@ -2480,6 +2499,9 @@
 		channel = <2>;
 		reset-group = <1>;
 		reset-gpios = <&tlmm 176 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&tlmm 180 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_smartpa_sec_irq_default>;
 		#sound-dai-cells = <0>;
 	};
 };
@@ -2495,8 +2517,9 @@
 		reset-group = <0>;
 		reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
 		boost-gpios = <&pmh0110_f_e0_gpios 10 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&tlmm 175 IRQ_TYPE_EDGE_FALLING>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&ylp_pa3_boost>;
+		pinctrl-0 = <&ylp_pa3_boost>, <&ylp_smartpa_pri_irq_default>;
 		#sound-dai-cells = <0>;
 	};
 
@@ -2507,8 +2530,9 @@
 		reset-group = <0>;
 		reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
 		boost-gpios = <&pmh0110_f_e0_gpios 9 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&tlmm 175 IRQ_TYPE_EDGE_FALLING>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&ylp_pa4_boost>;
+		pinctrl-0 = <&ylp_pa4_boost>, <&ylp_smartpa_pri_irq_default>;
 		#sound-dai-cells = <0>;
 	};
 
@@ -2518,6 +2542,9 @@
 		channel = <5>;
 		reset-group = <1>;
 		reset-gpios = <&tlmm 176 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&tlmm 180 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_smartpa_sec_irq_default>;
 		#sound-dai-cells = <0>;
 	};
 };
