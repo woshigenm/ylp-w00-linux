@@ -919,9 +919,30 @@ static bool ufs_qcom_mcq_state_valid(struct ufs_hba *hba)
 	return true;
 }
 
+static void ufs_qcom_sync_mcq_rings(struct ufs_hba *hba)
+{
+	struct ufs_hw_queue *hwq;
+	u32 sqhp, cqtp;
+	int i;
+
+	for (i = 0; i < hba->nr_hw_queues; i++) {
+		hwq = &hba->uhq[i];
+
+		sqhp = readl(hwq->mcq_sq_head);
+		hwq->sq_tail_slot = sqhp / sizeof(struct utp_transfer_req_desc);
+		writel(sqhp, hwq->mcq_sq_tail);
+
+		cqtp = readl(hwq->mcq_cq_tail);
+		hwq->cq_tail_slot = cqtp / sizeof(struct cq_entry);
+		hwq->cq_head_slot = hwq->cq_tail_slot;
+		writel(cqtp, hwq->mcq_cq_head);
+	}
+}
+
 static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct ufs_hw_queue *hwq = &hba->uhq[0];
 	bool queue_cfg_lost;
 	int err;
 
@@ -938,8 +959,27 @@ static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	 * leave the rings and indices untouched and only refresh ESI/MSI.
 	 */
 	queue_cfg_lost = !ufs_qcom_mcq_state_valid(hba);
-	dev_info(hba->dev, "MCQ system resume: queue config %s\n",
-		 queue_cfg_lost ? "lost, reinitializing" : "preserved");
+	dev_info(hba->dev,
+		 "MCQ system resume: qcfg_lost=%d cfg=%#x mcfg=%#x sqattr0=%#x sqlba0=%#x cqlba0=%#x sqhp=%#x sqtp=%#x cqhp=%#x cqtp=%#x sw=%u/%u/%u\n",
+		 queue_cfg_lost,
+		 ufshcd_readl(hba, REG_UFS_MEM_CFG),
+		 ufshcd_readl(hba, REG_UFS_MCQ_CFG),
+		 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQATTR, 0)),
+		 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQLBA, 0)),
+		 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQLBA, 0)),
+		 readl(hwq->mcq_sq_head), readl(hwq->mcq_sq_tail),
+		 readl(hwq->mcq_cq_head), readl(hwq->mcq_cq_tail),
+		 hwq->sq_tail_slot, hwq->cq_head_slot, hwq->cq_tail_slot);
+
+	if (queue_cfg_lost) {
+		/*
+		 * Quiesce MCQ mode before reprogramming the queue bank so the
+		 * controller cannot consume stale ring entries while the queue
+		 * attributes are being restored.
+		 */
+		ufshcd_rmwl(hba, MCQ_MODE_SELECT | ESI_ENABLE, 0,
+			    REG_UFS_MEM_CFG);
+	}
 
 	if (host->esi_enabled) {
 		err = ufs_qcom_config_esi(hba);
@@ -950,6 +990,17 @@ static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	if (queue_cfg_lost) {
 		ufshcd_mcq_make_queues_operational(hba);
 		ufshcd_mcq_config_mac(hba, hba->nutrs);
+		/*
+		 * The controller can retain its internal SQ head / CQ tail
+		 * indices while the configuration registers were lost.  Adopt
+		 * those indices and make the host doorbells match them instead
+		 * of rewinding only the software ring indices.
+		 */
+		ufs_qcom_sync_mcq_rings(hba);
+		dev_info(hba->dev,
+			 "MCQ system resume: resynced sqhp=%#x cqtp=%#x sw=%u/%u/%u\n",
+			 readl(hwq->mcq_sq_head), readl(hwq->mcq_cq_tail),
+			 hwq->sq_tail_slot, hwq->cq_head_slot, hwq->cq_tail_slot);
 	}
 	ufshcd_mcq_enable(hba);
 }
