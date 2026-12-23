@@ -2684,6 +2684,7 @@ static const struct sysfs_ops dispatcher_sysfs_ops = {
 };
 
 static struct kobj_type ktype_dispatcher = {
+	.release = NULL,
 	.sysfs_ops = &dispatcher_sysfs_ops,
 	.default_groups = dispatcher_groups,
 };

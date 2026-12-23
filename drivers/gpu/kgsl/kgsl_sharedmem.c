@@ -213,6 +213,7 @@ static const struct sysfs_ops memtype_sysfs_ops = {
 };
 
 static struct kobj_type ktype_memtype = {
+	.release = NULL,
 	.sysfs_ops = &memtype_sysfs_ops,
 	.default_groups = memtype_groups,
 };

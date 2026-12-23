@@ -724,7 +724,7 @@ qcomtee_object_invoke_ctx_invoke(struct qcomtee_object_invoke_ctx *oic,
 
 	if (qcomtee_debug_io)
 		pr_err("scm ret=%d res=0x%llx res_type=%llu busy=%d\n",
-		       ret, res, res_type,
+		       ret, res, *res_type,
 		       !!(oic->flags & QCOMTEE_OIC_FLAG_BUSY));
 
 	return ret;

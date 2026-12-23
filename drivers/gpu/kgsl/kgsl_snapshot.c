@@ -1082,6 +1082,7 @@ static const struct sysfs_ops snapshot_sysfs_ops = {
 };
 
 static struct kobj_type ktype_snapshot = {
+	.release = NULL,
 	.sysfs_ops = &snapshot_sysfs_ops,
 };
 

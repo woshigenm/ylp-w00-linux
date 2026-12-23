@@ -1488,62 +1488,6 @@ static int adreno_of_get_power(struct adreno_device *adreno_dev,
 	return 0;
 }
 
-/* Read the fuse through the new and fancy nvmem method */
-static int adreno_read_fuse(struct platform_device *pdev, const char *fuse)
-{
-	struct nvmem_cell *cell = nvmem_cell_get(&pdev->dev, fuse);
-	int ret = PTR_ERR_OR_ZERO(cell);
-	void *buf;
-	int val = 0;
-	size_t len;
-
-	if (ret) {
-		if (ret == -ENOENT)
-			return 0;
-
-		return ret;
-	}
-
-	buf = nvmem_cell_read(cell, &len);
-	nvmem_cell_put(cell);
-
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
-
-	memcpy(&val, buf, min(len, sizeof(val)));
-	kfree(buf);
-
-	return val;
-}
-
-static void adreno_read_soc_code(struct kgsl_device *device)
-{
-	int feature_code, pcode;
-	bool internal_sku;
-
-	feature_code = max_t(int, socinfo_get_feature_code(), SOCINFO_FC_UNKNOWN);
-	internal_sku = (((feature_code >= SOCINFO_FC_W0) &&
-			(feature_code < SOCINFO_FC_SUBPART_RESERVE)) ||
-			((feature_code >= SOCINFO_FC_Y0) &&
-			(feature_code < SOCINFO_FC_INT_RESERVE)));
-
-	/* Pcode is significant only for internal SKUs */
-	pcode = internal_sku ? max_t(int, socinfo_get_pcode(), SOCINFO_PCODE_UNKNOWN) :
-			SOCINFO_PCODE_UNKNOWN;
-
-	device->soc_code = FIELD_PREP(GENMASK(31, 16), pcode) |
-				FIELD_PREP(GENMASK(15, 0), feature_code);
-
-	/* Override soc_code and speed_bin for internal feature codes only */
-	if (internal_sku) {
-		if (kgsl_gpu_sku_override != U32_MAX)
-			device->soc_code = kgsl_gpu_sku_override;
-
-		if (kgsl_gpu_speed_bin_override != U32_MAX)
-			device->speed_bin = kgsl_gpu_speed_bin_override;
-	}
-}
-
 static int adreno_read_gpu_model_fuse(struct platform_device *pdev)
 {
 	struct nvmem_cell *cell = nvmem_cell_get(&pdev->dev, "gpu_model");

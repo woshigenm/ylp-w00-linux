@@ -298,8 +298,8 @@ int qcomtee_mem_object_map(struct qcomtee_object *object,
 	*perms = QCOM_SCM_PERM_RW;
 
 	if (qcomtee_debug_io)
-		pr_err("mem_map done paddr=0x%llx size=%zu perms=%u\n",
-		       (u64)*mem_paddr, *mem_size, *perms);
+		pr_err("mem_map done paddr=0x%llx size=%llu perms=%u\n",
+		       (u64)*mem_paddr, (u64)*mem_size, *perms);
 
 	return 0;
 }

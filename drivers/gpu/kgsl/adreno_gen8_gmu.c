@@ -115,6 +115,7 @@ static struct attribute *log_attrs[] = {
 ATTRIBUTE_GROUPS(log);
 
 static const struct kobj_type log_kobj_type = {
+	.release = NULL,
 	.sysfs_ops = &kobj_sysfs_ops,
 	.default_groups = log_groups,
 };
@@ -206,6 +207,7 @@ static struct attribute *stats_attrs[] = {
 ATTRIBUTE_GROUPS(stats);
 
 static const struct kobj_type stats_kobj_type = {
+	.release = NULL,
 	.sysfs_ops = &kobj_sysfs_ops,
 	.default_groups = stats_groups,
 };
