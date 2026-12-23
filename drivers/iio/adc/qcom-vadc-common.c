@@ -289,6 +289,198 @@ static const struct vadc_map_pt adcmap7_100k[] = {
 	{ 2420, 130048 }
 };
 
+
+/*
+ * Honor/YLP-W00 100k pull-up thermistor table (from stock qcom-vadc-common
+ * adcmap7_100k_honor), selected by DT qcom,scale-fn-type = <0x1c>.
+ */
+static const struct vadc_map_pt adcmap7_100k_honor[] = {
+	{ 4450657, -40960 },
+	{ 4397119, -40000 },
+	{ 4092874, -39000 },
+	{ 3811717, -38000 },
+	{ 3551749, -37000 },
+	{ 3311236, -36000 },
+	{ 3088599, -35000 },
+	{ 2882396, -34000 },
+	{ 2691310, -33000 },
+	{ 2514137, -32000 },
+	{ 2349778, -31000 },
+	{ 2197225, -30000 },
+	{ 2055558, -29000 },
+	{ 1923932, -28000 },
+	{ 1801573, -27000 },
+	{ 1687773, -26000 },
+	{ 1581881, -25000 },
+	{ 1483100, -24000 },
+	{ 1391113, -23000 },
+	{ 1305413, -22000 },
+	{ 1225531, -21000 },
+	{ 1151037, -20000 },
+	{ 1081535, -19000 },
+	{ 1016661, -18000 },
+	{ 956080, -17000 },
+	{ 899481, -16000 },
+	{ 846579, -15000 },
+	{ 797111, -14000 },
+	{ 750834, -13000 },
+	{ 707524, -12000 },
+	{ 666972, -11000 },
+	{ 628988, -10000 },
+	{ 593342, -9000 },
+	{ 559931, -8000 },
+	{ 528602, -7000 },
+	{ 499212, -6000 },
+	{ 471632, -5000 },
+	{ 445772, -4000 },
+	{ 421480, -3000 },
+	{ 398652, -2000 },
+	{ 377193, -1000 },
+	{ 357012, 0 },
+	{ 338006, 1000 },
+	{ 320122, 2000 },
+	{ 303287, 3000 },
+	{ 287434, 4000 },
+	{ 272500, 5000 },
+	{ 258426, 6000 },
+	{ 245160, 7000 },
+	{ 232649, 8000 },
+	{ 220847, 9000 },
+	{ 209710, 10000 },
+	{ 199196, 11000 },
+	{ 189268, 12000 },
+	{ 179890, 13000 },
+	{ 171028, 14000 },
+	{ 162651, 15000 },
+	{ 154726, 16000 },
+	{ 147232, 17000 },
+	{ 140142, 18000 },
+	{ 133432, 19000 },
+	{ 127080, 20000 },
+	{ 121066, 21000 },
+	{ 115368, 22000 },
+	{ 109970, 23000 },
+	{ 104852, 24000 },
+	{ 100000, 25000 },
+	{ 95398, 26000 },
+	{ 91032, 27000 },
+	{ 86889, 28000 },
+	{ 82956, 29000 },
+	{ 79222, 30000 },
+	{ 75675, 31000 },
+	{ 72306, 32000 },
+	{ 69104, 33000 },
+	{ 66061, 34000 },
+	{ 63167, 35000 },
+	{ 60415, 36000 },
+	{ 57797, 37000 },
+	{ 55306, 38000 },
+	{ 52934, 39000 },
+	{ 50677, 40000 },
+	{ 48528, 41000 },
+	{ 46482, 42000 },
+	{ 44533, 43000 },
+	{ 42675, 44000 },
+	{ 40904, 45000 },
+	{ 39213, 46000 },
+	{ 37601, 47000 },
+	{ 36063, 48000 },
+	{ 34595, 49000 },
+	{ 33195, 50000 },
+	{ 31859, 51000 },
+	{ 30584, 52000 },
+	{ 29366, 53000 },
+	{ 28203, 54000 },
+	{ 27091, 55000 },
+	{ 26028, 56000 },
+	{ 25013, 57000 },
+	{ 24042, 58000 },
+	{ 23113, 59000 },
+	{ 22224, 60000 },
+	{ 21374, 61000 },
+	{ 20561, 62000 },
+	{ 19782, 63000 },
+	{ 19036, 64000 },
+	{ 18323, 65000 },
+	{ 17640, 66000 },
+	{ 16986, 67000 },
+	{ 16360, 68000 },
+	{ 15760, 69000 },
+	{ 15184, 70000 },
+	{ 14631, 71000 },
+	{ 14101, 72000 },
+	{ 13592, 73000 },
+	{ 13104, 74000 },
+	{ 12635, 75000 },
+	{ 12187, 76000 },
+	{ 11757, 77000 },
+	{ 11344, 78000 },
+	{ 10947, 79000 },
+	{ 10566, 80000 },
+	{ 10200, 81000 },
+	{ 9848, 82000 },
+	{ 9510, 83000 },
+	{ 9185, 84000 },
+	{ 8873, 85000 },
+	{ 8572, 86000 },
+	{ 8283, 87000 },
+	{ 8006, 88000 },
+	{ 7738, 89000 },
+	{ 7481, 90000 },
+	{ 7234, 91000 },
+	{ 6997, 92000 },
+	{ 6769, 93000 },
+	{ 6548, 94000 },
+	{ 6337, 95000 },
+	{ 6132, 96000 },
+	{ 5934, 97000 },
+	{ 5744, 98000 },
+	{ 5561, 99000 },
+	{ 5384, 100000 },
+	{ 5214, 101000 },
+	{ 5051, 102000 },
+	{ 4893, 103000 },
+	{ 4741, 104000 },
+	{ 4594, 105000 },
+	{ 4453, 106000 },
+	{ 4316, 107000 },
+	{ 4184, 108000 },
+	{ 4057, 109000 },
+	{ 3934, 110000 },
+	{ 3816, 111000 },
+	{ 3701, 112000 },
+	{ 3591, 113000 },
+	{ 3484, 114000 },
+	{ 3380, 115000 },
+	{ 3281, 116000 },
+	{ 3185, 117000 },
+	{ 3093, 118000 },
+	{ 3003, 119000 },
+	{ 2916, 120000 },
+	{ 2832, 121000 },
+	{ 2751, 122000 },
+	{ 2672, 123000 },
+	{ 2596, 124000 },
+	{ 2522, 125000 },
+	{ 2420, 130048 },
+};
+
+/* Die temperature table for TEMP_ALARM_LITE (ADC5 Gen4 channel 0x18). */
+static const struct vadc_map_pt adcmap_gen3_die_temp_lite[] = {
+	{ 833200, -60000 },
+	{ 798300, -40000 },
+	{ 762900, -20000 },
+	{ 727100, 0 },
+	{ 690900, 20000 },
+	{ 654400, 40000 },
+	{ 617500, 60000 },
+	{ 580400, 80000 },
+	{ 543000, 100000 },
+	{ 505400, 120000 },
+	{ 467600, 140000 },
+	{ 429600, 160000 },
+};
+
 static const struct u32_fract adc5_prescale_ratios[] = {
 	{ .numerator =  1, .denominator =  1 },
 	{ .numerator =  1, .denominator =  3 },
@@ -310,6 +502,14 @@ static int qcom_vadc_scale_hw_calib_therm(
 				const struct adc5_data *data,
 				u16 adc_code, int *result_mdec);
 static int qcom_vadc7_scale_hw_calib_therm(
+				const struct u32_fract *prescale,
+				const struct adc5_data *data,
+				u16 adc_code, int *result_mdec);
+static int qcom_vadc7_scale_hw_calib_therm_honor_100k(
+				const struct u32_fract *prescale,
+				const struct adc5_data *data,
+				u16 adc_code, int *result_mdec);
+static int qcom_adc5_gen3_scale_hw_calib_die_temp_lite(
 				const struct u32_fract *prescale,
 				const struct adc5_data *data,
 				u16 adc_code, int *result_mdec);
@@ -341,6 +541,10 @@ static const struct qcom_adc5_scale_type scale_adc5_fn[] = {
 					qcom_vadc7_scale_hw_calib_die_temp},
 	[SCALE_HW_CALIB_PM5_CHG_TEMP] = {qcom_vadc_scale_hw_chg5_temp},
 	[SCALE_HW_CALIB_PM5_SMB_TEMP] = {qcom_vadc_scale_hw_smb_temp},
+	[SCALE_HW_CALIB_THERM_100K_HONOR] = {
+					qcom_vadc7_scale_hw_calib_therm_honor_100k},
+	[SCALE_HW_CALIB_DIE_TEMP_LITE] = {
+					qcom_adc5_gen3_scale_hw_calib_die_temp_lite},
 };
 
 static int qcom_vadc_map_voltage_temp(const struct vadc_map_pt *pts,
@@ -536,14 +740,15 @@ static int qcom_vadc7_scale_hw_calib_therm(
 				u16 adc_code, int *result_mdec)
 {
 	s64 resistance = adc_code;
+	u16 ratio_max = data->ratio_max ?: RATIO_MAX_ADC7;
 	int ret, result;
 
-	if (adc_code >= RATIO_MAX_ADC7)
+	if (adc_code >= ratio_max)
 		return -EINVAL;
 
 	/* (ADC code * R_PULLUP (100Kohm)) / (full_scale_code - ADC code)*/
 	resistance *= R_PU_100K;
-	resistance = div64_s64(resistance, RATIO_MAX_ADC7 - adc_code);
+	resistance = div64_s64(resistance, ratio_max - adc_code);
 
 	ret = qcom_vadc_map_voltage_temp(adcmap7_100k,
 				 ARRAY_SIZE(adcmap7_100k),
@@ -554,6 +759,47 @@ static int qcom_vadc7_scale_hw_calib_therm(
 	*result_mdec = result;
 
 	return 0;
+}
+
+static int qcom_vadc7_scale_hw_calib_therm_honor_100k(
+				const struct u32_fract *prescale,
+				const struct adc5_data *data,
+				u16 adc_code, int *result_mdec)
+{
+	s64 resistance = adc_code;
+	u16 ratio_max = data->ratio_max ?: RATIO_MAX_ADC7;
+	int ret, result;
+
+	if (adc_code >= ratio_max)
+		return -EINVAL;
+
+	resistance *= R_PU_100K;
+	resistance = div64_s64(resistance, ratio_max - adc_code);
+
+	ret = qcom_vadc_map_voltage_temp(adcmap7_100k_honor,
+				 ARRAY_SIZE(adcmap7_100k_honor),
+				 resistance, &result);
+	if (ret)
+		return ret;
+
+	*result_mdec = result;
+
+	return 0;
+}
+
+static int qcom_adc5_gen3_scale_hw_calib_die_temp_lite(
+				const struct u32_fract *prescale,
+				const struct adc5_data *data,
+				u16 adc_code, int *result_mdec)
+{
+	int voltage;
+
+	voltage = qcom_vadc_scale_code_voltage_factor(adc_code,
+				prescale, data, 1);
+
+	return qcom_vadc_map_voltage_temp(adcmap_gen3_die_temp_lite,
+					 ARRAY_SIZE(adcmap_gen3_die_temp_lite),
+					 voltage, result_mdec);
 }
 
 static int qcom_vadc_scale_hw_calib_volt(
@@ -695,8 +941,9 @@ int qcom_adc5_hw_scale(enum vadc_scale_fn_type scaletype,
 {
 	const struct u32_fract *prescale = &adc5_prescale_ratios[prescale_ratio];
 
-	if (!(scaletype >= SCALE_HW_CALIB_DEFAULT &&
-		scaletype < SCALE_HW_CALIB_INVALID)) {
+	if (scaletype < SCALE_HW_CALIB_DEFAULT ||
+	    scaletype >= SCALE_HW_CALIB_INVALID ||
+	    !scale_adc5_fn[scaletype].scale_fn) {
 		pr_err("Invalid scale type %d\n", scaletype);
 		return -EINVAL;
 	}

@@ -9,7 +9,7 @@
 #include <dt-bindings/spmi/spmi.h>
 
 &spmi_bus0 {
-	pmic@0 {
+	pmk8850: pmic@0 {
 		compatible = "qcom,pmk8850", "qcom,spmi-pmic";
 		reg = <0x0 SPMI_USID>;
 		#address-cells = <1>;

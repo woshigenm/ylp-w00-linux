@@ -40,7 +40,11 @@
 #define ADC5_GEN3_CONV_ERR_CLR_REQ		BIT(0)
 
 #define ADC5_GEN3_SID				0x4f
-#define ADC5_GEN3_SID_MASK			GENMASK(3, 0)
+/*
+ * Gen3 uses SID bits 3:0.  Gen4 reuses bits 6:5 for the SPMI bus/instance
+ * encoded in the upper byte of the virtual channel number.
+ */
+#define ADC5_GEN3_SID_MASK			GENMASK(6, 0)
 
 #define ADC5_GEN3_PERPH_CH			0x50
 #define ADC5_GEN3_CHAN_CONV_REQ			BIT(7)

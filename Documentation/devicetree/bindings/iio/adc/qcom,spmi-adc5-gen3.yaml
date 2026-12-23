@@ -4,15 +4,17 @@
 $id: http://devicetree.org/schemas/iio/adc/qcom,spmi-adc5-gen3.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Qualcomm's SPMI PMIC ADC5 Gen3
+title: Qualcomm's SPMI PMIC ADC5 Gen3/Gen4
 
 maintainers:
   - Jishnu Prakash <jishnu.prakash@oss.qualcomm.com>
 
 description: |
-  SPMI PMIC5 Gen3 voltage ADC (ADC) provides interface to clients to read
-  voltage. It is a 16-bit sigma-delta ADC. It also performs the same thermal
-  monitoring function as the existing ADC_TM devices.
+  SPMI PMIC5 Gen3/Gen4 voltage ADC (ADC) provides interface to clients to
+  read voltage. It is a 16-bit sigma-delta ADC. It also performs the same
+  thermal monitoring function as the existing ADC_TM devices. Gen4 extends
+  the virtual channel number to encode the SPMI bus/instance in bits 6:5 of
+  the channel SID byte.
 
   The interface is implemented on SDAM (Shared Direct Access Memory) peripherals
   on the master PMIC rather than a dedicated ADC peripheral. The number of PMIC
@@ -23,7 +25,9 @@ description: |
 
 properties:
   compatible:
-    const: qcom,spmi-adc5-gen3
+    enum:
+      - qcom,spmi-adc5-gen3
+      - qcom,spmi-adc5-gen4
 
   reg:
     items:
@@ -82,6 +86,13 @@ patternProperties:
           (PBS) instead of another dedicated HW block.
           This property indicates ADC_TM monitoring is done on this channel.
         type: boolean
+
+      qcom,scale-fn-type:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Vendor-specific ADC scale function selector. 0x1c selects the
+          Honor/YLP-W00 100k pull-up thermistor curve.
+        enum: [ 0x1c ]
 
 required:
   - compatible

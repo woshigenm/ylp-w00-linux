@@ -40,6 +40,7 @@ struct adc5_chip;
 struct adc5_channel_prop {
 	struct adc5_channel_common_prop common_props;
 	int adc_tm;
+	bool custom_scale_fn;
 	struct adc5_chip *chip;
 };
 
@@ -433,6 +434,34 @@ static const struct adc5_channels adc5_gen3_chans_pmic[ADC5_MAX_CHANNEL] = {
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
 };
 
+/*
+ * PMIC5 Gen4 channels, recovered from stock qcom-spmi-adc5-gen3.ko
+ * adc5_gen4_chans_pmic.  Channel 0x10 (chg_temp), 0x17 (iin) and 0xa1
+ * (ichg_fb) are intentionally omitted until their vendor scale functions
+ * are ported.
+ */
+static const struct adc5_channels adc5_gen4_chans_pmic[ADC5_MAX_CHANNEL] = {
+	[0x00] = ADC5_CHAN_VOLT(0, SCALE_HW_CALIB_DEFAULT) /* ref_gnd */
+	[0x01] = ADC5_CHAN_VOLT(0, SCALE_HW_CALIB_DEFAULT) /* vref_1p25 */
+	[0x03] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_PMIC_THERM_PM7) /* die_temp */
+	[0x11] = ADC5_CHAN_VOLT(4, SCALE_HW_CALIB_DEFAULT) /* usb_sns_div20 */
+	[0x12] = ADC5_CHAN_VOLT(4, SCALE_HW_CALIB_DEFAULT) /* vin_div20 */
+	[0x18] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_DIE_TEMP_LITE) /* die_temp_lite */
+	[0x44] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux_thm1 */
+	[0x45] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux_thm2 */
+	[0x46] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux_thm3 */
+	[0x47] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux_thm4 */
+	[0x48] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux_thm5 */
+	[0x49] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux_thm6 */
+	[0x4a] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* antenna */
+	[0x4b] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux2_gpio */
+	[0x4c] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux3_gpio */
+	[0x4d] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux4_gpio */
+	[0x5e] = ADC5_CHAN_TEMP(0, SCALE_HW_CALIB_THERM_100K_PU_PM7) /* amux5_gpio */
+	[0x8e] = ADC5_CHAN_VOLT(1, SCALE_HW_CALIB_DEFAULT) /* vph_pwr */
+	[0x8f] = ADC5_CHAN_VOLT(1, SCALE_HW_CALIB_DEFAULT) /* vbat_sns */
+};
+
 static int adc5_gen3_get_fw_channel_data(struct adc5_chip *adc,
 					 struct adc5_channel_prop *prop,
 					 struct fwnode_handle *fwnode)
@@ -513,6 +542,20 @@ static int adc5_gen3_get_fw_channel_data(struct adc5_chip *adc,
 	else
 		prop->common_props.cal_method = ADC5_ABSOLUTE_CAL;
 
+	if (!fwnode_property_read_u32(fwnode, "qcom,scale-fn-type", &value)) {
+		switch (value) {
+		case 0x1c:
+			prop->common_props.scale_fn_type =
+				SCALE_HW_CALIB_THERM_100K_HONOR;
+			prop->custom_scale_fn = true;
+			break;
+		default:
+			return dev_err_probe(dev, -EINVAL,
+					     "%s unsupported scale-fn-type %#x\n",
+					     name, value);
+		}
+	}
+
 	prop->adc_tm = fwnode_property_read_bool(fwnode, "qcom,adc-tm");
 	if (prop->adc_tm) {
 		adc->n_tm_channels++;
@@ -528,7 +571,24 @@ static int adc5_gen3_get_fw_channel_data(struct adc5_chip *adc,
 
 static const struct adc5_data adc5_gen3_data_pmic = {
 	.full_scale_code_volt = 0x70e4,
+	.full_scale_code_cur = 0x2ee0,
+	.ratio_max = RATIO_MAX_ADC7,
 	.adc_chans = adc5_gen3_chans_pmic,
+	.info = &adc5_gen3_info,
+	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])
+			   { 85, 340, 1360 },
+	.hw_settle_1 = (unsigned int [VADC_HW_SETTLE_SAMPLES_MAX])
+			   { 15, 100, 200, 300,
+			     400, 500, 600, 700,
+			     1000, 2000, 4000, 8000,
+			     16000, 32000, 64000, 128000 },
+};
+
+static const struct adc5_data adc5_gen4_data_pmic = {
+	.full_scale_code_volt = 0x70e4,
+	.full_scale_code_cur = 0x4e20,
+	.ratio_max = 0xffff,
+	.adc_chans = adc5_gen4_chans_pmic,
 	.info = &adc5_gen3_info,
 	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])
 			   { 85, 340, 1360 },
@@ -543,6 +603,10 @@ static const struct of_device_id adc5_match_table[] = {
 	{
 		.compatible = "qcom,spmi-adc5-gen3",
 		.data = &adc5_gen3_data_pmic,
+	},
+	{
+		.compatible = "qcom,spmi-adc5-gen4",
+		.data = &adc5_gen4_data_pmic,
 	},
 	{ }
 };
@@ -582,7 +646,9 @@ static int adc5_get_fw_data(struct adc5_chip *adc)
 
 		chan_props->chip = adc;
 		adc_chan = &adc->data->adc_chans[chan_props->common_props.channel];
-		chan_props->common_props.scale_fn_type = adc_chan->scale_fn_type;
+		if (!chan_props->custom_scale_fn)
+			chan_props->common_props.scale_fn_type =
+				adc_chan->scale_fn_type;
 
 		iio_chan->channel = ADC5_GEN3_V_CHAN(chan_props->common_props);
 		iio_chan->info_mask_separate = adc_chan->info_mask;

@@ -105,6 +105,10 @@ struct vadc_linear_graph {
  *	charger temperature.
  * @SCALE_HW_CALIB_PM5_SMB_TEMP: Returns result in millidegrees for PMIC5
  *	SMB1390 temperature.
+ * @SCALE_HW_CALIB_THERM_100K_HONOR: Returns temperature in millidegC using
+ *	the YLP-W00 / Honor 100k pull-up thermistor curve.
+ * @SCALE_HW_CALIB_DIE_TEMP_LITE: Returns temperature in millidegC for the
+ *	ADC5 Gen4 TEMP_ALARM_LITE die temperature channel.
  */
 enum vadc_scale_fn_type {
 	SCALE_DEFAULT = 0,
@@ -120,6 +124,13 @@ enum vadc_scale_fn_type {
 	SCALE_HW_CALIB_PMIC_THERM_PM7,
 	SCALE_HW_CALIB_PM5_CHG_TEMP,
 	SCALE_HW_CALIB_PM5_SMB_TEMP,
+	/*
+	 * Values 13..27 are vendor-specific ADC5 scale function IDs that are
+	 * not implemented here.  Keep 0x1c/0x1e aligned with the vendor ABI
+	 * used by the stock DT qcom,scale-fn-type property and Gen4 tables.
+	 */
+	SCALE_HW_CALIB_THERM_100K_HONOR = 0x1c,
+	SCALE_HW_CALIB_DIE_TEMP_LITE = 0x1e,
 	/* private: */
 	SCALE_HW_CALIB_INVALID,
 };
@@ -127,6 +138,8 @@ enum vadc_scale_fn_type {
 struct adc5_data {
 	const u32	full_scale_code_volt;
 	const u32	full_scale_code_cur;
+	/* Maximum ADC code used by the 100k pull-up thermistor scaling. */
+	const u32	ratio_max;
 	const struct adc5_channels *adc_chans;
 	const struct iio_info *info;
 	unsigned int	*decimation;

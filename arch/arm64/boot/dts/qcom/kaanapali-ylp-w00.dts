@@ -2029,6 +2029,176 @@
 
 
 /*
+ * PMIC5 Gen4 ADC on PMK8850.  This is the only ADC block on the board and
+ * it serves the die-temperature channels of the PMICs below as well as the
+ * charger/USB/wireless/hot-pocket thermistors.
+ */
+&pmk8850 {
+	pmk8850_vadc: adc@9000 {
+		compatible = "qcom,spmi-adc5-gen4";
+		reg = <0x9000>, <0x9100>;
+		interrupts = <0x0 0x90 0x1 IRQ_TYPE_EDGE_RISING>,
+			     <0x0 0x91 0x1 IRQ_TYPE_EDGE_RISING>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#io-channel-cells = <1>;
+		#thermal-sensor-cells = <1>;
+
+		channel@3 {
+			reg = <0x03>;
+			label = "pmk8850_die_temp";
+		};
+
+		channel@103 {
+			reg = <0x103>;
+			label = "pmh0101_die_temp";
+		};
+
+		channel@303 {
+			reg = <0x303>;
+			label = "pmh0110_d_die_temp";
+		};
+
+		channel@503 {
+			reg = <0x503>;
+			label = "pmh0110_f_die_temp";
+		};
+
+		channel@603 {
+			reg = <0x603>;
+			label = "pmh0110_g_die_temp";
+		};
+
+		channel@803 {
+			reg = <0x803>;
+			label = "pmh0110_i_die_temp";
+		};
+
+		channel@2703 {
+			reg = <0x2703>;
+			label = "pmih0108_die_temp";
+		};
+
+		channel@2718 {
+			reg = <0x2718>;
+			label = "pmih0108_lite_die_temp";
+		};
+
+		/* 100k pull-up thermistors, from stock YLP-W00 DT. */
+		channel@44 {
+			reg = <0x44>;
+			label = "pmk8850_xo_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,hw-settle-time = <200>;
+			qcom,ratiometric;
+			qcom,scale-fn-type = <0x1c>;
+		};
+
+		channel@146 {
+			reg = <0x146>;
+			label = "pmh0101_hot_pock_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,hw-settle-time = <200>;
+			qcom,ratiometric;
+			qcom,scale-fn-type = <0x1c>;
+		};
+
+		channel@2747 {
+			reg = <0x2747>;
+			label = "pmih0108_usb_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,hw-settle-time = <200>;
+			qcom,ratiometric;
+		};
+
+		channel@274c {
+			reg = <0x274c>;
+			label = "pmih0108_chg_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,hw-settle-time = <200>;
+			qcom,ratiometric;
+			qcom,scale-fn-type = <0x1c>;
+		};
+
+		channel@274d {
+			reg = <0x274d>;
+			label = "pmih0108_wls_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,hw-settle-time = <200>;
+			qcom,ratiometric;
+		};
+	};
+};
+
+&pmh0101_temp_alarm {
+	io-channels = <&pmk8850_vadc 0x103>;
+	io-channel-names = "thermal";
+};
+
+&pmh0110_d_e0_temp_alarm {
+	io-channels = <&pmk8850_vadc 0x303>;
+	io-channel-names = "thermal";
+};
+
+&pmh0110_f_e0_temp_alarm {
+	io-channels = <&pmk8850_vadc 0x503>;
+	io-channel-names = "thermal";
+};
+
+&pmh0110_g_e0_temp_alarm {
+	io-channels = <&pmk8850_vadc 0x603>;
+	io-channel-names = "thermal";
+};
+
+&pmh0110_i_e0_temp_alarm {
+	io-channels = <&pmk8850_vadc 0x803>;
+	io-channel-names = "thermal";
+};
+
+&pmih0108_e1_temp_alarm {
+	io-channels = <&pmk8850_vadc 0x2703>;
+	io-channel-names = "thermal";
+};
+
+&pmih0108_e1 {
+	pmih0108_e1_temp_alarm_lite: temp-alarm@c00 {
+		compatible = "qcom,spmi-temp-alarm";
+		reg = <0xc00>;
+		interrupts = <0x7 0xc 0x0 IRQ_TYPE_EDGE_BOTH>;
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmk8850_vadc 0x2718>;
+		io-channel-names = "thermal";
+	};
+};
+
+&{/thermal-zones} {
+	pmih0108-lite-thermal {
+		polling-delay-passive = <100>;
+		thermal-sensors = <&pmih0108_e1_temp_alarm_lite>;
+
+		trips {
+			pmih0108_lite_trip0: trip0 {
+				temperature = <125000>;
+				hysteresis = <0>;
+				type = "passive";
+			};
+
+			pmih0108_lite_trip1: trip1 {
+				temperature = <135000>;
+				hysteresis = <0>;
+				type = "hot";
+			};
+
+			pmih0108_lite_trip2: trip2 {
+				temperature = <145000>;
+				hysteresis = <0>;
+				type = "critical";
+			};
+		};
+	};
+};
+
+/*
  * YLP-W00 PMIC population: stock DTBO disables pmd8028 (SID 4),
  * pm8010_m (SID 0xc) and pm8010_n (SID 0xd); pmr735d (SID 0xa) also
  * NACKs on SPMI bus 1 and its K regulators are disabled.  Only
