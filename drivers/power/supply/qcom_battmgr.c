@@ -62,11 +62,11 @@ MODULE_PARM_DESC(soccp_dc_sync, "Send stock YLP-W00 DC sysfs state configs 12/13
 
 static bool ylp_soccp_dc_guard = true;
 module_param_named(soccp_dc_guard, ylp_soccp_dc_guard, bool, 0444);
-MODULE_PARM_DESC(soccp_dc_guard, "Disable YLP-W00 SC/HSC direct charge outside 15-45C and at/above 50C or below 5C");
+MODULE_PARM_DESC(soccp_dc_guard, "Disable YLP-W00 SC/HSC direct charge on battery/board over-temperature or over-power");
 
 static bool ylp_thermal_guard = true;
 module_param_named(ylp_thermal_guard, ylp_thermal_guard, bool, 0444);
-MODULE_PARM_DESC(ylp_thermal_guard, "Limit YLP-W00 charging FCC when the battery runs hot");
+MODULE_PARM_DESC(ylp_thermal_guard, "Limit YLP-W00 charging FCC when the battery or board thermistors run hot");
 
 static bool ylp_status_quirk = true;
 module_param_named(ylp_status_quirk, ylp_status_quirk, bool, 0444);
@@ -110,6 +110,37 @@ MODULE_PARM_DESC(ylp_max_charge_power_mw, "YLP-W00 battery charge power ceiling 
 #define YLP_DC_GUARD_TEMP_DISABLE_HIGH	460
 #define YLP_DC_GUARD_SC_ENABLE		0x300
 #define YLP_DC_GUARD_HSC_ENABLE		0x380
+
+/*
+ * External charger/USB/hot-pocket/wireless thermistor guard.  Thermal zone
+ * temperatures are in millidegrees Celsius; thresholds are conservative
+ * and throttled before the 95 C PMIC passive trip.  The wireless coil
+ * thermistor reads around 41 C while idle on YLP-W00, so its steps start
+ * 5 C higher than the charger and USB port.
+ */
+enum ylp_thermal_zone_id {
+	YLP_TZ_CHARGER,
+	YLP_TZ_USB_PORT,
+	YLP_TZ_HOT_POCK,
+	YLP_TZ_WIRELESS,
+	YLP_TZ_COUNT,
+};
+
+struct ylp_thermal_zone_guard {
+	const char *name;
+	int temp_step;
+	int temp_half;
+	int temp_max;
+};
+
+static const struct ylp_thermal_zone_guard ylp_tz_guards[YLP_TZ_COUNT] = {
+	[YLP_TZ_CHARGER] = { "charger", 50000, 60000, 70000 },
+	[YLP_TZ_USB_PORT] = { "usb_port", 50000, 60000, 70000 },
+	[YLP_TZ_HOT_POCK] = { "hot_pock", 45000, 55000, 65000 },
+	[YLP_TZ_WIRELESS] = { "wireless", 55000, 65000, 75000 },
+};
+
+#define YLP_EXT_GUARD_HYST	3000	/* 3.0 C recovery hysteresis */
 
 struct qcom_battmgr_oem_notify {
 	struct pmic_glink_hdr hdr;
@@ -598,10 +629,15 @@ struct qcom_battmgr {
 	u32 oem_get_last_size;
 	u8 oem_get_last_data[512];
 
-	/* YLP-W00 software battery temperature guard; inactive elsewhere. */
+	/* YLP-W00 software battery/board temperature guard; inactive elsewhere. */
 	bool ylp_guard_enabled;
 	struct delayed_work thermal_work;
 	int thermal_guard_state;
+	struct thermal_zone_device *ylp_tz[YLP_TZ_COUNT];
+	int ylp_tz_state[YLP_TZ_COUNT];
+	int ylp_tz_temp[YLP_TZ_COUNT];
+	int ylp_ext_guard_state;
+	bool ylp_ext_dc_off;
 
 	/* Read-only YLP-W00 battery request/notification diagnostics. */
 	atomic64_t req_total;
@@ -2289,7 +2325,9 @@ static const struct thermal_cooling_device_ops qcom_battmgr_battery_tcd_ops = {
  * cooling battery cannot undo a PMIC/charger thermal throttle.
  * States: 0 = full FCC, 1 = max FCC - one step, half = max/2, max = minimum.
  */
-static int qcom_battmgr_ylp_guard_target(int temp, int cur, int max)
+static int qcom_battmgr_ylp_guard_target_ranges(int temp, int cur, int max,
+						int temp_step, int temp_half,
+						int temp_max, int hyst)
 {
 	int half;
 
@@ -2303,23 +2341,98 @@ static int qcom_battmgr_ylp_guard_target(int temp, int cur, int max)
 	if (half > max)
 		half = max;
 
-	if (temp >= YLP_GUARD_TEMP_MAX)
+	if (temp >= temp_max)
 		return max;
-	if (temp >= YLP_GUARD_TEMP_HALF) {
-		if (cur == max && temp >= YLP_GUARD_TEMP_MAX - YLP_GUARD_HYST)
+	if (temp >= temp_half) {
+		if (cur == max && temp >= temp_max - hyst)
 			return max;
 		return half;
 	}
-	if (temp >= YLP_GUARD_TEMP_STEP) {
-		if (cur > 1 && temp >= YLP_GUARD_TEMP_HALF - 2 * YLP_GUARD_HYST)
+	if (temp >= temp_step) {
+		if (cur > 1 && temp >= temp_half - 2 * hyst)
 			return cur;
 		return 1;
 	}
-	if (temp <= YLP_GUARD_TEMP_STEP - YLP_GUARD_HYST)
+	if (temp <= temp_step - hyst)
 		return 0;
-	if (temp <= YLP_GUARD_TEMP_HALF - YLP_GUARD_HYST)
+	if (temp <= temp_half - hyst)
 		return cur > 1 ? 1 : cur;
 	return cur;
+}
+
+static int qcom_battmgr_ylp_guard_target(int temp, int cur, int max)
+{
+	return qcom_battmgr_ylp_guard_target_ranges(temp, cur, max,
+						    YLP_GUARD_TEMP_STEP,
+						    YLP_GUARD_TEMP_HALF,
+						    YLP_GUARD_TEMP_MAX,
+						    YLP_GUARD_HYST);
+}
+
+static int qcom_battmgr_ylp_read_tz(struct qcom_battmgr *battmgr, int idx,
+				    int *temp)
+{
+	struct thermal_zone_device *tz = battmgr->ylp_tz[idx];
+	int ret;
+
+	if (!tz) {
+		tz = thermal_zone_get_zone_by_name(ylp_tz_guards[idx].name);
+		if (IS_ERR(tz)) {
+			WRITE_ONCE(battmgr->ylp_tz_temp[idx], -1);
+			return PTR_ERR(tz);
+		}
+		battmgr->ylp_tz[idx] = tz;
+	}
+
+	ret = thermal_zone_get_temp(tz, temp);
+	if (ret) {
+		WRITE_ONCE(battmgr->ylp_tz_temp[idx], -1);
+		return ret;
+	}
+	WRITE_ONCE(battmgr->ylp_tz_temp[idx], *temp);
+
+	return 0;
+}
+
+static int qcom_battmgr_ylp_ext_guard_update(struct qcom_battmgr *battmgr,
+					     int max, bool *dc_off)
+{
+	bool invalid = false;
+	int target = 0;
+	int i;
+
+	for (i = 0; i < YLP_TZ_COUNT; i++) {
+		const struct ylp_thermal_zone_guard *guard = &ylp_tz_guards[i];
+		int state, temp, ret;
+
+		ret = qcom_battmgr_ylp_read_tz(battmgr, i, &temp);
+		if (ret) {
+			if (battmgr->ylp_tz[i]) {
+				invalid = true;
+				dev_warn_ratelimited(battmgr->dev,
+						     "YLP %s thermal zone read failed: %d\n",
+						     guard->name, ret);
+			}
+			/* Do not clear an existing throttle on a read error. */
+			target = max(target, battmgr->ylp_tz_state[i]);
+			continue;
+		}
+
+		state = qcom_battmgr_ylp_guard_target_ranges(temp,
+							     battmgr->ylp_tz_state[i],
+							     max, guard->temp_step,
+							     guard->temp_half,
+							     guard->temp_max,
+							     YLP_EXT_GUARD_HYST);
+		battmgr->ylp_tz_state[i] = state;
+		target = max(target, state);
+	}
+
+	WRITE_ONCE(battmgr->ylp_ext_guard_state, target);
+	*dc_off = invalid || target > 0;
+	WRITE_ONCE(battmgr->ylp_ext_dc_off, *dc_off);
+
+	return target;
 }
 
 static bool qcom_battmgr_ylp_dc_temp_allowed(int temp)
@@ -2357,9 +2470,10 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 						    struct qcom_battmgr,
 						    thermal_work);
 	unsigned int temp, voltage_uv = 0;
-	int ret, ret_v, ret_c, target, max;
+	int ret, ret_v, ret_c, target, max, ext_target;
 	int current_ma = 0;
 	u32 power_mw = 0;
+	bool ext_dc_off = false;
 
 	if (!battmgr->service_up || !battmgr->ylp_guard_enabled ||
 	    !battmgr->cooling_dev)
@@ -2418,13 +2532,17 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 				     ret_v, ret_c);
 	}
 
-	qcom_battmgr_ylp_dc_guard_update(battmgr, (int)temp, true,
-					 READ_ONCE(battmgr->ylp_power_guard_off));
-
 	max = battmgr->num_thermal_levels;
+	ext_target = qcom_battmgr_ylp_ext_guard_update(battmgr, max, &ext_dc_off);
+
+	qcom_battmgr_ylp_dc_guard_update(battmgr, (int)temp, true,
+					 READ_ONCE(battmgr->ylp_power_guard_off) ||
+					 ext_dc_off);
+
 	target = qcom_battmgr_ylp_guard_target((int)temp,
 					       battmgr->thermal_guard_state,
 					       max);
+	target = max(target, ext_target);
 	if (target != battmgr->thermal_guard_state) {
 		int actual;
 
@@ -2437,8 +2555,8 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 		if (!ret) {
 			battmgr->thermal_guard_state = target;
 			dev_info(battmgr->dev,
-				 "YLP battery guard temp=%u.%uC guard_state=%d/%d state=%d/%d fcc=%u\n",
-				 temp / 10, temp % 10, target, max,
+				 "YLP battery guard temp=%u.%uC ext_state=%d guard_state=%d/%d state=%d/%d fcc=%u\n",
+				 temp / 10, temp % 10, ext_target, target, max,
 				 actual, max, battmgr->thermal_fcc_ua);
 		}
 		mutex_unlock(&battmgr->thermal_lock);
@@ -2797,7 +2915,8 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		"wls_get_total=%lld wls_get_fail=%lld wls_get_timeout=%lld last_wls_prop=%u last_wls_err=%d\n"
 		"notify_total=%lld notify_bat=%lld notify_usb=%lld notify_wls=%lld notify_unknown=%lld last_notify_id=%u last_notify_age_ms=%llu\n"
 		"ps_changed_bat=%lld ps_changed_usb=%lld ps_changed_wls=%lld\n"
-		"power_mw=%d max_power_mw=%u power_guard_off=%u last_current_ma=%d last_voltage_uv=%u\n",
+		"power_mw=%d max_power_mw=%u power_guard_off=%u last_current_ma=%d last_voltage_uv=%u\n"
+		"ext_state=%d ext_dc_off=%u charger_temp=%d usb_port_temp=%d hot_pock_temp=%d wireless_temp=%d\n",
 		atomic64_read(&battmgr->req_total),
 		atomic64_read(&battmgr->req_send_err),
 		atomic64_read(&battmgr->req_timeout),
@@ -2833,7 +2952,13 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		ylp_max_charge_power_mw,
 		READ_ONCE(battmgr->ylp_power_guard_off),
 		READ_ONCE(battmgr->ylp_last_current_ma),
-		READ_ONCE(battmgr->ylp_last_voltage_uv));
+		READ_ONCE(battmgr->ylp_last_voltage_uv),
+		READ_ONCE(battmgr->ylp_ext_guard_state),
+		READ_ONCE(battmgr->ylp_ext_dc_off),
+		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_CHARGER]),
+		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_USB_PORT]),
+		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_HOT_POCK]),
+		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_WIRELESS]));
 }
 static DEVICE_ATTR_RO(ylp_batt_diag);
 
@@ -3298,7 +3423,8 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 		temp_rc = qcom_battmgr_ylp_read_batt_temp(battmgr, &batt_temp);
 		dc_allowed = !temp_rc &&
 			qcom_battmgr_ylp_dc_temp_allowed((int)batt_temp) &&
-			!READ_ONCE(battmgr->ylp_power_guard_off);
+			!READ_ONCE(battmgr->ylp_power_guard_off) &&
+			!READ_ONCE(battmgr->ylp_ext_dc_off);
 		spin_lock_irqsave(&battmgr->oem_lock, flags);
 		battmgr->oem_dc_guard_temp = temp_rc ? -1 : (int)batt_temp;
 		battmgr->oem_dc_guard_off = !dc_allowed;
@@ -3867,7 +3993,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	const struct of_device_id *match;
 	struct qcom_battmgr *battmgr;
 	struct device *dev = &adev->dev;
-	int ret;
+	int i, ret;
 
 	battmgr = devm_kzalloc_obj(dev, *battmgr);
 	if (!battmgr)
@@ -3875,6 +4001,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 
 	battmgr->dev = dev;
 	battmgr->restrict_fcc_ua = 1000000;
+	for (i = 0; i < YLP_TZ_COUNT; i++)
+		battmgr->ylp_tz_temp[i] = -1;
 
 	psy_cfg.drv_data = battmgr;
 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
