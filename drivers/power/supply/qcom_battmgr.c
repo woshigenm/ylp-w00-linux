@@ -26,6 +26,9 @@
 #include <linux/workqueue.h>
 #include <linux/math.h>
 #include <linux/units.h>
+#include <linux/unaligned.h>
+
+#include "ylp-w00-thermal-config.h"
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
@@ -63,6 +66,10 @@ MODULE_PARM_DESC(soccp_dc_sync, "Send stock YLP-W00 DC sysfs state configs 12/13
 static bool ylp_soccp_dc_guard = true;
 module_param_named(soccp_dc_guard, ylp_soccp_dc_guard, bool, 0444);
 MODULE_PARM_DESC(soccp_dc_guard, "Disable YLP-W00 SC/HSC direct charge on battery/board over-temperature or over-power");
+
+static bool ylp_soccp_thermal_sync = true;
+module_param_named(soccp_thermal_sync, ylp_soccp_thermal_sync, bool, 0444);
+MODULE_PARM_DESC(soccp_thermal_sync, "Sync stock YLP-W00 SoCCP thermal configs 15/16/17 (default: on)");
 
 static bool ylp_thermal_guard = true;
 module_param_named(ylp_thermal_guard, ylp_thermal_guard, bool, 0444);
@@ -612,6 +619,8 @@ struct qcom_battmgr {
 	bool oem_dc_sync_enabled;
 	int oem_dc_sync_rc;
 	u32 oem_dc_configs_sent;
+	int oem_thermal_sync_rc;
+	u32 oem_thermal_configs_sent;
 	bool oem_dc_guard_enabled;
 	bool oem_dc_guard_off;
 	int oem_dc_guard_temp;
@@ -623,6 +632,10 @@ struct qcom_battmgr {
 	u8 oem_last_16[YLP_OEM_PAYLOAD_SIZE];
 	u32 oem_last_42_size;
 	u8 oem_last_42[YLP_OEM_PAYLOAD_SIZE];
+	u32 oem_notify_raw_count;
+	u32 oem_notify_last_type;
+	u32 oem_notify_last_len;
+	u32 oem_notify_bad_len;
 	u32 oem_reply_size;
 	u8 oem_reply[512];
 	u32 oem_get_last_property;
@@ -3000,10 +3013,17 @@ static void qcom_battmgr_oem_receive(const void *data, size_t len, void *priv)
 	if (len < sizeof(*hdr))
 		return;
 
-	if (le32_to_cpu(hdr->type) == PMIC_GLINK_NOTIFY) {
-		if (len != sizeof(struct qcom_battmgr_oem_notify) ||
-		    le32_to_cpu(hdr->owner) != YLP_OEM_OWNER ||
-		    le32_to_cpu(hdr->opcode) != YLP_OEM_NOTIFY)
+	if (le32_to_cpu(hdr->owner) == YLP_OEM_OWNER &&
+	    le32_to_cpu(hdr->opcode) == YLP_OEM_NOTIFY) {
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		battmgr->oem_notify_raw_count++;
+		battmgr->oem_notify_last_type = le32_to_cpu(hdr->type);
+		battmgr->oem_notify_last_len = len;
+		if (len != sizeof(struct qcom_battmgr_oem_notify))
+			battmgr->oem_notify_bad_len++;
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+		if (len != sizeof(struct qcom_battmgr_oem_notify))
 			return;
 
 		id = le32_to_cpu(*event);
@@ -3298,6 +3318,91 @@ out_free:
 	return ret;
 }
 
+static int qcom_battmgr_oem_sync_thermal(struct qcom_battmgr *battmgr,
+					  u32 session)
+{
+	static const u8 thermal_basic[4] = { 0x00, 0x00, 0x01, 0x00 };
+	u8 *chan, *buf;
+	u32 sync_cnt = 1;
+	size_t i;
+	int ret;
+
+	chan = kzalloc(13064, GFP_KERNEL);
+	buf = kzalloc(7020, GFP_KERNEL);
+	if (!chan || !buf) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	for (i = 0; i < YLP_THERMAL_CONFIG_RECORDS; i++) {
+		const u8 *rec = ylp_thermal_config_writes[i];
+		s16 ch = (s16)get_unaligned_le16(rec);
+		u16 state = get_unaligned_le16(rec + 2);
+		u16 has_temp = get_unaligned_le16(rec + 0x14);
+		u16 has_mpc = get_unaligned_le16(rec + 0x16);
+		u32 ch32 = (u32)(s32)ch;
+
+		if (ch || state >= 13) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		memcpy(chan, &ch32, sizeof(ch32));
+		{
+			u16 ch16 = (u16)ch;
+
+			memcpy(chan + 8, &ch16, sizeof(ch16));
+		}
+		memcpy(chan + 0x0a + state * 16, rec + 4, 16);
+		chan[0xea + state] = (u8)has_temp;
+		chan[0xf8 + state] = (u8)has_mpc;
+		if (has_temp && state <= 10)
+			memcpy(chan + 0x106 + state * 0x2c0, rec + 0x18,
+			       0x2c0);
+		if (has_mpc && state <= 10)
+			memcpy(chan + 0x1c88 + state * 0x240, rec + 0x2d8,
+			       0x240);
+	}
+
+	/* Stock adsp_dts sends config 17 from its default zeroed buffer. */
+	ret = qcom_battmgr_oem_update_config(battmgr, session, 17, buf, 2892);
+	if (ret)
+		goto out_free;
+
+	ret = qcom_battmgr_oem_update_config(battmgr, session, 15,
+					      thermal_basic, sizeof(thermal_basic));
+	if (ret)
+		goto out_free;
+
+	memset(buf, 0, 7020);
+	put_unaligned_le32(sync_cnt, buf + 0x00);
+	put_unaligned_le32(0, buf + 0x04);
+	put_unaligned_le32(2, buf + 0x08);
+	put_unaligned_le32(13064, buf + 0x0c);
+	put_unaligned_le32(7000, buf + 0x10);
+	memcpy(buf + 0x14, chan, 7000);
+	ret = qcom_battmgr_oem_update_config(battmgr, session, 16, buf, 7020);
+	if (ret)
+		goto out_free;
+
+	msleep(600);
+
+	memset(buf, 0, 7020);
+	put_unaligned_le32(sync_cnt, buf + 0x00);
+	put_unaligned_le32(1, buf + 0x04);
+	put_unaligned_le32(2, buf + 0x08);
+	put_unaligned_le32(13064, buf + 0x0c);
+	put_unaligned_le32(6064, buf + 0x10);
+	memcpy(buf + 0x14, chan + 7000, 6064);
+	ret = qcom_battmgr_oem_update_config(battmgr, session, 16, buf, 7020);
+	if (ret)
+		goto out_free;
+
+out_free:
+	kfree(buf);
+	kfree(chan);
+	return ret;
+}
+
 static int qcom_battmgr_oem_get_prop(struct qcom_battmgr *battmgr, u32 session,
 				     u32 property, u32 size, u8 *out,
 				     u32 *out_size)
@@ -3488,6 +3593,35 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 	battmgr->oem_sync_rc = 0;
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 
+	if (ylp_soccp_thermal_sync) {
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		if (!battmgr->oem_enabled || !battmgr->oem_up ||
+		    battmgr->oem_faulted) {
+			if (battmgr->oem_up)
+				battmgr->oem_module_up_rc = -ECANCELED;
+			spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+			return;
+		}
+		battmgr->oem_thermal_sync_rc = -EINPROGRESS;
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+		ret = qcom_battmgr_oem_sync_thermal(battmgr, session);
+
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		if (battmgr->oem_up) {
+			battmgr->oem_thermal_sync_rc = ret;
+			if (!ret)
+				battmgr->oem_thermal_configs_sent += 4;
+		}
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		if (ret)
+			dev_warn(battmgr->dev,
+				 "YLP SoCCP thermal sync failed: %d\n", ret);
+		else
+			dev_info(battmgr->dev,
+				 "YLP SoCCP thermal sync sent (config 15/16/17)\n");
+	}
+
 	if (battmgr->oem_dc_sync_enabled) {
 		rc12 = qcom_battmgr_oem_update_config(battmgr, session, 12,
 						      ylp_dc_sc_sysfs_state,
@@ -3554,6 +3688,12 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		battmgr->oem_event_count = 0;
 		battmgr->oem_dc_sync_rc = 0;
 		battmgr->oem_dc_configs_sent = 0;
+		battmgr->oem_thermal_sync_rc = 0;
+		battmgr->oem_thermal_configs_sent = 0;
+		battmgr->oem_notify_raw_count = 0;
+		battmgr->oem_notify_last_type = 0;
+		battmgr->oem_notify_last_len = 0;
+		battmgr->oem_notify_bad_len = 0;
 		battmgr->oem_dc_guard_off = false;
 		battmgr->oem_dc_guard_temp = 0;
 		WRITE_ONCE(battmgr->ylp_power_guard_off, false);
@@ -3593,9 +3733,12 @@ static ssize_t soccp_events_show(struct device *dev,
 	u32 transitions, attempts, events_count, sync_done, failed_prop;
 	u32 last_16_size, last_42_size, dump_len;
 	u32 config_id, config_size, dc_sent;
+	u32 thermal_sent, notify_raw, notify_bad;
+	u32 notify_last_type, notify_last_len;
 	bool up, attempted, faulted, dc_enabled, config_staged;
 	bool dc_guard_enabled, dc_guard_off;
 	int ap_rc, sync_rc, module_up_rc, dc_sync_rc, dc_guard_temp;
+	int thermal_sync_rc;
 	ssize_t n;
 	u64 i;
 	u32 slot;
@@ -3626,6 +3769,12 @@ static ssize_t soccp_events_show(struct device *dev,
 	dc_guard_enabled = battmgr->oem_dc_guard_enabled;
 	dc_guard_off = battmgr->oem_dc_guard_off;
 	dc_guard_temp = battmgr->oem_dc_guard_temp;
+	thermal_sync_rc = battmgr->oem_thermal_sync_rc;
+	thermal_sent = battmgr->oem_thermal_configs_sent;
+	notify_raw = battmgr->oem_notify_raw_count;
+	notify_bad = battmgr->oem_notify_bad_len;
+	notify_last_type = battmgr->oem_notify_last_type;
+	notify_last_len = battmgr->oem_notify_last_len;
 	events_count = battmgr->oem_event_count;
 	last_16_size = battmgr->oem_last_16_size;
 	last_42_size = battmgr->oem_last_42_size;
@@ -3649,6 +3798,13 @@ static ssize_t soccp_events_show(struct device *dev,
 	n += sysfs_emit_at(buf, n,
 			   "dc_guard_enabled=%u dc_guard_off=%u dc_guard_temp=%d\n",
 			   dc_guard_enabled, dc_guard_off, dc_guard_temp);
+	n += sysfs_emit_at(buf, n,
+			   "thermal_sync_rc=%d thermal_configs_sent=%u\n",
+			   thermal_sync_rc, thermal_sent);
+	n += sysfs_emit_at(buf, n,
+			   "notify_raw=%u notify_bad_len=%u last_type=%u last_len=%u\n",
+			   notify_raw, notify_bad, notify_last_type,
+			   notify_last_len);
 	n += sysfs_emit_at(buf, n, "last_0x16_size=%u data=", last_16_size);
 	n = qcom_battmgr_oem_emit_hex(buf, n, last_16, last_16_size);
 	n += sysfs_emit_at(buf, n, "\n");
