@@ -42,6 +42,8 @@
 #define YLP_OEM_EVENT_AP_UP	0x4e
 #define YLP_OEM_EVENT_MODULE_UP	0x4f
 #define YLP_OEM_EVENT_HISTORY	32
+#define YLP_OEM_PROP_CHG_TYPE	0x107
+#define YLP_OEM_PROP_FCP_EN	0x11c
 #define YLP_OEM_PAYLOAD_SIZE	96
 #define YLP_OEM_DC_STATE_SIZE	80
 #define YLP_OEM_DC_DTS_SIZE	5676
@@ -641,6 +643,10 @@ struct qcom_battmgr {
 	u32 oem_get_last_property;
 	u32 oem_get_last_size;
 	u8 oem_get_last_data[512];
+	u32 oem_set_last_property;
+	u32 oem_set_last_value;
+	int oem_set_last_rc;
+	u32 oem_set_count;
 
 	/* YLP-W00 software battery/board temperature guard; inactive elsewhere. */
 	bool ylp_guard_enabled;
@@ -3896,6 +3902,96 @@ static ssize_t soccp_get_store(struct device *dev,
 }
 static DEVICE_ATTR_ADMIN_RW(soccp_get);
 
+static ssize_t soccp_set_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 property, value, count;
+	int rc;
+
+	if (!battmgr)
+		return -ENODEV;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	property = battmgr->oem_set_last_property;
+	value = battmgr->oem_set_last_value;
+	rc = battmgr->oem_set_last_rc;
+	count = battmgr->oem_set_count;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	if (!count)
+		return sysfs_emit(buf, "no_set\n");
+
+	return sysfs_emit(buf, "count=%u property=%#x value=%u rc=%d\n",
+			  count, property, value, rc);
+}
+
+static ssize_t soccp_set_store(struct device *dev,
+			       struct device_attribute *attr, const char *buf,
+			       size_t count)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	char line[64], *rest, *tok;
+	unsigned long flags;
+	u32 property, value;
+	int ret;
+
+	if (!battmgr || !battmgr->oem_client)
+		return -ENODEV;
+	if (count >= sizeof(line))
+		return -EINVAL;
+	memcpy(line, buf, count);
+	line[count] = '\0';
+
+	rest = strim(line);
+	tok = strsep(&rest, " \t");
+	if (!tok || kstrtou32(tok, 0, &property))
+		return -EINVAL;
+	if (!rest)
+		return -EINVAL;
+	rest = strim(rest);
+	if (!*rest || kstrtou32(rest, 0, &value))
+		return -EINVAL;
+
+	switch (property) {
+	case YLP_OEM_PROP_CHG_TYPE:
+		if (value > 5)
+			return -EINVAL;
+		break;
+	case YLP_OEM_PROP_FCP_EN:
+		if (value > 1)
+			return -EINVAL;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	ret = qcom_battmgr_oem_set_u32(battmgr,
+				       pmic_glink_session(battmgr->oem_client),
+				       property, value);
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	battmgr->oem_set_last_property = property;
+	battmgr->oem_set_last_value = value;
+	battmgr->oem_set_last_rc = ret;
+	battmgr->oem_set_count++;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	if (ret) {
+		dev_warn(battmgr->dev,
+			 "YLP SoCCP OEM set prop=%#x value=%u failed: %d\n",
+			 property, value, ret);
+		return ret;
+	}
+
+	dev_info(battmgr->dev,
+		 "YLP SoCCP OEM set prop=%#x value=%u sent\n",
+		 property, value);
+	return count;
+}
+static DEVICE_ATTR_ADMIN_RW(soccp_set);
+
 static ssize_t soccp_config_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
@@ -4017,6 +4113,7 @@ static DEVICE_ATTR_WO(soccp_config_apply);
 static struct attribute *qcom_battmgr_oem_attrs[] = {
 	&dev_attr_soccp_events.attr,
 	&dev_attr_soccp_get.attr,
+	&dev_attr_soccp_set.attr,
 	&dev_attr_soccp_config.attr,
 	&dev_attr_soccp_config_apply.attr,
 	NULL,
@@ -4299,7 +4396,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			ret = devm_device_add_group(dev,
 						    &qcom_battmgr_oem_group);
 			if (ret)
-				dev_warn(dev, "failed to add soccp_events: %d\n",
+				dev_warn(dev, "failed to add SoCCP attributes: %d\n",
 					 ret);
 			ret = devm_add_action_or_reset(dev,
 						       qcom_battmgr_oem_stop,
