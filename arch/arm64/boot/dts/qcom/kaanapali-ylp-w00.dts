@@ -311,6 +311,7 @@
 					reg = <2>;
 
 					pmic_glink_sbu: endpoint {
+						remote-endpoint = <&ylp_wcd_usbss_sbu>;
 					};
 				};
 			};
@@ -1613,6 +1614,15 @@
 		vdd-buck-supply = <&vreg_l15b_1p8>;
 		vdd-px-supply = <&vreg_l15b_1p8>;
 		vdd-mic-bias-supply = <&vreg_bob1>;
+
+		mode-switch;
+		orientation-switch;
+
+		port {
+			ylp_wcd_headset_in: endpoint {
+				remote-endpoint = <&ylp_wcd_usbss_headset_out>;
+			};
+		};
 	};
 };
 
@@ -1659,6 +1669,41 @@
 
 &swr3 {
 	status = "disabled";
+};
+
+&i2c3 {
+	status = "okay";
+
+	ylp_wcd_usbss: typec-mux@e {
+		compatible = "qcom,wcd9390-usbss";
+		reg = <0xe>;
+
+		vdd-supply = <&vreg_l15b_1p8>;
+
+		mode-switch;
+		orientation-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				ylp_wcd_usbss_sbu: endpoint {
+					remote-endpoint = <&pmic_glink_sbu>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				ylp_wcd_usbss_headset_out: endpoint {
+					remote-endpoint = <&ylp_wcd_headset_in>;
+				};
+			};
+		};
+	};
 };
 
 &i2c20 {
