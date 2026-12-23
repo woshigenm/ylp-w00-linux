@@ -130,6 +130,8 @@ static void ufs_qcom_get_default_testbus_cfg(struct ufs_qcom_host *host);
 static unsigned long ufs_qcom_opp_freq_to_clk_freq(struct ufs_hba *hba,
 						   unsigned long freq, char *name);
 static int ufs_qcom_set_core_clk_ctrl(struct ufs_hba *hba, bool is_scale_up, unsigned long freq);
+static int ufs_qcom_config_esi(struct ufs_hba *hba);
+static void ufs_qcom_restore_mcq(struct ufs_hba *hba);
 
 static struct ufs_qcom_host *rcdev_to_ufs_host(struct reset_controller_dev *rcd)
 {
@@ -883,7 +885,34 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ufshcd_readl(hba, UFS_MEM_ICE_CFG);
 	}
 
+	ufs_qcom_restore_mcq(hba);
+
 	return ufs_qcom_ice_resume(host);
+}
+
+static void ufs_qcom_restore_mcq(struct ufs_hba *hba)
+{
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	int err;
+
+	if (!hba->mcq_enabled)
+		return;
+
+	/*
+	 * The UFS controller power domain can lose MCQ queue/doorbell and ESI
+	 * programming across system suspend.  Restore ESI/MSI addressing and
+	 * all hardware queues before the SCSI mid-layer resumes WLUN I/O;
+	 * previously the START STOP UNIT issued during WLUN resume timed out
+	 * after s2idle while legacy SDB I/O recovered normally.
+	 */
+	if (host->esi_enabled) {
+		err = ufs_qcom_config_esi(hba);
+		if (err)
+			dev_warn(hba->dev, "MCQ ESI restore failed: %d\n", err);
+	}
+	ufshcd_mcq_make_queues_operational(hba);
+	ufshcd_mcq_config_mac(hba, hba->nutrs);
+	ufshcd_mcq_enable(hba);
 }
 
 static int ufs_qcom_fw_managed_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,

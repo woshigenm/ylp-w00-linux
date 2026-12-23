@@ -1244,16 +1244,6 @@
 };
 
 &ufs_mem_hc {
-	/*
-	 * YLP-W00 s2idle resume regression: with MCQ enabled, the UFS WLUN
-	 * resume command never completes and times out after s2idle resume.
-	 * Keep this board on the known-good legacy SDB path until the MCQ
-	 * system suspend/resume path is validated.
-	 */
-	reg = <0x0 0x01d84000 0x0 0x3000>;
-	/delete-property/ reg-names;
-	/delete-property/ msi-parent;
-
 	reset-gpios = <&tlmm 217 GPIO_ACTIVE_LOW>;
 
 	vcc-supply = <&vreg_l17b_2p5>;
