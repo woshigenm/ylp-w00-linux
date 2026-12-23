@@ -131,7 +131,7 @@ static unsigned long ufs_qcom_opp_freq_to_clk_freq(struct ufs_hba *hba,
 						   unsigned long freq, char *name);
 static int ufs_qcom_set_core_clk_ctrl(struct ufs_hba *hba, bool is_scale_up, unsigned long freq);
 static int ufs_qcom_config_esi(struct ufs_hba *hba);
-static void ufs_qcom_restore_mcq(struct ufs_hba *hba);
+static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op);
 
 static struct ufs_qcom_host *rcdev_to_ufs_host(struct reset_controller_dev *rcd)
 {
@@ -885,33 +885,72 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ufshcd_readl(hba, UFS_MEM_ICE_CFG);
 	}
 
-	ufs_qcom_restore_mcq(hba);
+	ufs_qcom_restore_mcq(hba, pm_op);
 
 	return ufs_qcom_ice_resume(host);
 }
 
-static void ufs_qcom_restore_mcq(struct ufs_hba *hba)
+static bool ufs_qcom_mcq_state_valid(struct ufs_hba *hba)
+{
+	struct ufs_hw_queue *hwq;
+	u32 attr;
+	int i;
+
+	for (i = 0; i < hba->nr_hw_queues; i++) {
+		hwq = &hba->uhq[i];
+
+		attr = ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQATTR, i));
+		if (!(attr & BIT(31)) ||
+		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQLBA, i)) !=
+			    lower_32_bits(hwq->sqe_dma_addr) ||
+		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQUBA, i)) !=
+			    upper_32_bits(hwq->sqe_dma_addr))
+			return false;
+
+		attr = ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQATTR, i));
+		if (!(attr & BIT(31)) ||
+		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQLBA, i)) !=
+			    lower_32_bits(hwq->cqe_dma_addr) ||
+		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQUBA, i)) !=
+			    upper_32_bits(hwq->cqe_dma_addr))
+			return false;
+	}
+
+	return true;
+}
+
+static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	bool queue_cfg_lost;
 	int err;
 
-	if (!hba->mcq_enabled)
+	if (!hba->mcq_enabled || pm_op != UFS_SYSTEM_PM)
 		return;
 
 	/*
-	 * The UFS controller power domain can lose MCQ queue/doorbell and ESI
-	 * programming across system suspend.  Restore ESI/MSI addressing and
-	 * all hardware queues before the SCSI mid-layer resumes WLUN I/O;
-	 * previously the START STOP UNIT issued during WLUN resume timed out
-	 * after s2idle while legacy SDB I/O recovered normally.
+	 * Runtime suspend only parks the link in Hibern8 and keeps the MCQ
+	 * programming intact.  Reinitializing the queues there resets the
+	 * software ring indices while the controller still uses the previous
+	 * indices, which corrupts completion processing.  Only system resume
+	 * can lose the separate MCQ register bank; restore it before the SCSI
+	 * mid-layer resumes WLUN I/O.  If the queue programming survived,
+	 * leave the rings and indices untouched and only refresh ESI/MSI.
 	 */
+	queue_cfg_lost = !ufs_qcom_mcq_state_valid(hba);
+	dev_info(hba->dev, "MCQ system resume: queue config %s\n",
+		 queue_cfg_lost ? "lost, reinitializing" : "preserved");
+
 	if (host->esi_enabled) {
 		err = ufs_qcom_config_esi(hba);
 		if (err)
 			dev_warn(hba->dev, "MCQ ESI restore failed: %d\n", err);
 	}
-	ufshcd_mcq_make_queues_operational(hba);
-	ufshcd_mcq_config_mac(hba, hba->nutrs);
+
+	if (queue_cfg_lost) {
+		ufshcd_mcq_make_queues_operational(hba);
+		ufshcd_mcq_config_mac(hba, hba->nutrs);
+	}
 	ufshcd_mcq_enable(hba);
 }
 
