@@ -6,6 +6,7 @@
 #include <linux/auxiliary_bus.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -48,6 +49,7 @@ struct pmic_glink {
 	u32 session;
 	unsigned int pdr_state;
 	bool pdr_available;
+	bool ylp_w00;
 
 	/* serializing clients list updates */
 	spinlock_t client_lock;
@@ -188,10 +190,16 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	hdr = data;
 
 	spin_lock_irqsave(&pg->client_lock, flags);
+	if (pg->ylp_w00 &&
+	    (pg->client_state != SERVREG_SERVICE_STATE_UP ||
+	     READ_ONCE(pg->ept) != rpdev->ept))
+		goto unlock;
+
 	list_for_each_entry(client, &pg->clients, node) {
 		if (client->id == le32_to_cpu(hdr->owner))
 			client->cb(data, len, client->priv);
 	}
+unlock:
 	spin_unlock_irqrestore(&pg->client_lock, flags);
 
 	return 0;
@@ -248,13 +256,13 @@ static void pmic_glink_state_notify_clients(struct pmic_glink *pg)
 	}
 
 	if (new_state != pg->client_state) {
+		spin_lock_irqsave(&pg->client_lock, flags);
 		if (new_state == SERVREG_SERVICE_STATE_UP)
 			WRITE_ONCE(pg->session, pg->session + 1);
-		spin_lock_irqsave(&pg->client_lock, flags);
+		pg->client_state = new_state;
 		list_for_each_entry(client, &pg->clients, node)
 			client->pdr_notify(client->priv, new_state);
 		spin_unlock_irqrestore(&pg->client_lock, flags);
-		pg->client_state = new_state;
 	}
 }
 
@@ -278,11 +286,29 @@ static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
 		return dev_err_probe(&rpdev->dev, -EPROBE_DEFER,
 				     "no pmic_glink device to attach to\n");
 
+	guard(mutex)(&pg->state_lock);
+	if (pg->ylp_w00) {
+		struct device_link *link;
+
+		if (pg->ept)
+			return -EBUSY;
+
+		/* The endpoint and the devm provider live on different buses.
+		 * Drain rpmsg (including its callback) before supplier removal
+		 * and reprobe the consumer when the supplier returns.
+		 */
+		link = device_link_add(&rpdev->dev, pg->dev,
+				       DL_FLAG_AUTOPROBE_CONSUMER);
+		if (!link)
+			return dev_err_probe(&rpdev->dev, -EINVAL,
+					     "cannot link PMIC GLINK supplier\n");
+		if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
+			return -EPROBE_DEFER;
+	}
+
 	dev_set_drvdata(&rpdev->dev, pg);
 	pg->pdr_available = rpdev->id.driver_data;
-
-	guard(mutex)(&pg->state_lock);
-	pg->ept = rpdev->ept;
+	WRITE_ONCE(pg->ept, rpdev->ept);
 	if (!pg->pdr_available)
 		pg->pdr_state = SERVREG_SERVICE_STATE_UP;
 	pmic_glink_state_notify_clients(pg);
@@ -296,11 +322,14 @@ static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	guard(mutex)(&__pmic_glink_lock);
 	pg = __pmic_glink;
-	if (!pg)
+	if (!pg || pg != dev_get_drvdata(&rpdev->dev))
 		return;
 
 	guard(mutex)(&pg->state_lock);
-	pg->ept = NULL;
+	if (pg->ept != rpdev->ept)
+		return;
+
+	WRITE_ONCE(pg->ept, NULL);
 	if (!pg->pdr_available)
 		pg->pdr_state = SERVREG_SERVICE_STATE_DOWN;
 	pmic_glink_state_notify_clients(pg);
@@ -335,6 +364,7 @@ static int pmic_glink_probe(struct platform_device *pdev)
 	dev_set_drvdata(&pdev->dev, pg);
 
 	pg->dev = &pdev->dev;
+	pg->ylp_w00 = of_machine_is_compatible("honor,ylp-w00");
 
 	INIT_LIST_HEAD(&pg->clients);
 	spin_lock_init(&pg->client_lock);
@@ -402,6 +432,11 @@ static void pmic_glink_remove(struct platform_device *pdev)
 {
 	struct pmic_glink *pg = dev_get_drvdata(&pdev->dev);
 
+	mutex_lock(&__pmic_glink_lock);
+	if (__pmic_glink == pg)
+		__pmic_glink = NULL;
+	mutex_unlock(&__pmic_glink_lock);
+
 	pdr_handle_release(pg->pdr);
 
 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_BATT))
@@ -410,9 +445,6 @@ static void pmic_glink_remove(struct platform_device *pdev)
 		pmic_glink_del_aux_device(pg, &pg->altmode_aux);
 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_UCSI))
 		pmic_glink_del_aux_device(pg, &pg->ucsi_aux);
-
-	guard(mutex)(&__pmic_glink_lock);
-	__pmic_glink = NULL;
 }
 
 static const struct pmic_glink_data pmic_glink_adsp_data = {
