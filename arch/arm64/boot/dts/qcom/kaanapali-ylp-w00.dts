@@ -2130,6 +2130,7 @@
 			qcom,pre-scaling = <1 1>;
 			qcom,hw-settle-time = <200>;
 			qcom,ratiometric;
+			qcom,adc-tm;
 			qcom,scale-fn-type = <0x1c>;
 		};
 
@@ -2216,6 +2217,8 @@
 	 * 125 C passive trips follow the stock YLP-W00 DT; stock has no
 	 * cooling maps for these four zones and the vendor-only
 	 * honor-backlight-temp child of charger is intentionally omitted.
+	 * The YLP guard in qcom_battmgr reads these zones directly to apply
+	 * FCC and direct-charge limits before the 125 C trip.
 	 */
 	charger {
 		polling-delay-passive = <0>;
