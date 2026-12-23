@@ -68,12 +68,19 @@ static bool ylp_thermal_guard = true;
 module_param_named(ylp_thermal_guard, ylp_thermal_guard, bool, 0444);
 MODULE_PARM_DESC(ylp_thermal_guard, "Limit YLP-W00 charging FCC when the battery runs hot");
 
+static bool ylp_status_quirk = true;
+module_param_named(ylp_status_quirk, ylp_status_quirk, bool, 0444);
+MODULE_PARM_DESC(ylp_status_quirk, "Correct YLP-W00 SoCCP DISCHARGING status while battery charging current is positive");
+
 static bool ylp_notify_retry;
 module_param_named(ylp_notify_retry, ylp_notify_retry, bool, 0444);
 MODULE_PARM_DESC(ylp_notify_retry, "Retry YLP-W00 power notification subscription with backoff (default: off)");
 
 #define YLP_NOTIFY_RETRY_MIN_MS	2000
 #define YLP_NOTIFY_RETRY_MAX_MS	30000
+
+/* Battery current is reported in mA; ignore transient near-zero readings. */
+#define YLP_STATUS_MIN_CURRENT_MA	100
 
 /* Battery TEMP is reported in tenths of a degree Celsius. */
 #define YLP_GUARD_TEMP_STEP	450	/* 45.0 C: first FCC step down */
@@ -821,6 +828,37 @@ out_unlock:
 	return ret;
 }
 
+static bool qcom_battmgr_ylp_active_charging(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	if (!ylp_status_quirk || !of_machine_is_compatible("honor,ylp-w00"))
+		return false;
+
+	if (battmgr->status.status != POWER_SUPPLY_STATUS_DISCHARGING)
+		return false;
+
+	/*
+	 * On YLP-W00 the SoCCP firmware reports BATT_STATUS=DISCHARGING while
+	 * charging on a high-voltage wall adapter (8 V PD PPS), even though
+	 * the battery current is positive (1.4-2.9 A) and voltage/capacity
+	 * are rising.  Re-read current and USB online status so a stale
+	 * cached value cannot flip the reported status.
+	 */
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    BATT_CURR_NOW, 0);
+	if (!ret && battmgr->status.current_now > YLP_STATUS_MIN_CURRENT_MA)
+		ret = qcom_battmgr_request_property(battmgr,
+						    BATTMGR_USB_PROPERTY_GET,
+						    USB_ONLINE, 0);
+	else if (!ret)
+		ret = -ENODATA;
+	mutex_unlock(&battmgr->lock);
+
+	return !ret && battmgr->usb.online;
+}
+
 static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 					 enum power_supply_property psp,
 					 union power_supply_propval *val)
@@ -843,6 +881,8 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = battmgr->status.status;
+		if (qcom_battmgr_ylp_active_charging(battmgr))
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		val->intval = battmgr->info.charge_type;
