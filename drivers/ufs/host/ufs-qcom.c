@@ -919,32 +919,9 @@ static bool ufs_qcom_mcq_state_valid(struct ufs_hba *hba)
 	return true;
 }
 
-static void ufs_qcom_reset_mcq_rings(struct ufs_hba *hba)
-{
-	struct ufs_hw_queue *hwq;
-	int i;
-
-	for (i = 0; i < hba->nr_hw_queues; i++) {
-		hwq = &hba->uhq[i];
-
-		memset(hwq->sqe_base_addr, 0,
-		       sizeof(struct utp_transfer_req_desc) * hwq->max_entries);
-		memset(hwq->cqe_base_addr, 0,
-		       sizeof(struct cq_entry) * hwq->max_entries);
-		hwq->sq_tail_slot = 0;
-		hwq->cq_head_slot = 0;
-		hwq->cq_tail_slot = 0;
-		writel(0, hwq->mcq_sq_tail);
-		writel(0, hwq->mcq_cq_head);
-		ufshcd_mcq_write_cqis(hba, 0x1, i);
-	}
-}
-
 static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	struct ufs_hw_queue *hwq = &hba->uhq[0];
-	bool queue_cfg_lost;
 	int err;
 
 	if (!hba->mcq_enabled || pm_op != UFS_SYSTEM_PM)
@@ -954,57 +931,25 @@ static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	 * Runtime suspend only parks the link in Hibern8 and keeps the MCQ
 	 * programming intact.  Reinitializing the queues there resets the
 	 * software ring indices while the controller still uses the previous
-	 * indices, which corrupts completion processing.  Only system resume
-	 * can lose the separate MCQ register bank; restore it before the SCSI
-	 * mid-layer resumes WLUN I/O.  If the queue programming survived,
-	 * leave the rings and indices untouched and only refresh ESI/MSI.
+	 * indices, which corrupts completion processing.  On system resume the
+	 * separate MCQ register bank is power-gated and comes back with
+	 * garbage queue state, including read-only SQ head/CQ tail pointers
+	 * that cannot be repaired in place.  Ask the generic resume path for a
+	 * full host reset and restore, which reinitializes the controller and
+	 * all MCQ queues through ufshcd_config_mcq().
 	 */
-	queue_cfg_lost = !ufs_qcom_mcq_state_valid(hba);
-	dev_info(hba->dev,
-		 "MCQ system resume: qcfg_lost=%d cfg=%#x mcfg=%#x sqattr0=%#x sqlba0=%#x cqlba0=%#x sqhp=%#x sqtp=%#x cqhp=%#x cqtp=%#x sw=%u/%u/%u\n",
-		 queue_cfg_lost,
-		 ufshcd_readl(hba, REG_UFS_MEM_CFG),
-		 ufshcd_readl(hba, REG_UFS_MCQ_CFG),
-		 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQATTR, 0)),
-		 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQLBA, 0)),
-		 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQLBA, 0)),
-		 readl(hwq->mcq_sq_head), readl(hwq->mcq_sq_tail),
-		 readl(hwq->mcq_cq_head), readl(hwq->mcq_cq_tail),
-		 hwq->sq_tail_slot, hwq->cq_head_slot, hwq->cq_tail_slot);
-
-	if (queue_cfg_lost) {
-		/*
-		 * Quiesce MCQ mode before reprogramming the queue bank so the
-		 * controller cannot consume stale ring entries while the queue
-		 * attributes are being restored.
-		 */
-		ufshcd_rmwl(hba, MCQ_MODE_SELECT | ESI_ENABLE, 0,
-			    REG_UFS_MEM_CFG);
+	if (!ufs_qcom_mcq_state_valid(hba)) {
+		dev_info(hba->dev,
+			 "MCQ system resume: queue config lost, requesting host reset\n");
+		if (hba->pm_op_in_progress)
+			ufshcd_set_link_off(hba);
+		return;
 	}
 
 	if (host->esi_enabled) {
 		err = ufs_qcom_config_esi(hba);
 		if (err)
 			dev_warn(hba->dev, "MCQ ESI restore failed: %d\n", err);
-	}
-
-	if (queue_cfg_lost) {
-		ufshcd_mcq_make_queues_operational(hba);
-		ufshcd_mcq_config_mac(hba, hba->nutrs);
-		/*
-		 * The power-gated MCQ register bank comes back with garbage
-		 * doorbell contents, so neither the old software slots nor the
-		 * read-back hardware indices are trustworthy.  Clear the rings
-		 * and explicitly initialize the host-owned tail/head pointers.
-		 */
-		ufs_qcom_reset_mcq_rings(hba);
-		dev_info(hba->dev,
-			 "MCQ system resume: reset sqattr0=%#x sqlba0=%#x sqhp=%#x sqtp=%#x cqhp=%#x cqtp=%#x sw=%u/%u/%u\n",
-			 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQATTR, 0)),
-			 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQLBA, 0)),
-			 readl(hwq->mcq_sq_head), readl(hwq->mcq_sq_tail),
-			 readl(hwq->mcq_cq_head), readl(hwq->mcq_cq_tail),
-			 hwq->sq_tail_slot, hwq->cq_head_slot, hwq->cq_tail_slot);
 	}
 	ufshcd_mcq_enable(hba);
 }
