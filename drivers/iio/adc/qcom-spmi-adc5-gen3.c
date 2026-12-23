@@ -51,6 +51,9 @@ struct adc5_channel_prop {
  * @chan_props: array of ADC channel properties.
  * @iio_chans: array of IIO channels specification.
  * @complete: ADC result notification after interrupt is received.
+ * @irq_lock: serialize request handoff and the threaded status read.
+ * @pending: a channel zero request is waiting for an IRQ.
+ * @conv_ret: IRQ result or last failed handshake to reconcile.
  * @lock: ADC lock for access to the peripheral, to prevent concurrent
  *	requests from multiple clients.
  * @data: software configuration data.
@@ -63,6 +66,9 @@ struct adc5_chip {
 	struct adc5_channel_prop *chan_props;
 	struct iio_chan_spec *iio_chans;
 	struct completion complete;
+	struct mutex irq_lock; /* request handoff vs threaded ISR */
+	bool pending;
+	int conv_ret;
 	struct mutex lock;
 	const struct adc5_data *data;
 	unsigned int n_tm_channels;
@@ -99,8 +105,8 @@ static int adc5_gen3_read_voltage_data(struct adc5_chip *adc, u16 *data)
 	*data = get_unaligned_le16(rslt);
 
 	if (*data == ADC5_USR_DATA_CHECK) {
-		dev_err(adc->dev, "Invalid data:%#x\n", *data);
-		return -EINVAL;
+		dev_err_ratelimited(adc->dev, "Invalid data:%#x\n", *data);
+		return -EAGAIN;
 	}
 
 	dev_dbg(adc->dev, "voltage raw code:%#x\n", *data);
@@ -240,41 +246,88 @@ EXPORT_SYMBOL_NS_GPL(adc5_gen3_status_clear, "QCOM_SPMI_ADC5_GEN3");
 
 #define ADC5_GEN3_CONV_TIMEOUT_MS	501
 
+static int adc5_gen3_ack_eoc(struct adc5_chip *adc)
+{
+	u8 val = ADC5_GEN3_EOC_CHAN_0;
+
+	return adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+				      ADC5_GEN3_EOC_CLR, &val, 1);
+}
+
+static int adc5_gen3_start_conversion(struct adc5_chip *adc,
+				      struct adc5_channel_common_prop *prop)
+{
+	u8 status;
+	int ret;
+
+	guard(mutex)(&adc->irq_lock);
+	ret = adc5_gen3_poll_wait_hs(&adc->dev_data, ADC5_GEN3_VADC_SDAM);
+	if (ret)
+		return ret;
+
+	/* A timed out conversion can leave EOC asserted or its IRQ queued. */
+	if (adc->conv_ret) {
+		ret = adc5_gen3_read(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+				     ADC5_GEN3_EOC_STS, &status,
+				     sizeof(status));
+		if (ret)
+			return ret;
+		if (status & ADC5_GEN3_EOC_CHAN_0) {
+			ret = adc5_gen3_ack_eoc(adc);
+			if (ret)
+				return ret;
+			ret = adc5_gen3_poll_wait_hs(&adc->dev_data,
+						     ADC5_GEN3_VADC_SDAM);
+			if (ret)
+				return ret;
+			ret = adc5_gen3_read(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+					     ADC5_GEN3_EOC_STS, &status,
+					     sizeof(status));
+			if (ret)
+				return ret;
+			if (status & ADC5_GEN3_EOC_CHAN_0)
+				return -EAGAIN;
+		}
+	}
+
+	adc->conv_ret = adc5_gen3_configure(adc, prop);
+	adc->pending = !adc->conv_ret;
+	return adc->conv_ret;
+}
+
 static int adc5_gen3_do_conversion(struct adc5_chip *adc,
 				   struct adc5_channel_common_prop *prop,
 				   u16 *data_volt)
 {
 	unsigned long rc;
 	int ret;
-	u8 val;
 
 	guard(mutex)(&adc->lock);
-	ret = adc5_gen3_poll_wait_hs(&adc->dev_data, ADC5_GEN3_VADC_SDAM);
+	ret = adc5_gen3_start_conversion(adc, prop);
 	if (ret)
 		return ret;
-
-	ret = adc5_gen3_configure(adc, prop);
-	if (ret) {
-		dev_err(adc->dev, "ADC configure failed with %d\n", ret);
-		return ret;
-	}
 
 	/* No support for polling mode at present */
 	rc = wait_for_completion_timeout(&adc->complete,
 					 msecs_to_jiffies(ADC5_GEN3_CONV_TIMEOUT_MS));
+
+	guard(mutex)(&adc->irq_lock);
 	if (!rc) {
+		adc->pending = false;
+		adc->conv_ret = -ETIMEDOUT;
 		dev_err(adc->dev, "Reading ADC channel %s timed out\n",
 			prop->label);
 		return -ETIMEDOUT;
 	}
+	if (adc->conv_ret)
+		return adc->conv_ret;
 
 	ret = adc5_gen3_read_voltage_data(adc, data_volt);
-	if (ret)
-		return ret;
+	adc->conv_ret = adc5_gen3_ack_eoc(adc);
+	if (adc->conv_ret)
+		return adc->conv_ret;
 
-	val = BIT(0);
-	return adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
-				      ADC5_GEN3_EOC_CLR, &val, 1);
+	return ret;
 }
 
 static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
@@ -284,18 +337,23 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 	u8 status, eoc_status, val;
 	int ret;
 
+	guard(mutex)(&adc->irq_lock);
 	ret = adc5_gen3_read(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
 			     ADC5_GEN3_STATUS1, &status, sizeof(status));
 	if (ret) {
+		if (!adc->pending)
+			return IRQ_NONE;
 		dev_err(dev, "adc read status1 failed with %d\n", ret);
-		return IRQ_NONE;
+		goto done;
 	}
 
 	ret = adc5_gen3_read(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
 			     ADC5_GEN3_EOC_STS, &eoc_status, sizeof(eoc_status));
 	if (ret) {
+		if (!adc->pending)
+			return IRQ_NONE;
 		dev_err(dev, "adc read eoc status failed with %d\n", ret);
-		return IRQ_NONE;
+		goto done;
 	}
 
 	if (status & ADC5_GEN3_STATUS1_CONV_FAULT) {
@@ -303,9 +361,11 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 				    "Unexpected conversion fault, status:%#x, eoc_status:%#x\n",
 				    status, eoc_status);
 		val = ADC5_GEN3_CONV_ERR_CLR_REQ;
-		adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
-				       ADC5_GEN3_CONV_ERR_CLR, &val, 1);
-		return IRQ_HANDLED;
+		ret = adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+					     ADC5_GEN3_CONV_ERR_CLR, &val, 1);
+		if (!ret)
+			ret = -EIO;
+		goto done;
 	}
 
 	dev_dbg(dev, "Interrupt status:%#x, EOC status:%#x\n", status, eoc_status);
@@ -314,7 +374,12 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 	if (!(eoc_status & ADC5_GEN3_EOC_CHAN_0))
 		return IRQ_NONE;
 
-	complete(&adc->complete);
+done:
+	if (adc->pending) {
+		adc->pending = false;
+		adc->conv_ret = ret;
+		complete(&adc->complete);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -821,8 +886,12 @@ static int adc5_gen3_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	platform_set_drvdata(pdev, indio_dev);
+	adc->conv_ret = -EAGAIN;
 	init_completion(&adc->complete);
 	ret = devm_mutex_init(dev, &adc->lock);
+	if (ret)
+		return ret;
+	ret = devm_mutex_init(dev, &adc->irq_lock);
 	if (ret)
 		return ret;
 
