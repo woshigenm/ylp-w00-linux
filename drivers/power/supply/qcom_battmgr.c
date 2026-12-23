@@ -3907,7 +3907,8 @@ static void qcom_battmgr_oem_stop(void *data)
 	battmgr->oem_enabled = false;
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 	cancel_delayed_work_sync(&battmgr->oem_announce);
-	cancel_delayed_work_sync(&battmgr->oem_dc_work);
+	if (battmgr->oem_dc_auto_enabled)
+		cancel_delayed_work_sync(&battmgr->oem_dc_work);
 }
 
 static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
