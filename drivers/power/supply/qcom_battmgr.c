@@ -76,6 +76,19 @@ static bool ylp_notify_retry;
 module_param_named(ylp_notify_retry, ylp_notify_retry, bool, 0444);
 MODULE_PARM_DESC(ylp_notify_retry, "Retry YLP-W00 power notification subscription with backoff (default: off)");
 
+/*
+ * YLP-W00 hardware/charger maximum is 66 W.  SoCCP reports BATT_VOLT_NOW in
+ * uV and BATT_CURR_NOW in mA (confirmed in wall-charge samples: 3.9 V /
+ * 3.5 A reported as 3900000 / 3500), so battery power in mW is
+ * voltage_uv * current_ma / 1000000.  The guard disables the SC/HSC direct
+ * charge path when measured battery power exceeds this ceiling.
+ */
+static unsigned int ylp_max_charge_power_mw = 66000;
+module_param_named(ylp_max_charge_power_mw, ylp_max_charge_power_mw, uint, 0444);
+MODULE_PARM_DESC(ylp_max_charge_power_mw, "YLP-W00 battery charge power ceiling in mW (default 66000 = 66 W; 0 disables)");
+
+#define YLP_POWER_GUARD_HYST_MW	6000	/* 6 W recovery hysteresis */
+
 #define YLP_NOTIFY_RETRY_MIN_MS	2000
 #define YLP_NOTIFY_RETRY_MAX_MS	30000
 
@@ -93,7 +106,8 @@ MODULE_PARM_DESC(ylp_notify_retry, "Retry YLP-W00 power notification subscriptio
 #define YLP_DC_GUARD_TEMP_MIN	150
 #define YLP_DC_GUARD_TEMP_MAX	450
 #define YLP_DC_GUARD_TEMP_DISABLE_LOW	50
-#define YLP_DC_GUARD_TEMP_DISABLE_HIGH	500
+/* Stock direct-charge taper starts at 45 C; disable at 46 C until <=45 C. */
+#define YLP_DC_GUARD_TEMP_DISABLE_HIGH	460
 #define YLP_DC_GUARD_SC_ENABLE		0x300
 #define YLP_DC_GUARD_HSC_ENABLE		0x380
 
@@ -570,6 +584,10 @@ struct qcom_battmgr {
 	bool oem_dc_guard_enabled;
 	bool oem_dc_guard_off;
 	int oem_dc_guard_temp;
+	bool ylp_power_guard_off;
+	int ylp_last_power_mw;
+	int ylp_last_current_ma;
+	unsigned int ylp_last_voltage_uv;
 	u32 oem_last_16_size;
 	u8 oem_last_16[YLP_OEM_PAYLOAD_SIZE];
 	u32 oem_last_42_size;
@@ -2331,15 +2349,17 @@ static int qcom_battmgr_ylp_read_batt_temp(struct qcom_battmgr *battmgr,
 }
 
 static void qcom_battmgr_ylp_dc_guard_update(struct qcom_battmgr *battmgr,
-					     int temp, bool valid);
+					     int temp, bool valid, bool force_off);
 
 static void qcom_battmgr_thermal_work(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
 						    struct qcom_battmgr,
 						    thermal_work);
-	unsigned int temp;
-	int ret, target, max;
+	unsigned int temp, voltage_uv = 0;
+	int ret, ret_v, ret_c, target, max;
+	int current_ma = 0;
+	u32 power_mw = 0;
 
 	if (!battmgr->service_up || !battmgr->ylp_guard_enabled ||
 	    !battmgr->cooling_dev)
@@ -2350,16 +2370,56 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 					    BATTMGR_BAT_PROPERTY_GET,
 					    BATT_TEMP, 0);
 	temp = ret ? 0 : battmgr->status.temperature;
+	ret_v = qcom_battmgr_request_property(battmgr,
+					      BATTMGR_BAT_PROPERTY_GET,
+					      BATT_VOLT_NOW, 0);
+	if (!ret_v)
+		voltage_uv = battmgr->status.voltage_now;
+	ret_c = qcom_battmgr_request_property(battmgr,
+					      BATTMGR_BAT_PROPERTY_GET,
+					      BATT_CURR_NOW, 0);
+	if (!ret_c)
+		current_ma = battmgr->status.current_now;
 	mutex_unlock(&battmgr->lock);
 	if (ret) {
-		qcom_battmgr_ylp_dc_guard_update(battmgr, 0, false);
+		qcom_battmgr_ylp_dc_guard_update(battmgr, 0, false, false);
 		dev_warn_ratelimited(battmgr->dev,
 				     "YLP thermal guard temp read failed: %d\n",
 				     ret);
 		goto reschedule;
 	}
 
-	qcom_battmgr_ylp_dc_guard_update(battmgr, (int)temp, true);
+	if (!ret_v && !ret_c && voltage_uv > 0 && current_ma > 0) {
+		power_mw = (u32)((u64)voltage_uv * current_ma / 1000000ULL);
+		WRITE_ONCE(battmgr->ylp_last_voltage_uv, voltage_uv);
+		WRITE_ONCE(battmgr->ylp_last_current_ma, current_ma);
+		WRITE_ONCE(battmgr->ylp_last_power_mw, (int)power_mw);
+		if (ylp_max_charge_power_mw) {
+			u32 recover_mw = ylp_max_charge_power_mw > YLP_POWER_GUARD_HYST_MW ?
+					 ylp_max_charge_power_mw - YLP_POWER_GUARD_HYST_MW :
+					 ylp_max_charge_power_mw / 2;
+			if (!READ_ONCE(battmgr->ylp_power_guard_off) &&
+			    power_mw > ylp_max_charge_power_mw) {
+				WRITE_ONCE(battmgr->ylp_power_guard_off, true);
+				dev_warn(battmgr->dev,
+					 "YLP power guard %u mW > %u mW: disable SC/HSC\n",
+					 power_mw, ylp_max_charge_power_mw);
+			} else if (READ_ONCE(battmgr->ylp_power_guard_off) &&
+				   power_mw <= recover_mw) {
+				WRITE_ONCE(battmgr->ylp_power_guard_off, false);
+				dev_info(battmgr->dev,
+					 "YLP power guard recovered: %u mW <= %u mW\n",
+					 power_mw, recover_mw);
+			}
+		}
+	} else if (ret_v || ret_c) {
+		dev_warn_ratelimited(battmgr->dev,
+				     "YLP power guard read failed: v=%d c=%d\n",
+				     ret_v, ret_c);
+	}
+
+	qcom_battmgr_ylp_dc_guard_update(battmgr, (int)temp, true,
+					 READ_ONCE(battmgr->ylp_power_guard_off));
 
 	max = battmgr->num_thermal_levels;
 	target = qcom_battmgr_ylp_guard_target((int)temp,
@@ -2736,7 +2796,8 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		"usb_get_total=%lld usb_get_fail=%lld usb_get_timeout=%lld last_usb_prop=%u last_usb_err=%d\n"
 		"wls_get_total=%lld wls_get_fail=%lld wls_get_timeout=%lld last_wls_prop=%u last_wls_err=%d\n"
 		"notify_total=%lld notify_bat=%lld notify_usb=%lld notify_wls=%lld notify_unknown=%lld last_notify_id=%u last_notify_age_ms=%llu\n"
-		"ps_changed_bat=%lld ps_changed_usb=%lld ps_changed_wls=%lld\n",
+		"ps_changed_bat=%lld ps_changed_usb=%lld ps_changed_wls=%lld\n"
+		"power_mw=%d max_power_mw=%u power_guard_off=%u last_current_ma=%d last_voltage_uv=%u\n",
 		atomic64_read(&battmgr->req_total),
 		atomic64_read(&battmgr->req_send_err),
 		atomic64_read(&battmgr->req_timeout),
@@ -2767,7 +2828,12 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		age_ms,
 		atomic64_read(&battmgr->changed_bat),
 		atomic64_read(&battmgr->changed_usb),
-		atomic64_read(&battmgr->changed_wls));
+		atomic64_read(&battmgr->changed_wls),
+		READ_ONCE(battmgr->ylp_last_power_mw),
+		ylp_max_charge_power_mw,
+		READ_ONCE(battmgr->ylp_power_guard_off),
+		READ_ONCE(battmgr->ylp_last_current_ma),
+		READ_ONCE(battmgr->ylp_last_voltage_uv));
 }
 static DEVICE_ATTR_RO(ylp_batt_diag);
 
@@ -2973,7 +3039,7 @@ static int qcom_battmgr_oem_set_u32(struct qcom_battmgr *battmgr, u32 session,
 }
 
 static void qcom_battmgr_ylp_dc_guard_update(struct qcom_battmgr *battmgr,
-					     int temp, bool valid)
+					     int temp, bool valid, bool force_off)
 {
 	static const u32 props[] = {
 		YLP_DC_GUARD_SC_ENABLE,
@@ -2989,8 +3055,8 @@ static void qcom_battmgr_ylp_dc_guard_update(struct qcom_battmgr *battmgr,
 	    !battmgr->oem_sync_enabled)
 		return;
 
-	disable = !valid || qcom_battmgr_ylp_dc_temp_disable(temp);
-	enable = valid && qcom_battmgr_ylp_dc_temp_allowed(temp);
+	disable = !valid || qcom_battmgr_ylp_dc_temp_disable(temp) || force_off;
+	enable = valid && qcom_battmgr_ylp_dc_temp_allowed(temp) && !force_off;
 
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
 	battmgr->oem_dc_guard_temp = valid ? temp : -1;
@@ -3031,8 +3097,9 @@ static void qcom_battmgr_ylp_dc_guard_update(struct qcom_battmgr *battmgr,
 	if (battmgr->oem_up)
 		battmgr->oem_dc_guard_off = off;
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
-	dev_info(battmgr->dev, "YLP DC guard temp=%d %s SC/HSC\n",
-		 valid ? temp : -1, off ? "disabled" : "enabled");
+	dev_info(battmgr->dev,
+		 "YLP DC guard temp=%d power_off=%u %s SC/HSC\n",
+		 valid ? temp : -1, force_off, off ? "disabled" : "enabled");
 }
 
 static int qcom_battmgr_oem_update_config(struct qcom_battmgr *battmgr,
@@ -3230,7 +3297,8 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 	if (battmgr->ylp_guard_enabled && battmgr->oem_dc_guard_enabled) {
 		temp_rc = qcom_battmgr_ylp_read_batt_temp(battmgr, &batt_temp);
 		dc_allowed = !temp_rc &&
-			qcom_battmgr_ylp_dc_temp_allowed((int)batt_temp);
+			qcom_battmgr_ylp_dc_temp_allowed((int)batt_temp) &&
+			!READ_ONCE(battmgr->ylp_power_guard_off);
 		spin_lock_irqsave(&battmgr->oem_lock, flags);
 		battmgr->oem_dc_guard_temp = temp_rc ? -1 : (int)batt_temp;
 		battmgr->oem_dc_guard_off = !dc_allowed;
@@ -3362,6 +3430,10 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		battmgr->oem_dc_configs_sent = 0;
 		battmgr->oem_dc_guard_off = false;
 		battmgr->oem_dc_guard_temp = 0;
+		WRITE_ONCE(battmgr->ylp_power_guard_off, false);
+		WRITE_ONCE(battmgr->ylp_last_power_mw, 0);
+		WRITE_ONCE(battmgr->ylp_last_current_ma, 0);
+		WRITE_ONCE(battmgr->ylp_last_voltage_uv, 0);
 		battmgr->oem_pending = false;
 	}
 	if (up && battmgr->oem_enabled && !battmgr->oem_attempted)
