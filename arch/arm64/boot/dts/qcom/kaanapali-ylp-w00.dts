@@ -2066,9 +2066,25 @@
 	status = "disabled";
 };
 
-/* Bluetooth HSUART: mainline qcom_geni_serial creates /dev/ttyHS0 via hsuart0 */
+/*
+ * Bluetooth HSUART: mainline hci_qca owns uart18 via serdev, so /dev/ttyHS0
+ * is not created while the Bluetooth child is present. The vendor Android
+ * Bluetooth HAL must be disabled/replaced and must not race for the chip.
+ */
 &uart18 {
+	pinctrl-0 = <&ylp_uart18_default>;
 	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn7861-bt";
+		max-speed = <8000000>;
+		/* DT order is NVM, rampatch; stock /vendor/bt_firmware/image names. */
+		firmware-name = "brhbtnv20.b34", "brhbtfw20.mbn";
+		honor,radio-sequencer = <&ylp_radio>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_default>;
+	};
 };
 
 &i2c_hub_1 {
@@ -2078,6 +2094,8 @@
 	ylp_radio: power-sequencer@75 {
 		compatible = "honor,ylp-w00-sd360tr";
 		reg = <0x75>;
+		honor,dual-radio;
+		bt-enable-gpios = <&pmh0104_j_e1_gpios 5 GPIO_ACTIVE_HIGH>;
 
 		pinctrl-names = "default", "wlan-on", "wlan-off";
 		pinctrl-0 = <&ylp_wlan_off>, <&ylp_sw_ctrl>,
@@ -2108,6 +2126,29 @@
 		pins = "gpio18";
 		function = "gpio";
 		bias-pull-down;
+	};
+
+	ylp_uart18_default: uart18-default-state {
+		cts-rx-pins {
+			pins = "gpio24", "gpio27";
+			function = "qup3_se5";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		rts-pins {
+			pins = "gpio25";
+			function = "qup3_se5";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		tx-pins {
+			pins = "gpio26";
+			function = "qup3_se5";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
 	};
 };
 
