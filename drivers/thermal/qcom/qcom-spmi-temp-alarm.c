@@ -277,33 +277,23 @@ static int qpnp_tm_update_temp_no_adc(struct qpnp_tm_chip *chip)
 static int qpnp_tm_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct qpnp_tm_chip *chip = thermal_zone_device_priv(tz);
-	int ret, mili_celsius;
+	int ret;
 
 	if (!temp)
 		return -EINVAL;
+	/* Pair with qpnp_tm_init() before reading the initial alarm state. */
+	if (!smp_load_acquire(&chip->initialized))
+		return -EAGAIN;
+	if (chip->adc)
+		return iio_read_channel_processed(chip->adc, temp);
 
-	if (!chip->initialized) {
-		*temp = DEFAULT_TEMP;
-		return 0;
-	}
+	mutex_lock(&chip->lock);
+	ret = qpnp_tm_update_temp_no_adc(chip);
+	if (!ret)
+		*temp = chip->temp;
+	mutex_unlock(&chip->lock);
 
-	if (!chip->adc) {
-		mutex_lock(&chip->lock);
-		ret = qpnp_tm_update_temp_no_adc(chip);
-		mutex_unlock(&chip->lock);
-		if (ret < 0)
-			return ret;
-	} else {
-		ret = iio_read_channel_processed(chip->adc, &mili_celsius);
-		if (ret < 0)
-			return ret;
-
-		chip->temp = mili_celsius;
-	}
-
-	*temp = chip->temp;
-
-	return 0;
+	return ret;
 }
 
 static int qpnp_tm_update_critical_trip_temp(struct qpnp_tm_chip *chip,
@@ -749,10 +739,13 @@ static int qpnp_tm_init(struct qpnp_tm_chip *chip)
 	/* Enable the thermal alarm PMIC module in always-on mode. */
 	reg = ALARM_CTRL_FORCE_ENABLE;
 	ret = qpnp_tm_write(chip, QPNP_TM_REG_ALARM_CTRL, reg);
+	if (ret)
+		return ret;
 
-	chip->initialized = true;
+	/* Publish initialized thresholds to concurrent get_temp() callers. */
+	smp_store_release(&chip->initialized, true);
 
-	return ret;
+	return 0;
 }
 
 static int qpnp_tm_probe(struct platform_device *pdev)
@@ -789,9 +782,9 @@ static int qpnp_tm_probe(struct platform_device *pdev)
 	chip->adc = devm_iio_channel_get(&pdev->dev, "thermal");
 	if (IS_ERR(chip->adc)) {
 		ret = PTR_ERR(chip->adc);
+		if (ret != -ENODEV || of_property_present(node, "io-channels"))
+			return dev_err_probe(&pdev->dev, ret, "failed to get thermal ADC\n");
 		chip->adc = NULL;
-		if (ret == -EPROBE_DEFER)
-			return ret;
 	}
 
 	chip->base = res;
@@ -861,8 +854,7 @@ static int qpnp_tm_probe(struct platform_device *pdev)
 
 	/*
 	 * Register the sensor before initializing the hardware to be able to
-	 * read the trip points. get_temp() returns the default temperature
-	 * before the hardware initialization is completed.
+	 * read the trip points. Request a recheck until the alarm is enabled.
 	 */
 	chip->tz_dev = devm_thermal_of_zone_register(
 		&pdev->dev, 0, chip, chip->data->ops);
