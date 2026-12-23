@@ -21,8 +21,14 @@
 #define SET_CHG_ULOG_PROP_REQ		0x19
 
 #define LOG_DEFAULT_TIME_MS		1000
+#define LOG_MIN_TIME_MS			100
+#define LOG_MAX_TIME_MS			5000
 
 #define MAX_ULOG_SIZE			8192
+
+static unsigned int poll_ms = LOG_DEFAULT_TIME_MS;
+module_param_named(poll_ms, poll_ms, uint, 0644);
+MODULE_PARM_DESC(poll_ms, "ULOG request interval in milliseconds (100-5000, default 1000)");
 
 struct pmic_pdcharger_ulog_hdr {
 	__le32 owner;
@@ -68,13 +74,18 @@ static void pmic_pdcharger_ulog_work(struct work_struct *work)
 {
 	struct pmic_pdcharger_ulog *pg = container_of(work, struct pmic_pdcharger_ulog,
 						      ulog_work.work);
+	unsigned int delay = READ_ONCE(poll_ms);
 	int rc;
 
 	rc = pmic_pdcharger_ulog_request(pg);
-	if (rc) {
-		dev_err(&pg->rpdev->dev, "Error requesting ulog, rc=%d\n", rc);
-		return;
-	}
+	if (rc)
+		dev_err_ratelimited(&pg->rpdev->dev,
+				    "Error requesting ulog, rc=%d\n", rc);
+	if (delay < LOG_MIN_TIME_MS)
+		delay = LOG_MIN_TIME_MS;
+	else if (delay > LOG_MAX_TIME_MS)
+		delay = LOG_MAX_TIME_MS;
+	schedule_delayed_work(&pg->ulog_work, msecs_to_jiffies(delay));
 }
 
 static void pmic_pdcharger_ulog_handle_message(struct pmic_pdcharger_ulog *pg,
@@ -109,7 +120,6 @@ static int pmic_pdcharger_ulog_rpmsg_callback(struct rpmsg_device *rpdev, void *
 
 	switch (opcode) {
 	case GET_CHG_ULOG_REQ:
-		schedule_delayed_work(&pg->ulog_work, msecs_to_jiffies(LOG_DEFAULT_TIME_MS));
 		pmic_pdcharger_ulog_handle_message(pg, data, len);
 		break;
 	default:
@@ -134,7 +144,7 @@ static int pmic_pdcharger_ulog_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	dev_set_drvdata(dev, pg);
 
-	pmic_pdcharger_ulog_request(pg);
+	schedule_delayed_work(&pg->ulog_work, 0);
 
 	return 0;
 }
