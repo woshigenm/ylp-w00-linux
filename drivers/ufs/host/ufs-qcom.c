@@ -919,23 +919,24 @@ static bool ufs_qcom_mcq_state_valid(struct ufs_hba *hba)
 	return true;
 }
 
-static void ufs_qcom_sync_mcq_rings(struct ufs_hba *hba)
+static void ufs_qcom_reset_mcq_rings(struct ufs_hba *hba)
 {
 	struct ufs_hw_queue *hwq;
-	u32 sqhp, cqtp;
 	int i;
 
 	for (i = 0; i < hba->nr_hw_queues; i++) {
 		hwq = &hba->uhq[i];
 
-		sqhp = readl(hwq->mcq_sq_head);
-		hwq->sq_tail_slot = sqhp / sizeof(struct utp_transfer_req_desc);
-		writel(sqhp, hwq->mcq_sq_tail);
-
-		cqtp = readl(hwq->mcq_cq_tail);
-		hwq->cq_tail_slot = cqtp / sizeof(struct cq_entry);
-		hwq->cq_head_slot = hwq->cq_tail_slot;
-		writel(cqtp, hwq->mcq_cq_head);
+		memset(hwq->sqe_base_addr, 0,
+		       sizeof(struct utp_transfer_req_desc) * hwq->max_entries);
+		memset(hwq->cqe_base_addr, 0,
+		       sizeof(struct cq_entry) * hwq->max_entries);
+		hwq->sq_tail_slot = 0;
+		hwq->cq_head_slot = 0;
+		hwq->cq_tail_slot = 0;
+		writel(0, hwq->mcq_sq_tail);
+		writel(0, hwq->mcq_cq_head);
+		ufshcd_mcq_write_cqis(hba, 0x1, i);
 	}
 }
 
@@ -991,15 +992,18 @@ static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ufshcd_mcq_make_queues_operational(hba);
 		ufshcd_mcq_config_mac(hba, hba->nutrs);
 		/*
-		 * The controller can retain its internal SQ head / CQ tail
-		 * indices while the configuration registers were lost.  Adopt
-		 * those indices and make the host doorbells match them instead
-		 * of rewinding only the software ring indices.
+		 * The power-gated MCQ register bank comes back with garbage
+		 * doorbell contents, so neither the old software slots nor the
+		 * read-back hardware indices are trustworthy.  Clear the rings
+		 * and explicitly initialize the host-owned tail/head pointers.
 		 */
-		ufs_qcom_sync_mcq_rings(hba);
+		ufs_qcom_reset_mcq_rings(hba);
 		dev_info(hba->dev,
-			 "MCQ system resume: resynced sqhp=%#x cqtp=%#x sw=%u/%u/%u\n",
-			 readl(hwq->mcq_sq_head), readl(hwq->mcq_cq_tail),
+			 "MCQ system resume: reset sqattr0=%#x sqlba0=%#x sqhp=%#x sqtp=%#x cqhp=%#x cqtp=%#x sw=%u/%u/%u\n",
+			 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQATTR, 0)),
+			 ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQLBA, 0)),
+			 readl(hwq->mcq_sq_head), readl(hwq->mcq_sq_tail),
+			 readl(hwq->mcq_cq_head), readl(hwq->mcq_cq_tail),
 			 hwq->sq_tail_slot, hwq->cq_head_slot, hwq->cq_tail_slot);
 	}
 	ufshcd_mcq_enable(hba);
