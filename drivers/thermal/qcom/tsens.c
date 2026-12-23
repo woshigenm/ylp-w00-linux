@@ -942,7 +942,7 @@ static const struct regmap_config tsens_srot_config = {
 	.reg_stride	= 4,
 };
 
-int __init init_common(struct tsens_priv *priv)
+int init_common(struct tsens_priv *priv)
 {
 	void __iomem *tm_base, *srot_base;
 	struct device *dev = priv->dev;
@@ -1123,10 +1123,6 @@ int __init init_common(struct tsens_priv *priv)
 
 	spin_lock_init(&priv->ul_lock);
 
-	/* VER_0 interrupt doesn't need to be enabled */
-	if (tsens_version(priv) >= VER_0_1)
-		tsens_enable_irq(priv);
-
 err_put_device:
 	put_device(&op->dev);
 	return ret;
@@ -1258,7 +1254,9 @@ static int tsens_register_irq(struct tsens_priv *priv, char *irqname,
 	if (irq < 0) {
 		ret = irq;
 		/* For old DTs with no IRQ defined */
-		if (irq == -ENXIO)
+		if (irq == -ENXIO &&
+		    of_property_match_string(pdev->dev.of_node,
+					     "interrupt-names", irqname) < 0)
 			ret = 0;
 	} else {
 		/* VER_0 interrupt is TRIGGER_RISING, VER_0_1 and up is ONESHOT */
@@ -1349,8 +1347,14 @@ static int tsens_register(struct tsens_priv *priv)
 		tzd = devm_thermal_of_zone_register(priv->dev, priv->sensor[i].hw_id,
 						    &priv->sensor[i],
 						    &tsens_of_ops);
-		if (IS_ERR(tzd))
-			continue;
+		if (IS_ERR(tzd)) {
+			/* The DT can omit individual hardware channels. */
+			if (PTR_ERR(tzd) == -ENODEV)
+				continue;
+			return dev_err_probe(priv->dev, PTR_ERR(tzd),
+					     "Failed to register thermal sensor %d\n",
+					     priv->sensor[i].hw_id);
+		}
 		priv->sensor[i].tzd = tzd;
 		if (priv->ops->enable)
 			priv->ops->enable(priv, i);
@@ -1386,6 +1390,10 @@ static int tsens_register(struct tsens_priv *priv)
 						 &priv->crit_irq);
 		}
 	}
+
+	/* Enable delivery only once the zones and handlers are in place. */
+	if (!ret && tsens_version(priv) >= VER_0_1)
+		ret = tsens_enable_irq(priv);
 
 	return ret;
 }
@@ -1458,8 +1466,6 @@ static int tsens_probe_common(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, priv);
 
-	device_init_wakeup(dev, !data->no_irq_wake);
-
 	if (!priv->ops || !priv->ops->init || !priv->ops->get_temp)
 		return -EINVAL;
 
@@ -1475,6 +1481,18 @@ static int tsens_probe_common(struct platform_device *pdev)
 			dev_err_probe(dev, ret, "%s: calibration failed\n", __func__);
 			goto err_disable;
 		}
+	}
+
+	if (!data->no_irq_wake && !device_can_wakeup(dev)) {
+		ret = device_init_wakeup(dev, true);
+		if (ret) {
+			device_set_wakeup_capable(dev, false);
+			return ret;
+		}
+
+		ret = devm_add_action_or_reset(dev, device_disable_wakeup, dev);
+		if (ret)
+			return ret;
 	}
 
 	ret = tsens_register(priv);
