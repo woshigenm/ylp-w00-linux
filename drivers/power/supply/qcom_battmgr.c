@@ -63,7 +63,11 @@ MODULE_PARM_DESC(soccp_charge_sync, "Run stock YLP-W00 OEM charger/DC sync and m
 
 static bool ylp_soccp_dc_sync;
 module_param_named(soccp_dc_sync, ylp_soccp_dc_sync, bool, 0444);
-MODULE_PARM_DESC(soccp_dc_sync, "Send stock YLP-W00 DC sysfs state configs 12/13 (default: off)");
+MODULE_PARM_DESC(soccp_dc_sync, "Force sending YLP-W00 DC sysfs state configs 12/13 at OEM link announce (diagnostic, default: off)");
+
+static bool ylp_soccp_dc_auto = true;
+module_param_named(soccp_dc_auto, ylp_soccp_dc_auto, bool, 0444);
+MODULE_PARM_DESC(soccp_dc_auto, "Automatically send YLP-W00 DC sysfs state configs 12/13 after a DCP wall charger is detected (default: on)");
 
 static bool ylp_soccp_dc_guard = true;
 module_param_named(soccp_dc_guard, ylp_soccp_dc_guard, bool, 0444);
@@ -80,6 +84,10 @@ MODULE_PARM_DESC(ylp_thermal_guard, "Limit YLP-W00 charging FCC when the battery
 static bool ylp_status_quirk = true;
 module_param_named(ylp_status_quirk, ylp_status_quirk, bool, 0444);
 MODULE_PARM_DESC(ylp_status_quirk, "Correct YLP-W00 SoCCP DISCHARGING status while battery charging current is positive");
+
+static bool ylp_capacity_poll = true;
+module_param_named(ylp_capacity_poll, ylp_capacity_poll, bool, 0444);
+MODULE_PARM_DESC(ylp_capacity_poll, "Notify battery capacity changes when YLP-W00 SoCCP stops battery change events");
 
 static bool ylp_notify_retry;
 module_param_named(ylp_notify_retry, ylp_notify_retry, bool, 0444);
@@ -117,6 +125,8 @@ MODULE_PARM_DESC(ylp_max_charge_power_mw, "YLP-W00 battery charge power ceiling 
 #define YLP_DC_GUARD_TEMP_DISABLE_LOW	50
 /* Stock direct-charge taper starts at 45 C; disable at 46 C until <=45 C. */
 #define YLP_DC_GUARD_TEMP_DISABLE_HIGH	460
+#define YLP_DC_AUTO_POLL_MS		2000
+#define YLP_DC_AUTO_SENT_POLL_MS	5000
 #define YLP_DC_GUARD_SC_ENABLE		0x300
 #define YLP_DC_GUARD_HSC_ENABLE		0x380
 
@@ -246,6 +256,52 @@ static const u8 ylp_dc_sc_sysfs_state[YLP_OEM_DC_STATE_SIZE] = {
 static const u8 ylp_dc_hsc_sysfs_state[YLP_OEM_DC_STATE_SIZE] = {
 	[0x0c] = 1, [0x10] = 1, [0x14] = 1, [0x1c] = 100,
 };
+
+/*
+ * Stock adsp_charge.ko charger_dts_glink_sync_work() sends config 2 (184 B)
+ * built by charge_probe() from the honor,charger_adsp DT node.  Values below
+ * match the shipped YLP-W00 overlay (fragment@147) plus the driver defaults
+ * for properties absent from the overlay.
+ */
+static const u8 ylp_charger_dts_config[184] = {
+	/* otg-type=1, otg-wls-type=0, is_usb_real_type=1, enable_shipmode=1 */
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+	/* retry_time_s=3, retry_cnt=15, ibat_th_min=1000 */
+	0x03, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
+	0xe8, 0x03, 0x00, 0x00,
+	/* q4_discharge_test_para (20 x s32) */
+	0x01, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00,
+	0xe8, 0x03, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
+	0x0c, 0xfe, 0xff, 0xff, 0x14, 0x00, 0x00, 0x00,
+	0xf4, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x37, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00,
+	0xe8, 0x03, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
+	0x0c, 0xfe, 0xff, 0xff, 0x14, 0x00, 0x00, 0x00,
+	0xf4, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00,
+	/* buck_mode_type defaults: 30, 500, 0, 500, 0, 500 */
+	0x1e, 0x00, 0x00, 0x00, 0xf4, 0x01, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0xf4, 0x01, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0xf4, 0x01, 0x00, 0x00,
+	/* term_exceed_eoc=350, term_exceed_time=1800,
+	 * force_stop_charge_time=5400, soft_min_termination_current=-600,
+	 * smart_recharge_support=1
+	 */
+	0x5e, 0x01, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00,
+	0x18, 0x15, 0x00, 0x00, 0xa8, 0xfd, 0xff, 0xff,
+	0x01, 0x00, 0x00, 0x00,
+	/* cv_status_time=10,50,100; dpdm_protect_gpio=0,0,0,0;
+	 * use_single_for_done=1
+	 */
+	0x0a, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00,
+	0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+};
+
+static_assert(sizeof(ylp_charger_dts_config) == 184);
 
 enum qcom_battmgr_variant {
 	QCOM_BATTMGR_SC8280XP,
@@ -619,8 +675,13 @@ struct qcom_battmgr {
 	u32 oem_config_offset;
 	bool oem_config_staged;
 	bool oem_dc_sync_enabled;
+	bool oem_dc_auto_enabled;
+	bool oem_dc_auto_sent;
 	int oem_dc_sync_rc;
 	u32 oem_dc_configs_sent;
+	int oem_dts_sync_rc;
+	u32 oem_dts_configs_sent;
+	struct delayed_work oem_dc_work;
 	int oem_thermal_sync_rc;
 	u32 oem_thermal_configs_sent;
 	bool oem_dc_guard_enabled;
@@ -630,6 +691,10 @@ struct qcom_battmgr {
 	int ylp_last_power_mw;
 	int ylp_last_current_ma;
 	unsigned int ylp_last_voltage_uv;
+	u32 ylp_cap_events;
+	u32 ylp_cap_last_percent;
+	u32 ylp_cap_last_counter;
+	bool ylp_cap_valid;
 	u32 oem_last_16_size;
 	u8 oem_last_16[YLP_OEM_PAYLOAD_SIZE];
 	u32 oem_last_42_size;
@@ -2489,10 +2554,13 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 						    struct qcom_battmgr,
 						    thermal_work);
 	unsigned int temp, voltage_uv = 0;
-	int ret, ret_v, ret_c, target, max, ext_target;
+	unsigned int cap_percent = 0, cap_counter = 0;
+	int ret, ret_v, ret_c, ret_cap = 0, ret_cnt = 0;
+	int target, max, ext_target;
 	int current_ma = 0;
 	u32 power_mw = 0;
 	bool ext_dc_off = false;
+	bool cap_changed = false;
 
 	if (!battmgr->service_up || !battmgr->ylp_guard_enabled ||
 	    !battmgr->cooling_dev)
@@ -2513,7 +2581,44 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 					      BATT_CURR_NOW, 0);
 	if (!ret_c)
 		current_ma = battmgr->status.current_now;
+	if (ylp_capacity_poll) {
+		ret_cap = qcom_battmgr_request_property(battmgr,
+							BATTMGR_BAT_PROPERTY_GET,
+							BATT_CAPACITY, 0);
+		if (!ret_cap)
+			cap_percent = battmgr->status.percent;
+		ret_cnt = qcom_battmgr_request_property(battmgr,
+							BATTMGR_BAT_PROPERTY_GET,
+							BATT_CHG_COUNTER, 0);
+		if (!ret_cnt)
+			cap_counter = battmgr->info.charge_count;
+	}
 	mutex_unlock(&battmgr->lock);
+	if (ylp_capacity_poll && !ret_cap && cap_percent <= 100) {
+		u32 last_percent = READ_ONCE(battmgr->ylp_cap_last_percent);
+
+		if (!battmgr->ylp_cap_valid) {
+			battmgr->ylp_cap_valid = true;
+			WRITE_ONCE(battmgr->ylp_cap_last_percent, cap_percent);
+			WRITE_ONCE(battmgr->ylp_cap_last_counter,
+				   ret_cnt ? 0 : cap_counter);
+		} else if (last_percent != cap_percent) {
+			WRITE_ONCE(battmgr->ylp_cap_last_percent, cap_percent);
+			WRITE_ONCE(battmgr->ylp_cap_last_counter,
+				   ret_cnt ? 0 : cap_counter);
+			cap_changed = true;
+		}
+	}
+	if (cap_changed) {
+		WRITE_ONCE(battmgr->ylp_cap_events,
+			   READ_ONCE(battmgr->ylp_cap_events) + 1);
+		atomic64_inc(&battmgr->changed_bat);
+		dev_info(battmgr->dev,
+			 "YLP capacity refreshed: %u%% counter=%u, notify battery\n",
+			 READ_ONCE(battmgr->ylp_cap_last_percent),
+			 READ_ONCE(battmgr->ylp_cap_last_counter));
+		power_supply_changed(battmgr->bat_psy);
+	}
 	if (ret) {
 		qcom_battmgr_ylp_dc_guard_update(battmgr, 0, false, false);
 		dev_warn_ratelimited(battmgr->dev,
@@ -2935,7 +3040,8 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		"notify_total=%lld notify_bat=%lld notify_usb=%lld notify_wls=%lld notify_unknown=%lld last_notify_id=%u last_notify_age_ms=%llu\n"
 		"ps_changed_bat=%lld ps_changed_usb=%lld ps_changed_wls=%lld\n"
 		"power_mw=%d max_power_mw=%u power_guard_off=%u last_current_ma=%d last_voltage_uv=%u\n"
-		"ext_state=%d ext_dc_off=%u charger_temp=%d usb_port_temp=%d hot_pock_temp=%d wireless_temp=%d\n",
+		"ext_state=%d ext_dc_off=%u charger_temp=%d usb_port_temp=%d hot_pock_temp=%d wireless_temp=%d\n"
+		"ylp_cap_poll=%u cap_events=%u cap_percent=%u cap_charge_counter=%u\n",
 		atomic64_read(&battmgr->req_total),
 		atomic64_read(&battmgr->req_send_err),
 		atomic64_read(&battmgr->req_timeout),
@@ -2977,7 +3083,11 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_CHARGER]),
 		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_USB_PORT]),
 		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_HOT_POCK]),
-		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_WIRELESS]));
+		READ_ONCE(battmgr->ylp_tz_temp[YLP_TZ_WIRELESS]),
+		ylp_capacity_poll,
+		READ_ONCE(battmgr->ylp_cap_events),
+		READ_ONCE(battmgr->ylp_cap_last_percent),
+		READ_ONCE(battmgr->ylp_cap_last_counter));
 }
 static DEVICE_ATTR_RO(ylp_batt_diag);
 
@@ -3509,6 +3619,8 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 	battmgr->oem_sync_done = 0;
 	battmgr->oem_sync_failed_prop = 0;
 	battmgr->oem_sync_rc = do_sync ? -EINPROGRESS : 0;
+	battmgr->oem_dts_sync_rc = do_sync ? -EINPROGRESS : 0;
+	battmgr->oem_dts_configs_sent = 0;
 	battmgr->oem_module_up_rc = do_sync ? -EINPROGRESS : 0;
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 
@@ -3523,12 +3635,30 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 	if (ret || !do_sync) {
 		if (do_sync) {
 			battmgr->oem_sync_rc = -ECANCELED;
+			battmgr->oem_dts_sync_rc = -ECANCELED;
 			battmgr->oem_module_up_rc = -ECANCELED;
 		}
 		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 		return;
 	}
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	ret = qcom_battmgr_oem_update_config(battmgr, session, 2,
+					     ylp_charger_dts_config,
+					     sizeof(ylp_charger_dts_config));
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_up) {
+		battmgr->oem_dts_sync_rc = ret;
+		if (!ret)
+			battmgr->oem_dts_configs_sent++;
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	if (ret)
+		dev_warn(battmgr->dev,
+			 "YLP SoCCP charger DTS config 2 sync failed: %d\n", ret);
+	else
+		dev_info(battmgr->dev,
+			 "YLP SoCCP charger DTS config 2 sent (184 bytes)\n");
 
 	if (battmgr->ylp_guard_enabled && battmgr->oem_dc_guard_enabled) {
 		temp_rc = qcom_battmgr_ylp_read_batt_temp(battmgr, &batt_temp);
@@ -3663,6 +3793,111 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 }
 
+static void qcom_battmgr_oem_dc_work(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr,
+						    oem_dc_work);
+	unsigned long flags;
+	unsigned int online = 0, adap_type = 0;
+	bool ready, sent;
+	u32 session;
+	int ret_online, ret_type, rc12, rc13, dc_rc;
+	unsigned long delay;
+
+	if (!battmgr->service_up || !battmgr->oem_enabled ||
+	    !battmgr->oem_dc_auto_enabled)
+		return;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	ready = battmgr->oem_up && !battmgr->oem_faulted &&
+		battmgr->oem_attempted && battmgr->oem_sync_rc == 0 &&
+		battmgr->oem_module_up_rc == 0;
+	sent = battmgr->oem_dc_auto_sent;
+	delay = sent ? YLP_DC_AUTO_SENT_POLL_MS : YLP_DC_AUTO_POLL_MS;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	if (!ready)
+		goto reschedule;
+
+	mutex_lock(&battmgr->lock);
+	ret_online = qcom_battmgr_request_property(battmgr,
+						   BATTMGR_USB_PROPERTY_GET,
+						   USB_ONLINE, 0);
+	if (!ret_online)
+		online = battmgr->usb.online;
+	ret_type = qcom_battmgr_request_property(battmgr,
+						 BATTMGR_USB_PROPERTY_GET,
+						 USB_ADAP_TYPE, 0);
+	if (!ret_type)
+		adap_type = battmgr->usb.usb_type;
+	mutex_unlock(&battmgr->lock);
+
+	if (ret_online || ret_type)
+		goto reschedule;
+	if (!online) {
+		if (sent) {
+			spin_lock_irqsave(&battmgr->oem_lock, flags);
+			battmgr->oem_dc_auto_sent = false;
+			spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+			dev_info(battmgr->dev,
+				 "YLP SoCCP DC auto sync reset on USB detach\n");
+		}
+		goto reschedule;
+	}
+	if (sent)
+		goto reschedule;
+
+	if (adap_type != POWER_SUPPLY_USB_TYPE_DCP)
+		goto reschedule;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (!battmgr->oem_up || battmgr->oem_faulted ||
+	    battmgr->oem_dc_guard_off ||
+	    READ_ONCE(battmgr->ylp_power_guard_off) ||
+	    READ_ONCE(battmgr->ylp_ext_dc_off)) {
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		goto reschedule;
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	session = pmic_glink_session(battmgr->oem_client);
+	rc12 = qcom_battmgr_oem_update_config(battmgr, session, 12,
+					      ylp_dc_sc_sysfs_state,
+					      sizeof(ylp_dc_sc_sysfs_state));
+	rc13 = qcom_battmgr_oem_update_config(battmgr, session, 13,
+					      ylp_dc_hsc_sysfs_state,
+					      sizeof(ylp_dc_hsc_sysfs_state));
+	dc_rc = rc12 ? rc12 : rc13;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_up) {
+		battmgr->oem_dc_sync_rc = dc_rc;
+		if (!rc12)
+			battmgr->oem_dc_configs_sent++;
+		if (!rc13)
+			battmgr->oem_dc_configs_sent++;
+		if (!dc_rc && !battmgr->oem_dc_guard_off)
+			battmgr->oem_dc_auto_sent = true;
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	if (dc_rc) {
+		dev_warn(battmgr->dev,
+			 "YLP SoCCP DC auto sync failed: %d (12=%d 13=%d, usb_type=%u)\n",
+			 dc_rc, rc12, rc13, adap_type);
+	} else {
+		delay = YLP_DC_AUTO_SENT_POLL_MS;
+		dev_info(battmgr->dev,
+			 "YLP SoCCP DC auto sync sent config 12/13 after DCP detection (usb_type=%u)\n",
+			 adap_type);
+	}
+
+reschedule:
+	if (battmgr->oem_enabled && battmgr->oem_dc_auto_enabled)
+		mod_delayed_work(system_freezable_wq, &battmgr->oem_dc_work,
+				 msecs_to_jiffies(delay));
+}
+
 static void qcom_battmgr_oem_stop(void *data)
 {
 	struct qcom_battmgr *battmgr = data;
@@ -3672,6 +3907,7 @@ static void qcom_battmgr_oem_stop(void *data)
 	battmgr->oem_enabled = false;
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 	cancel_delayed_work_sync(&battmgr->oem_announce);
+	cancel_delayed_work_sync(&battmgr->oem_dc_work);
 }
 
 static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
@@ -3694,6 +3930,9 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		battmgr->oem_event_count = 0;
 		battmgr->oem_dc_sync_rc = 0;
 		battmgr->oem_dc_configs_sent = 0;
+		battmgr->oem_dc_auto_sent = false;
+		battmgr->oem_dts_sync_rc = 0;
+		battmgr->oem_dts_configs_sent = 0;
 		battmgr->oem_thermal_sync_rc = 0;
 		battmgr->oem_thermal_configs_sent = 0;
 		battmgr->oem_notify_raw_count = 0;
@@ -3742,9 +3981,10 @@ static ssize_t soccp_events_show(struct device *dev,
 	u32 thermal_sent, notify_raw, notify_bad;
 	u32 notify_last_type, notify_last_len;
 	bool up, attempted, faulted, dc_enabled, config_staged;
-	bool dc_guard_enabled, dc_guard_off;
+	bool dc_guard_enabled, dc_guard_off, auto_enabled, auto_sent;
 	int ap_rc, sync_rc, module_up_rc, dc_sync_rc, dc_guard_temp;
-	int thermal_sync_rc;
+	int thermal_sync_rc, dts_sync_rc;
+	u32 dts_sent;
 	ssize_t n;
 	u64 i;
 	u32 slot;
@@ -3770,8 +4010,12 @@ static ssize_t soccp_events_show(struct device *dev,
 	sync_rc = battmgr->oem_sync_rc;
 	module_up_rc = battmgr->oem_module_up_rc;
 	dc_enabled = battmgr->oem_dc_sync_enabled;
+	auto_enabled = battmgr->oem_dc_auto_enabled;
+	auto_sent = battmgr->oem_dc_auto_sent;
 	dc_sync_rc = battmgr->oem_dc_sync_rc;
 	dc_sent = battmgr->oem_dc_configs_sent;
+	dts_sync_rc = battmgr->oem_dts_sync_rc;
+	dts_sent = battmgr->oem_dts_configs_sent;
 	dc_guard_enabled = battmgr->oem_dc_guard_enabled;
 	dc_guard_off = battmgr->oem_dc_guard_off;
 	dc_guard_temp = battmgr->oem_dc_guard_temp;
@@ -3798,9 +4042,13 @@ static ssize_t soccp_events_show(struct device *dev,
 			   sync_done, ARRAY_SIZE(ylp_charge_sync_items),
 			   failed_prop, sync_rc, module_up_rc);
 	n += sysfs_emit_at(buf, n,
-			   "dc_sync_enabled=%u dc_configs_sent=%u dc_sync_rc=%d staged=%u id=%u size=%u\n",
-			   dc_enabled, dc_sent, dc_sync_rc, config_staged,
-			   config_id, config_size);
+			   "dc_sync_enabled=%u dc_configs_sent=%u dc_sync_rc=%d dc_auto=%u dc_auto_sent=%u\n",
+			   dc_enabled, dc_sent, dc_sync_rc, auto_enabled,
+			   auto_sent);
+	n += sysfs_emit_at(buf, n,
+			   "dts_sync_rc=%d dts_configs_sent=%u staged=%u id=%u size=%u\n",
+			   dts_sync_rc, dts_sent, config_staged, config_id,
+			   config_size);
 	n += sysfs_emit_at(buf, n,
 			   "dc_guard_enabled=%u dc_guard_off=%u dc_guard_temp=%d\n",
 			   dc_guard_enabled, dc_guard_off, dc_guard_temp);
@@ -4380,8 +4628,16 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 				  qcom_battmgr_oem_announce);
 		battmgr->oem_sync_enabled = ylp_soccp_charge_sync;
 		battmgr->oem_dc_sync_enabled = ylp_soccp_dc_sync;
+		battmgr->oem_dc_auto_enabled = ylp_soccp_dc_auto;
 		battmgr->oem_dc_guard_enabled = ylp_soccp_dc_guard;
 		battmgr->oem_enabled = ylp_soccp_link_up;
+		if (ylp_soccp_dc_auto) {
+			ret = devm_delayed_work_autocancel(dev,
+							   &battmgr->oem_dc_work,
+							   qcom_battmgr_oem_dc_work);
+			if (ret)
+				return ret;
+		}
 		battmgr->oem_client = devm_pmic_glink_client_alloc(dev,
 						YLP_OEM_OWNER,
 						qcom_battmgr_oem_receive,
@@ -4404,6 +4660,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			if (ret)
 				return ret;
 			pmic_glink_client_register(battmgr->oem_client);
+			if (ylp_soccp_dc_auto)
+				mod_delayed_work(system_freezable_wq,
+						 &battmgr->oem_dc_work,
+						 msecs_to_jiffies(YLP_DC_AUTO_POLL_MS));
 		}
 	}
 
