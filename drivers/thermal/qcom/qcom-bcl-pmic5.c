@@ -1011,9 +1011,6 @@ static int bcl_probe(struct platform_device *pdev)
 		{ "qcom,bcl_vbat_clr_l0", 0x65 },
 		{ "qcom,bcl_comp_vcmp_ctl", 0x44 },
 	};
-	static const u32 ibat_scale_table[] = { 10, 20, 25 };
-	const char *cell_name;
-	struct nvmem_cell *cell;
 	void *buf;
 	size_t len;
 	unsigned int raw;
@@ -1068,44 +1065,13 @@ static int bcl_probe(struct platform_device *pdev)
 	else
 		chip->monitor_mode = 0;
 
+	/*
+	 * The board bcl_adc_calibration nvmem cell is the 16-bit PMIC7 ADC
+	 * calibration consumed below, not the 1-byte IBAT scale selector.
+	 * Platform firmware does not provide a separate scale selector, so
+	 * keep the default factor instead of rejecting calibration data.
+	 */
 	chip->ibat_scale = 10;
-	if (!of_property_read_string(node, "nvmem-cell-names", &cell_name)) {
-		cell = nvmem_cell_get(dev, cell_name);
-		if (IS_ERR(cell)) {
-			ret = PTR_ERR(cell);
-			if (ret == -EPROBE_DEFER)
-				return ret;
-			return dev_err_probe(dev, ret,
-					     "failed to get nvmem cell %s\n",
-					     cell_name);
-		}
-
-		buf = nvmem_cell_read(cell, &len);
-		nvmem_cell_put(cell);
-		if (IS_ERR(buf))
-			return dev_err_probe(dev, PTR_ERR(buf),
-					     "failed to read nvmem cell %s\n",
-					     cell_name);
-
-		if (!len || len > sizeof(value)) {
-			kfree(buf);
-			dev_err(dev, "nvmem cell length out of range %zu\n",
-				len);
-			return -EINVAL;
-		}
-
-		value = 0;
-		memcpy(&value, buf, len);
-		kfree(buf);
-
-		if (value >= ARRAY_SIZE(ibat_scale_table)) {
-			dev_err(dev, "invalid BCL ibat scaling factor %u\n",
-				value);
-			return -EINVAL;
-		}
-
-		chip->ibat_scale = ibat_scale_table[value];
-	}
 
 	for (i = 0; i < ARRAY_SIZE(defaults); i++) {
 		if (of_property_read_u32(node, defaults[i].name, &value))

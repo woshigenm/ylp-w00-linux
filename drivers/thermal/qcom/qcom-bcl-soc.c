@@ -51,9 +51,10 @@ static int bcl_soc_read_soc(struct bcl_soc_peripheral *perph, int *temp)
 
 	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &val);
 	if (ret) {
-		dev_err_ratelimited(perph->dev,
-				    "bcl_read_soc battery percentage read error: %d\n",
-				    ret);
+		if (ret != -EAGAIN && ret != -EPROBE_DEFER)
+			dev_err_ratelimited(perph->dev,
+					    "bcl_read_soc battery percentage read error: %d\n",
+					    ret);
 		if (low_battery) {
 			dev_warn(perph->dev, "booting with low battery\n");
 			*temp = 100;

@@ -1244,6 +1244,16 @@
 };
 
 &ufs_mem_hc {
+	/*
+	 * YLP-W00 s2idle regression: the MCQ register bank is not retained
+	 * across system suspend and comes back with unusable queue state.
+	 * Keep this board on the validated legacy SDB path until the MCQ
+	 * hardware reset sequence is fixed and verified.
+	 */
+	reg = <0x0 0x01d84000 0x0 0x3000>;
+	/delete-property/ reg-names;
+	/delete-property/ msi-parent;
+
 	reset-gpios = <&tlmm 217 GPIO_ACTIVE_LOW>;
 
 	vcc-supply = <&vreg_l17b_2p5>;
