@@ -1012,7 +1012,7 @@ static const struct drm_driver msm_driver = {
 };
 
 static const struct drm_driver msm_ylp_driver = {
-	.driver_features    = DRIVER_FEATURES_GPU | DRIVER_FEATURES_KMS,
+	.driver_features    = DRIVER_FEATURES_KMS,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
 	.dumb_create        = msm_gem_dumb_create,
@@ -1214,10 +1214,10 @@ static int msm_drm_bind(struct device *dev)
 
 	if (!priv->kms_init)
 		drv = &msm_gpu_driver;
-	else if (msm_separate_gpu_kms_components())
-		drv = &msm_kms_driver;
 	else if (of_machine_is_compatible("honor,ylp-w00"))
 		drv = &msm_ylp_driver;
+	else if (msm_separate_gpu_kms_components())
+		drv = &msm_kms_driver;
 	else
 		drv = &msm_driver;
 
