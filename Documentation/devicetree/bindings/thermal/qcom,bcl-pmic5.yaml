@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/qcom,bcl-pmic5.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm PMIC BCL v5 battery current/voltage comparator
+
+maintainers:
+  - YLP-W00 Porting <ylp-w00@localhost>
+
+description:
+  The PMIC BCL v5 block monitors battery voltage and current thresholds and
+  reports level interrupts.  It is represented as a thermal sensor with one
+  cell selecting the sensor id (vbat, ibat, or bcl level).
+
+properties:
+  compatible:
+    enum:
+      - qcom,bcl-v5
+      - qcom,pmh0101-bcl-v5
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 3
+
+  interrupt-names:
+    items:
+      - const: bcl-lvl0
+      - const: bcl-lvl1
+      - const: bcl-lvl2
+
+  "#thermal-sensor-cells":
+    const: 1
+
+  nvmem-cells:
+    maxItems: 1
+    description: BCL ADC calibration cell.
+
+  nvmem-cell-names:
+    const: bcl_adc_calibration
+
+  bcl_chip:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    description: BCL chip instance identifier.
+
+  bcl_threshold_register_count:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    description: Number of threshold registers exposed through BCL_CHIP.
+
+  bcl_threshold_register:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 5
+    description: Register offsets of the threshold values.
+
+  qcom,pmic7-threshold:
+    type: boolean
+    description: Use PMIC7 threshold encoding for BCL comparators.
+
+  qcom,bcl-mon-vbat-only:
+    type: boolean
+    description: Monitor only the VBAT comparator.
+
+  qcom,bcl-mon-ibat-only:
+    type: boolean
+    description: Monitor only the IBAT comparator.
+
+  qcom,ibat-use-qg-adc-5a:
+    type: boolean
+    description: IBAT ADC uses the QG ADC 5A conversion scale.
+
+  qcom,bcl_comp_vcmp_ctl:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Comparator control register default value.
+
+  qcom,bcl_vbat_thr_l1:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default VBAT level 1 threshold register value.
+
+  qcom,bcl_vbat_deb_l0:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default VBAT level 0 debounce register value.
+
+  qcom,bcl_vbat_deb_l2:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default VBAT level 2 debounce register value.
+
+  qcom,bcl_vbat_deb_bf:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default VBAT debounce register value.
+
+  qcom,bcl_ibat_deb_bf:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default IBAT debounce register value.
+
+  qcom,bcl_ibat_high:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default IBAT high threshold register value.
+
+  qcom,bcl_ibat_too_high_rev4:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default IBAT too-high threshold for revision 4.
+
+  qcom,bcl_vbat_charger_adc:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default VBAT charger ADC register value.
+
+  qcom,bcl_vbat_clr_l0:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Default VBAT level 0 clear register value.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-names
+  - "#thermal-sensor-cells"
+  - bcl_chip
+  - bcl_threshold_register_count
+  - bcl_threshold_register
+
+additionalProperties: false

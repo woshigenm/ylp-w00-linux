@@ -159,6 +159,8 @@ struct adc5_device_data {
  *	that is an average of multiple measurements.
  * @scale_fn_type: Represents the scaling function to convert voltage
  *	physical units desired by the client for the channel.
+ * @ratio_max: full-scale code of the ADC used by the 100k pull-up
+ *	thermistor scaling (and ADC_TM threshold conversion).
  */
 struct adc5_channel_common_prop {
 	unsigned int channel;
@@ -170,18 +172,21 @@ struct adc5_channel_common_prop {
 	unsigned int hw_settle_time_us;
 	unsigned int avg_samples;
 	enum vadc_scale_fn_type scale_fn_type;
+	u32 ratio_max;
 };
 
 /**
  * struct tm5_aux_dev_wrapper - wrapper structure around TM auxiliary device
  * @aux_dev: TM auxiliary device structure.
  * @dev_data: Top-level ADC device data.
+ * @data: ADC device configuration data.
  * @tm_props: Array of common ADC channel properties for TM channels.
  * @n_tm_channels: number of TM channels.
  */
 struct tm5_aux_dev_wrapper {
 	struct auxiliary_device aux_dev;
 	struct adc5_device_data *dev_data;
+	const struct adc5_data *data;
 	struct adc5_channel_common_prop *tm_props;
 	unsigned int n_tm_channels;
 };

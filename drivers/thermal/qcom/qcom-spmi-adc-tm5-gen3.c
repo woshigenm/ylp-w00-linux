@@ -50,12 +50,14 @@ struct adc_tm5_gen3_channel_props {
 /**
  * struct adc_tm5_gen3_chip - ADC Thermal Monitoring device structure
  * @dev_data: Top-level ADC device data.
+ * @data: ADC device configuration data.
  * @chan_props: Array of ADC_TM channel structures.
  * @dev: SPMI ADC5 Gen3 device.
  * @nchannels: number of TM channels allocated
  */
 struct adc_tm5_gen3_chip {
 	struct adc5_device_data *dev_data;
+	const struct adc5_data *data;
 	struct adc_tm5_gen3_channel_props *chan_props;
 	struct device *dev;
 	unsigned int nchannels;
@@ -252,7 +254,14 @@ static int adc_tm5_gen3_configure(struct adc_tm5_gen3_channel_props *prop,
 	/* High temperature corresponds to low voltage threshold */
 	prop->low_thr_en = (high_temp != INT_MAX);
 	if (prop->low_thr_en) {
-		adc_code = qcom_adc_tm5_gen2_temp_res_scale(high_temp);
+		ret = qcom_adc_tm5_gen3_temp_to_code(high_temp,
+						prop->common_props.ratio_max,
+						prop->common_props.scale_fn_type,
+						adc_tm5->data,
+						prop->common_props.prescale,
+						&adc_code);
+		if (ret)
+			return ret;
 		put_unaligned_le16(adc_code, &buf[8]);
 		buf[7] |= ADC5_GEN3_LOW_THR_INT_EN;
 	}
@@ -260,7 +269,14 @@ static int adc_tm5_gen3_configure(struct adc_tm5_gen3_channel_props *prop,
 	/* Low temperature corresponds to high voltage threshold */
 	prop->high_thr_en = (low_temp != -INT_MAX);
 	if (prop->high_thr_en) {
-		adc_code = qcom_adc_tm5_gen2_temp_res_scale(low_temp);
+		ret = qcom_adc_tm5_gen3_temp_to_code(low_temp,
+						prop->common_props.ratio_max,
+						prop->common_props.scale_fn_type,
+						adc_tm5->data,
+						prop->common_props.prescale,
+						&adc_code);
+		if (ret)
+			return ret;
 		put_unaligned_le16(adc_code, &buf[10]);
 		buf[7] |= ADC5_GEN3_HIGH_THR_INT_EN;
 	}
@@ -355,6 +371,7 @@ static int adc_tm5_probe(struct auxiliary_device *aux_dev,
 
 	adc_tm5->dev = dev;
 	adc_tm5->dev_data = aux_dev_wrapper->dev_data;
+	adc_tm5->data = aux_dev_wrapper->data;
 	adc_tm5->nchannels = aux_dev_wrapper->n_tm_channels;
 	adc_tm5->chan_props = devm_kzalloc_objs(dev, *adc_tm5->chan_props,
 						aux_dev_wrapper->n_tm_channels);

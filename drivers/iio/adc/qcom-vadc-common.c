@@ -934,6 +934,61 @@ u16 qcom_adc_tm5_gen2_temp_res_scale(int temp)
 }
 EXPORT_SYMBOL(qcom_adc_tm5_gen2_temp_res_scale);
 
+/*
+ * Convert an ADC_TM temperature threshold into the raw ADC code stored in
+ * the TM threshold registers.  Gen3 uses ratio_max = 0x4000, Gen4 uses
+ * 0xffff, and the curve is selected from the channel scale function
+ * (standard 100k PM7, Honor 0x1c 100k, or Gen4 die-temp-lite 0x1e).
+ */
+int qcom_adc_tm5_gen3_temp_to_code(int temp, u32 ratio_max,
+				   enum vadc_scale_fn_type scale_fn_type,
+				   const struct adc5_data *data,
+				   unsigned int prescale_ratio,
+				   u16 *adc_code)
+{
+	const struct vadc_map_pt *map;
+	u32 map_size;
+	s64 resistance;
+	s32 voltage;
+
+	if (!adc_code)
+		return -EINVAL;
+
+	switch (scale_fn_type) {
+	case SCALE_HW_CALIB_THERM_100K_PULLUP:
+	case SCALE_HW_CALIB_THERM_100K_PU_PM7:
+		map = adcmap7_100k;
+		map_size = ARRAY_SIZE(adcmap7_100k);
+		break;
+	case SCALE_HW_CALIB_THERM_100K_HONOR:
+		map = adcmap7_100k_honor;
+		map_size = ARRAY_SIZE(adcmap7_100k_honor);
+		break;
+	case SCALE_HW_CALIB_DIE_TEMP_LITE:
+		if (!data || prescale_ratio >= ARRAY_SIZE(adc5_prescale_ratios))
+			return -EINVAL;
+		voltage = qcom_vadc_map_temp_voltage(adcmap_gen3_die_temp_lite,
+					ARRAY_SIZE(adcmap_gen3_die_temp_lite),
+					temp);
+		*adc_code = qcom_vadc_scale_voltage_code(voltage,
+					&adc5_prescale_ratios[prescale_ratio],
+					data->full_scale_code_volt, 1);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+
+	if (!ratio_max)
+		ratio_max = RATIO_MAX_ADC7;
+
+	resistance = qcom_vadc_map_temp_voltage(map, map_size, temp);
+	*adc_code = div64_s64(resistance * ratio_max,
+			      resistance + R_PU_100K);
+
+	return 0;
+}
+EXPORT_SYMBOL(qcom_adc_tm5_gen3_temp_to_code);
+
 int qcom_adc5_hw_scale(enum vadc_scale_fn_type scaletype,
 		    unsigned int prescale_ratio,
 		    const struct adc5_data *data,

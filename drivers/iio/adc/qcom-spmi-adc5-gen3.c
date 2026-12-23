@@ -40,7 +40,6 @@ struct adc5_chip;
 struct adc5_channel_prop {
 	struct adc5_channel_common_prop common_props;
 	int adc_tm;
-	bool custom_scale_fn;
 	struct adc5_chip *chip;
 };
 
@@ -493,9 +492,11 @@ static int adc5_gen3_get_fw_channel_data(struct adc5_chip *adc,
 
 	prop->common_props.channel = chan;
 	prop->common_props.sid = sid;
+	prop->common_props.ratio_max = data->ratio_max;
 
-	if (!adc->data->adc_chans[chan].info_mask)
+	if (!data->adc_chans[chan].info_mask)
 		return dev_err_probe(dev, -EINVAL, "Channel %#x not supported\n", chan);
+	prop->common_props.scale_fn_type = data->adc_chans[chan].scale_fn_type;
 
 	channel_name = name;
 	fwnode_property_read_string(fwnode, "label", &channel_name);
@@ -547,7 +548,6 @@ static int adc5_gen3_get_fw_channel_data(struct adc5_chip *adc,
 		case 0x1c:
 			prop->common_props.scale_fn_type =
 				SCALE_HW_CALIB_THERM_100K_HONOR;
-			prop->custom_scale_fn = true;
 			break;
 		default:
 			return dev_err_probe(dev, -EINVAL,
@@ -646,9 +646,6 @@ static int adc5_get_fw_data(struct adc5_chip *adc)
 
 		chan_props->chip = adc;
 		adc_chan = &adc->data->adc_chans[chan_props->common_props.channel];
-		if (!chan_props->custom_scale_fn)
-			chan_props->common_props.scale_fn_type =
-				adc_chan->scale_fn_type;
 
 		iio_chan->channel = ADC5_GEN3_V_CHAN(chan_props->common_props);
 		iio_chan->info_mask_separate = adc_chan->info_mask;
@@ -696,6 +693,7 @@ static int adc5_gen3_add_aux_tm_device(struct adc5_chip *adc, int id)
 		return -ENOMEM;
 
 	aux_device->dev_data = &adc->dev_data;
+	aux_device->data = adc->data;
 
 	for (i = 0; i < adc->nchannels; i++) {
 		if (!adc->chan_props[i].adc_tm)

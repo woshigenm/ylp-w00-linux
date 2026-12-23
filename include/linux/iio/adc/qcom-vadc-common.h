@@ -168,6 +168,12 @@ u16 qcom_adc_tm5_temp_volt_scale(unsigned int prescale_ratio,
 
 u16 qcom_adc_tm5_gen2_temp_res_scale(int temp);
 
+int qcom_adc_tm5_gen3_temp_to_code(int temp, u32 ratio_max,
+				   enum vadc_scale_fn_type scale_fn_type,
+				   const struct adc5_data *data,
+				   unsigned int prescale_ratio,
+				   u16 *adc_code);
+
 int qcom_adc5_prescaling_from_dt(u32 num, u32 den);
 
 int qcom_adc5_hw_settle_time_from_dt(u32 value, const unsigned int *hw_settle);

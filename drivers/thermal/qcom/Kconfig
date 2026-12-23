@@ -45,6 +45,26 @@ config QCOM_SPMI_ADC_TM5_GEN3
 	  Thermal client sets threshold temperature for both warm and cool and
 	  gets updated when a threshold is reached.
 
+config QCOM_BCL_PMIC5
+	tristate "Qualcomm PMIC BCL v5 battery comparator"
+	depends on OF && SPMI && NVMEM
+	select REGMAP_SPMI
+	help
+	  This enables support for the Qualcomm PMIC BCL (Battery Current Limit)
+	  v5 comparator block found on pmh0101 and pmih010x PMICs.  It exposes
+	  vbat, ibat and level comparator data through the thermal framework and
+	  keeps the PMIC comparator threshold registers in sync with the thermal
+	  trip points.
+
+config QCOM_BCL_SOC
+	tristate "Qualcomm BCL SoC low-battery thermal zone"
+	depends on OF && THERMAL && POWER_SUPPLY
+	help
+	  This enables the Qualcomm BCL SoC driver which exposes 100 - battery
+	  capacity through the "socd" thermal zone.  It updates the zone when the
+	  battery power supply reports capacity changes and reacts to battery
+	  registration notifications.
+
 config QCOM_SPMI_TEMP_ALARM
 	tristate "Qualcomm SPMI PMIC Temperature Alarm"
 	depends on OF && SPMI && IIO

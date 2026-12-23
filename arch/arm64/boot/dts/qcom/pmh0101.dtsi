@@ -30,7 +30,7 @@
 };
 
 &spmi_bus0 {
-	pmic@1 {
+	pmh0101: pmic@1 {
 		compatible = "qcom,pmh0101", "qcom,spmi-pmic";
 		reg = <0x1 SPMI_USID>;
 		#address-cells = <1>;
