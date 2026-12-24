@@ -1300,6 +1300,7 @@
 &usb_hsphy {
 	vdd-supply = <&vreg_l4f_0p8>;
 	vdda12-supply = <&vreg_l1d_1p2>;
+	vdd-refgen-supply = <&vreg_l3i_0p8>;
 
 	phys = <&pmih0108_e1_eusb2_repeater>;
 
