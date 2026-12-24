@@ -3237,3 +3237,5 @@
 		};
 	};
 };
+
+#include "kaanapali-ylp-w00-camera.dtsi"

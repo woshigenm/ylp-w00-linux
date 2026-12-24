@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * YLP-W00 cameras: rear OV13B10 (CCI0 master 1, CSIPHY1) and front
+ * OV08X40 (I2C8, CSIPHY4).  The macro sensor is not enabled yet.
+ */
+
+#include <dt-bindings/media/video-interfaces.h>
+
+&apps_rsc {
+	regulators-0 {
+		vreg_l16b_2p9: ldo16 {
+			regulator-name = "vreg_l16b_2p9";
+			regulator-min-microvolt = <2944000>;
+			regulator-max-microvolt = <2944000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_AUTO>;
+		};
+
+		vreg_ls1b: ls1 {
+			regulator-name = "vreg_ls1b";
+			regulator-always-on;
+		};
+
+		vreg_ls2b: ls2 {
+			regulator-name = "vreg_ls2b";
+			regulator-always-on;
+		};
+	};
+};
+
+&vreg_l6b_1p8 {
+	regulator-min-microvolt = <2856000>;
+	regulator-max-microvolt = <2856000>;
+};
+
+&vreg_l7b_1p8 {
+	regulator-min-microvolt = <2824000>;
+	regulator-max-microvolt = <2824000>;
+};
+
+&vreg_l8b_1p8 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+&vreg_l9b_2p9 {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+/ {
+	cam_main_dvdd: regulator-cam-main-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_main_dvdd";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpios = <&pmh0110_d_e0_gpios 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&cam_main_dvdd_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&pmh0110_d_e0_gpios {
+	cam_main_dvdd_default: cam-main-dvdd-default-state {
+		pins = "gpio7";
+		function = "normal";
+		power-source = <2>;
+		output-enable;
+		input-disable;
+		qcom,drive-strength = <2>;
+	};
+};
+
+&pmk8850_gpios {
+	cam_main_mclk_default: cam-main-mclk-default-state {
+		pins = "gpio1";
+		function = "func2";
+		output-enable;
+		power-source = <0>;
+	};
+
+	cam_macro_mclk_default: cam-macro-mclk-default-state {
+		pins = "gpio2";
+		function = "func2";
+		output-enable;
+		power-source = <0>;
+	};
+};
+
+&tlmm {
+	cam_front_mclk_default: cam-front-mclk-default-state {
+		pins = "gpio93";
+		function = "cam_asc_mclk4";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_cci0_i2c1_default: cam-cci0-i2c1-default-state {
+		scl-pins {
+			pins = "gpio112";
+			function = "cci_i2c_scl";
+			drive-strength = <2>;
+			bias-pull-up = <2200>;
+		};
+
+		sda-pins {
+			pins = "gpio111";
+			function = "cci_i2c_sda";
+			drive-strength = <2>;
+			bias-pull-up = <2200>;
+		};
+	};
+};
+
+&qup_i2c8_data_clk {
+	bias-pull-up = <2200>;
+};
+
+&camss {
+	status = "okay";
+};
+
+&camss_csiphy1_in_port {
+	camss_csiphy1_in_ep: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&csiphy1_out_ep>;
+	};
+};
+
+&camss_csiphy4_in_port {
+	camss_csiphy4_in_ep: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&csiphy4_out_ep>;
+	};
+};
+
+&csiphy1 {
+	vdda-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-1p2-supply = <&vreg_l1d_1p2>;
+	status = "okay";
+};
+
+&csiphy1_in_port {
+	csiphy1_in_ep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+		clock-lanes = <0>;
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&cam_main_ep>;
+	};
+};
+
+&csiphy1_out_port {
+	csiphy1_out_ep: endpoint {
+		remote-endpoint = <&camss_csiphy1_in_ep>;
+	};
+};
+
+&csiphy4 {
+	vdda-0p9-supply = <&vreg_l3d_0p8>;
+	vdda-1p2-supply = <&vreg_l1d_1p2>;
+	status = "okay";
+};
+
+&csiphy4_in_port {
+	csiphy4_in_ep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+		clock-lanes = <0>;
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&cam_front_ep>;
+	};
+};
+
+&csiphy4_out_port {
+	csiphy4_out_ep: endpoint {
+		remote-endpoint = <&camss_csiphy4_in_ep>;
+	};
+};
+
+&cci0 {
+	pinctrl-0 = <&cci0_i2c0_default &cam_cci0_i2c1_default>;
+	status = "okay";
+};
+
+&cci0_i2c1 {
+	camera@36 {
+		compatible = "ovti,ov13b10";
+		reg = <0x36>;
+
+		reset-gpios = <&tlmm 106 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_main_mclk_default>;
+		pinctrl-names = "default";
+
+		clocks = <&rpmhcc RPMH_DIV_CLK1>;
+
+		dovdd-supply = <&vreg_l8b_1p8>;
+		avdd-supply = <&vreg_l9b_2p9>;
+		dvdd-supply = <&cam_main_dvdd>;
+
+		port {
+			cam_main_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <560000000>;
+				remote-endpoint = <&csiphy1_in_ep>;
+			};
+		};
+	};
+};
+
+&i2c8 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	camera@36 {
+		compatible = "ovti,ov08x40";
+		reg = <0x36>;
+
+		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_front_mclk_default>;
+		pinctrl-names = "default";
+
+		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
+		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		dovdd-supply = <&vreg_l2f_1p2>;
+		avdd-supply = <&vreg_l6b_1p8>;
+		dvdd-supply = <&vreg_l11b_1p0>;
+
+		port {
+			cam_front_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <400000000>;
+				remote-endpoint = <&csiphy4_in_ep>;
+			};
+		};
+	};
+};
