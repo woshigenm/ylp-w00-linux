@@ -685,6 +685,7 @@ struct qcom_battmgr {
 	bool oem_dc_sync_enabled;
 	bool oem_dc_auto_enabled;
 	bool oem_dc_auto_sent;
+	u32 oem_dc_auto_real_type;
 	int oem_dc_sync_rc;
 	u32 oem_dc_configs_sent;
 	int oem_dts_sync_rc;
@@ -3874,10 +3875,12 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 						    struct qcom_battmgr,
 						    oem_dc_work);
 	unsigned long flags;
-	unsigned int online = 0, adap_type = 0;
-	bool ready, sent;
+	unsigned int online = 0, adap_type = 0, real_type = 0;
+	u8 reply[4];
+	u32 reply_size = 0;
+	bool ready, sent, dc_capable;
 	u32 session;
-	int ret_online, ret_type, rc12, rc13, dc_rc;
+	int ret_online, ret_type, ret_real, rc12, rc13, dc_rc;
 	unsigned long delay;
 
 	if (!battmgr->service_up || !battmgr->oem_enabled ||
@@ -3922,7 +3925,22 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	if (sent)
 		goto reschedule;
 
-	if (adap_type != POWER_SUPPLY_USB_TYPE_DCP)
+	session = pmic_glink_session(battmgr->oem_client);
+	ret_real = qcom_battmgr_oem_get_prop(battmgr, session, 0x112,
+					     sizeof(reply), reply, &reply_size);
+	if (!ret_real && reply_size == sizeof(reply))
+		memcpy(&real_type, reply, sizeof(real_type));
+	else
+		real_type = 0;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_up)
+		battmgr->oem_dc_auto_real_type = real_type;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	dc_capable = adap_type == POWER_SUPPLY_USB_TYPE_DCP ||
+		real_type == 3 || real_type == 4;
+	if (!dc_capable)
 		goto reschedule;
 
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
@@ -3935,7 +3953,6 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	}
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 
-	session = pmic_glink_session(battmgr->oem_client);
 	rc12 = qcom_battmgr_oem_update_config(battmgr, session, 12,
 					      ylp_dc_sc_sysfs_state,
 					      sizeof(ylp_dc_sc_sysfs_state), NULL);
@@ -3958,13 +3975,13 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 
 	if (dc_rc) {
 		dev_warn(battmgr->dev,
-			 "YLP SoCCP DC auto sync failed: %d (12=%d 13=%d, usb_type=%u)\n",
-			 dc_rc, rc12, rc13, adap_type);
+			 "YLP SoCCP DC auto sync failed: %d (12=%d 13=%d, usb_type=%u real_type=%u)\n",
+			 dc_rc, rc12, rc13, adap_type, real_type);
 	} else {
 		delay = YLP_DC_AUTO_SENT_POLL_MS;
 		dev_info(battmgr->dev,
-			 "YLP SoCCP DC auto sync sent config 12/13 after DCP detection (usb_type=%u)\n",
-			 adap_type);
+			 "YLP SoCCP DC auto sync sent config 12/13 after charger detection (usb_type=%u real_type=%u)\n",
+			 adap_type, real_type);
 	}
 
 reschedule:
@@ -4059,7 +4076,7 @@ static ssize_t soccp_events_show(struct device *dev,
 	u8 last_16[YLP_OEM_PAYLOAD_SIZE], last_42[YLP_OEM_PAYLOAD_SIZE];
 	unsigned long flags;
 	u32 transitions, attempts, events_count, sync_done, failed_prop;
-	u32 retry_count;
+	u32 retry_count, real_type;
 	u32 last_16_size, last_42_size, dump_len;
 	u32 config_id, config_size, dc_sent;
 	u32 thermal_sent, notify_raw, notify_bad;
@@ -4098,6 +4115,7 @@ static ssize_t soccp_events_show(struct device *dev,
 	dc_enabled = battmgr->oem_dc_sync_enabled;
 	auto_enabled = battmgr->oem_dc_auto_enabled;
 	auto_sent = battmgr->oem_dc_auto_sent;
+	real_type = battmgr->oem_dc_auto_real_type;
 	dc_sync_rc = battmgr->oem_dc_sync_rc;
 	dc_sent = battmgr->oem_dc_configs_sent;
 	dts_sync_rc = battmgr->oem_dts_sync_rc;
@@ -4128,9 +4146,9 @@ static ssize_t soccp_events_show(struct device *dev,
 			   sync_done, ARRAY_SIZE(ylp_charge_sync_items),
 			   failed_prop, sync_rc, module_up_rc);
 	n += sysfs_emit_at(buf, n,
-			   "dc_sync_enabled=%u dc_configs_sent=%u dc_sync_rc=%d dc_auto=%u dc_auto_sent=%u\n",
+			   "dc_sync_enabled=%u dc_configs_sent=%u dc_sync_rc=%d dc_auto=%u dc_auto_sent=%u dc_real_type=%u\n",
 			   dc_enabled, dc_sent, dc_sync_rc, auto_enabled,
-			   auto_sent);
+			   auto_sent, real_type);
 	n += sysfs_emit_at(buf, n,
 			   "dts_sync_rc=%d dts_configs_sent=%u staged=%u id=%u size=%u\n",
 			   dts_sync_rc, dts_sent, config_staged, config_id,
