@@ -18,6 +18,8 @@
 
 #include <linux/regulator/consumer.h>
 
+#include "phy-qcom-refgen.h"
+
 #define USB_PHY_UTMI_CTRL0		(0x3c)
 #define SLEEPM				BIT(0)
 
@@ -117,8 +119,8 @@ struct m31eusb2_phy {
 	struct phy			 *phy;
 	void __iomem			 *base;
 	const struct m31_eusb2_priv_data *data;
-	enum phy_mode			 mode;
 
+	struct qcom_phy_refgen		 refgen;
 	struct regulator_bulk_data	 *vregs;
 	struct clk			 *clk;
 	struct reset_control		 *reset;
@@ -176,8 +178,6 @@ static int m31eusb2_phy_set_mode(struct phy *uphy, enum phy_mode mode, int submo
 {
 	struct m31eusb2_phy *phy = phy_get_drvdata(uphy);
 
-	phy->mode = mode;
-
 	return phy_set_mode_ext(phy->repeater, mode, submode);
 }
 
@@ -185,9 +185,16 @@ static int m31eusb2_phy_init(struct phy *uphy)
 {
 	struct m31eusb2_phy *phy = phy_get_drvdata(uphy);
 	const struct m31_eusb2_priv_data *data = phy->data;
-	int ret;
+	int ret, err;
 
-	ret = regulator_bulk_enable(M31_EUSB_NUM_VREGS, phy->vregs);
+	if (phy->exit_error)
+		return phy->exit_error;
+
+	if (phy->refgen.supply)
+		ret = qcom_phy_refgen_enable(&uphy->dev, &phy->refgen, phy->vregs,
+					     M31_EUSB_NUM_VREGS);
+	else
+		ret = regulator_bulk_enable(M31_EUSB_NUM_VREGS, phy->vregs);
 	if (ret) {
 		dev_err(&uphy->dev, "failed to enable regulator, %d\n", ret);
 		return ret;
@@ -239,14 +246,32 @@ static int m31eusb2_phy_init(struct phy *uphy)
 	if (ret)
 		goto disable_clk;
 
+	/* Reapply the last successful device mode after repeater power loss. */
+	if (phy_get_mode(uphy) == PHY_MODE_USB_DEVICE) {
+		ret = phy_set_mode(phy->repeater, PHY_MODE_USB_DEVICE);
+		if (ret)
+			goto disable_clk;
+	}
+
 	return 0;
 
 disable_clk:
 	clk_disable_unprepare(phy->clk);
 disable_repeater:
-	phy_exit(phy->repeater);
+	/* A failed exit keeps the repeater's init_count. Don't reuse it. */
+	phy->exit_error = phy_exit(phy->repeater);
+	if (phy->exit_error)
+		dev_err(&uphy->dev, "repeater cleanup failed: %d\n", phy->exit_error);
 disable_vreg:
-	regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
+	if (phy->refgen.supply) {
+		err = qcom_phy_refgen_disable(&phy->refgen, phy->vregs);
+	} else {
+		err = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
+		if (!phy->exit_error)
+			phy->exit_error = err;
+	}
+	if (err)
+		dev_err(&uphy->dev, "supply cleanup failed: %d\n", err);
 
 	return ret;
 }
@@ -260,9 +285,15 @@ static int m31eusb2_phy_exit(struct phy *uphy)
 	if (phy->exit_error)
 		return phy->exit_error;
 	clk_disable_unprepare(phy->clk);
-	ret = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
-	if (!ret)
+	if (phy->refgen.supply) {
 		ret = phy_exit(phy->repeater);
+		if (!ret)
+			ret = qcom_phy_refgen_disable(&phy->refgen, phy->vregs);
+	} else {
+		ret = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
+		if (!ret)
+			ret = phy_exit(phy->repeater);
+	}
 	if (ret) {
 		phy->exit_error = ret;
 		dev_err(&uphy->dev, "partial eUSB2 shutdown, reprobe required: %d\n", ret);
@@ -319,6 +350,13 @@ static int m31eusb2_phy_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				"failed to get regulator supplies\n");
+
+	if (of_property_present(dev->of_node, "vdd-refgen-supply")) {
+		phy->refgen.supply = devm_regulator_get_optional(dev, "vdd-refgen");
+		if (IS_ERR(phy->refgen.supply))
+			return dev_err_probe(dev, PTR_ERR(phy->refgen.supply),
+					     "failed to get reference generator supply\n");
+	}
 
 	phy_set_drvdata(phy->phy, phy);
 

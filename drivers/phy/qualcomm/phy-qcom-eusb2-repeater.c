@@ -3,6 +3,7 @@
  * Copyright (c) 2023, Linaro Limited
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
@@ -67,7 +68,8 @@ struct eusb2_repeater {
 	struct phy *phy;
 	struct regulator_bulk_data *vregs;
 	const struct eusb2_repeater_cfg *cfg;
-	enum phy_mode mode;
+	bool undo_enable;
+	int exit_error;
 };
 
 static const char * const pm8550b_vreg_l[] = {
@@ -183,18 +185,76 @@ static int eusb2_repeater_tune(struct eusb2_repeater *rptr, const struct eusb2_t
 	return 0;
 }
 
+static bool eusb2_repeater_is_ylp(struct eusb2_repeater *rptr)
+{
+	return rptr->cfg == &pm8550b_eusb2_cfg &&
+	       of_machine_is_compatible("honor,ylp-w00");
+}
+
+static int eusb2_repeater_wait_ready(struct eusb2_repeater *rptr)
+{
+	unsigned int status;
+	int i, ret;
+
+	if (!eusb2_repeater_is_ylp(rptr))
+		return regmap_read_poll_timeout(rptr->regmap, EUSB2_RPTR_STATUS, status,
+						status & RPTR_OK, 10, 5);
+
+	/* YLP checks READY up to five times, not for five microseconds. */
+	for (i = 0; i < 5; i++) {
+		if (i)
+			usleep_range(10, 20);
+		ret = regmap_read(rptr->regmap, EUSB2_RPTR_STATUS, &status);
+		if (ret)
+			return ret;
+		if (status & RPTR_OK)
+			return 0;
+	}
+
+	return -ETIMEDOUT;
+}
+
+/* The PMIC can retain RPTR_EN across a release of the supply votes. */
+static int eusb2_repeater_disable(struct eusb2_repeater *rptr)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_clear_bits(rptr->regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(rptr->regmap, EUSB2_EN_CTL1, &val);
+	if (ret)
+		return ret;
+
+	return (val & EUSB2_RPTR_EN) ? -EIO : 0;
+}
+
 static int eusb2_repeater_init(struct phy *phy)
 {
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
 	struct regmap *regmap = rptr->regmap;
-	unsigned int status;
-	int i, ret;
+	bool changed = false;
+	int i, ret, err;
 
-	ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
-	if (ret)
-		return ret;
+	if (rptr->exit_error)
+		return rptr->exit_error;
 
-	ret = regmap_update_bits(regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN, EUSB2_RPTR_EN);
+	if (rptr->undo_enable) {
+		/* The previous init kept both rails for this cleanup. */
+		ret = eusb2_repeater_disable(rptr);
+		if (ret)
+			return ret;
+		rptr->undo_enable = false;
+	} else {
+		ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_update_bits_check(regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN,
+				       EUSB2_RPTR_EN, &changed);
 	if (ret)
 		goto disable_vregs;
 
@@ -208,14 +268,25 @@ static int eusb2_repeater_init(struct phy *phy)
 		}
 	}
 
-	ret = regmap_read_poll_timeout(regmap, EUSB2_RPTR_STATUS, status,
-				       status & RPTR_OK, 10, 5);
+	ret = eusb2_repeater_wait_ready(rptr);
 	if (!ret)
 		return 0;
 	dev_err(rptr->dev, "failed to obtain repeater ready status: %d\n", ret);
 
 disable_vregs:
-	regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
+	/* On failed init undo only an enable we actually changed. */
+	if (changed && eusb2_repeater_is_ylp(rptr)) {
+		err = eusb2_repeater_disable(rptr);
+		if (err) {
+			rptr->undo_enable = true;
+			dev_err(rptr->dev, "failed to undo repeater enable: %d\n", err);
+			return ret;
+		}
+	}
+
+	rptr->exit_error = regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
+	if (rptr->exit_error)
+		dev_err(rptr->dev, "supply cleanup failed: %d\n", rptr->exit_error);
 	return ret;
 }
 
@@ -250,6 +321,13 @@ static int eusb2_repeater_set_mode(struct phy *phy,
 static int eusb2_repeater_exit(struct phy *phy)
 {
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
+	int ret;
+
+	if (eusb2_repeater_is_ylp(rptr)) {
+		ret = eusb2_repeater_disable(rptr);
+		if (ret)
+			return ret;
+	}
 
 	return regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
 }
