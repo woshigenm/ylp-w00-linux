@@ -2085,6 +2085,23 @@
 
 
 /*
+ * Store the PMK8850 RTC offset in PMIC SDAM (spmi_sdam1).  The RTC raw
+ * counter is not a Unix epoch; the upstream rtc-pm8xxx driver supports a
+ * 4-byte little-endian "offset" nvmem cell and exposes raw + offset as wall
+ * time.  SDAM offset 0x4c is unused by reboot_reason@48.
+ */
+&pmk8850_sdam_2 {
+	rtc_offset: rtc-offset@4c {
+		reg = <0x4c 0x4>;
+	};
+};
+
+&pmk8850_rtc {
+	nvmem-cells = <&rtc_offset>;
+	nvmem-cell-names = "offset";
+};
+
+/*
  * PMIC5 Gen4 ADC on PMK8850.  This is the only ADC block on the board and
  * it serves the die-temperature channels of the PMICs below as well as the
  * charger/USB/wireless/hot-pocket thermistors.
