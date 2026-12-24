@@ -141,7 +141,7 @@ properties:
       regulator-allow-set-load: [ regulator-allowed-modes ]
 
 patternProperties:
-  "^(smps|ldo|lvs|bob)[0-9]+$":
+  "^(smps|ldo|lvs|bob|ls)[0-9]+$":
     type: object
     $ref: regulator.yaml#
     unevaluatedProperties: false
