@@ -1832,6 +1832,20 @@ static int swrm_check_wcd(struct qcom_swrm_ctrl *ctrl)
 	return ret;
 }
 
+static int swrm_wait_wcd(struct qcom_swrm_ctrl *ctrl)
+{
+	int i, ret;
+
+	for (i = 0; i < 20; i++) {
+		ret = swrm_check_wcd(ctrl);
+		if (!ret || ret == -EIO)
+			return ret;
+		usleep_range(500, 1000);
+	}
+
+	return ret;
+}
+
 static int __maybe_unused swrm_runtime_resume(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
@@ -1850,7 +1864,8 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 		dev_err(dev, "failed to enable interface clock: %d\n", ret);
 		return ret;
 	}
-	enable_irq(ctrl->irq);
+	if (irqd_irq_disabled(irq_get_irq_data(ctrl->irq)))
+		enable_irq(ctrl->irq);
 
 start_bus:
 	if (!enumerate) {
@@ -1890,7 +1905,7 @@ start_bus:
 		}
 		qcom_swrm_get_device_status(ctrl);
 		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
-		ret = swrm_check_wcd(ctrl);
+		ret = swrm_wait_wcd(ctrl);
 		if (ret)
 			goto check_failed;
 	} else {
@@ -1936,7 +1951,7 @@ start_bus:
 			dev_err(ctrl->dev, "bus failed to exit clock stop %d\n", ret);
 			goto check_failed;
 		}
-		ret = swrm_check_wcd(ctrl);
+		ret = swrm_wait_wcd(ctrl);
 		if (ret)
 			goto check_failed;
 	}
@@ -1986,7 +2001,8 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 		}
 	}
 
-	disable_irq(ctrl->irq);
+	if (!irqd_irq_disabled(irq_get_irq_data(ctrl->irq)))
+		disable_irq(ctrl->irq);
 	clk_disable_unprepare(ctrl->hclk);
 
 	usleep_range(300, 305);
