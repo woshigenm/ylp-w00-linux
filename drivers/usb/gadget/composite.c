@@ -2307,13 +2307,13 @@ static void __composite_disconnect(struct usb_gadget *gadget)
 	if (cdev->driver->disconnect)
 		cdev->driver->disconnect(cdev);
 	spin_unlock_irqrestore(&cdev->lock, flags);
-	android_usb_configfs_set_state(ANDROID_USB_STATE_DISCONNECTED);
 }
 
 void composite_disconnect(struct usb_gadget *gadget)
 {
 	usb_gadget_vbus_draw(gadget, 0);
 	__composite_disconnect(gadget);
+	android_usb_configfs_set_state(ANDROID_USB_STATE_DISCONNECTED);
 }
 
 void composite_reset(struct usb_gadget *gadget)
@@ -2325,6 +2325,7 @@ void composite_reset(struct usb_gadget *gadget)
 	 */
 	usb_gadget_vbus_draw(gadget, 100);
 	__composite_disconnect(gadget);
+	/* A bus reset keeps the cable attached; report CONNECTED only. */
 	android_usb_configfs_set_state(ANDROID_USB_STATE_CONNECTED);
 }
 
