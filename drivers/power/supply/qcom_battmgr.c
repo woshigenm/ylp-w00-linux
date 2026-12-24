@@ -2669,6 +2669,7 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 					      BATT_CURR_NOW, 0);
 	if (!ret_c)
 		current_ma = battmgr->status.current_now;
+	mutex_unlock(&battmgr->lock);
 	if (ret) {
 		qcom_battmgr_ylp_dc_guard_update(battmgr, 0, false, false);
 		dev_warn_ratelimited(battmgr->dev,
