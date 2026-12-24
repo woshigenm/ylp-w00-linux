@@ -5853,6 +5853,44 @@ static const struct media_device_ops camss_media_ops = {
 	.link_notify = v4l2_pipeline_link_notify,
 };
 
+static int camss_icc_set(struct camss *camss, bool on)
+{
+	const struct resources_icc *icc_res = camss->res->icc_res;
+	int i, ret;
+
+	for (i = 0; i < camss->res->icc_path_num; i++) {
+		ret = icc_set_bw(camss->icc_path[i],
+				 on ? icc_res[i].icc_bw_tbl.avg : 0,
+				 on ? icc_res[i].icc_bw_tbl.peak : 0);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * Hold the bandwidth vote for as long as TITAN_TOP is powered: on Kaanapali it
+ * cannot be dropped and raised again while TITAN_TOP stays on. CCI and CSIPHY
+ * also power TITAN_TOP, so the CAMSS runtime PM callbacks do not bracket it.
+ */
+static int camss_genpd_notify(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	struct camss *camss = container_of(nb, struct camss, genpd_nb);
+
+	switch (action) {
+	case GENPD_NOTIFY_PRE_ON:
+		camss_icc_set(camss, true);
+		break;
+	case GENPD_NOTIFY_OFF:
+		camss_icc_set(camss, false);
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
 static int camss_configure_pd(struct camss *camss)
 {
 	const struct camss_resources *res = camss->res;
@@ -5924,6 +5962,10 @@ static int camss_configure_pd(struct camss *camss)
 		goto fail_pm;
 	}
 
+	camss->genpd_nb.notifier_call = camss_genpd_notify;
+	if (!dev_pm_genpd_add_notifier(camss->genpd, &camss->genpd_nb))
+		camss->icc_on_top_gdsc = true;
+
 	return 0;
 
 fail_pm:
@@ -5963,6 +6005,9 @@ static void camss_genpd_cleanup(struct camss *camss)
 		return;
 
 	camss_genpd_subdevice_cleanup(camss);
+
+	if (camss->icc_on_top_gdsc)
+		dev_pm_genpd_remove_notifier(camss->genpd);
 
 	if (camss->genpd_link)
 		device_link_del(camss->genpd_link);
@@ -6490,11 +6535,10 @@ MODULE_DEVICE_TABLE(of, camss_dt_match);
 static int __maybe_unused camss_runtime_suspend(struct device *dev)
 {
 	struct camss *camss = dev_get_drvdata(dev);
-	int i;
 	int ret;
 
-	for (i = 0; i < camss->res->icc_path_num; i++) {
-		ret = icc_set_bw(camss->icc_path[i], 0, 0);
+	if (!camss->icc_on_top_gdsc) {
+		ret = camss_icc_set(camss, false);
 		if (ret)
 			return ret;
 	}
@@ -6511,8 +6555,6 @@ static int __maybe_unused camss_runtime_suspend(struct device *dev)
 static int __maybe_unused camss_runtime_resume(struct device *dev)
 {
 	struct camss *camss = dev_get_drvdata(dev);
-	const struct resources_icc *icc_res = camss->res->icc_res;
-	int i;
 	int ret;
 
 #if IS_ENABLED(CONFIG_PM_CLK)
@@ -6524,10 +6566,8 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
 	cpu_latency_qos_add_request(&camss->cpu_latency,
 				    CAMSS_CPU_LATENCY_US);
 
-	for (i = 0; i < camss->res->icc_path_num; i++) {
-		ret = icc_set_bw(camss->icc_path[i],
-				 icc_res[i].icc_bw_tbl.avg,
-				 icc_res[i].icc_bw_tbl.peak);
+	if (!camss->icc_on_top_gdsc) {
+		ret = camss_icc_set(camss, true);
 		if (ret) {
 			cpu_latency_qos_remove_request(&camss->cpu_latency);
 			return ret;
