@@ -6,6 +6,8 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
+#include <linux/device.h>
 #include <linux/gpio/driver.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -41,6 +43,10 @@ struct lpi_pinctrl {
 	/* Pins in gpio-reserved-ranges, possibly protected by the firmware */
 	DECLARE_BITMAP(reserved, MAX_NR_GPIO);
 	const struct lpi_pinctrl_variant_data *data;
+	struct clk_bulk_data *clks;
+	int num_clks;
+	bool use_bulk_clks;
+	bool retained;
 };
 
 static void __iomem *lpi_gpio_reg(struct lpi_pinctrl *state,
@@ -611,13 +617,35 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "failed to attach power domains\n");
 	}
 
-	ret = devm_pm_clk_create(dev);
-	if (ret)
-		return ret;
+	if (IS_ENABLED(CONFIG_PM) && dev->driver->pm == &lpi_pinctrl_pm_ops) {
+		bool ylp = of_machine_is_compatible("honor,ylp-w00");
+		int i;
 
-	ret = of_pm_clk_add_clks(dev);
-	if (ret < 0 && ret != -ENODEV)
-		return ret;
+		ret = devm_clk_bulk_get_all(dev, &pctrl->clks);
+		if (ret < 0)
+			return ret;
+		pctrl->num_clks = ret;
+		if (ylp && !pctrl->num_clks)
+			return -EINVAL;
+		pctrl->use_bulk_clks = true;
+		for (i = 0; i < pctrl->num_clks; i++) {
+			struct device *supplier = clk_hw_get_dev(__clk_get_hw(pctrl->clks[i].clk));
+
+			if (ylp && !supplier)
+				return -EINVAL;
+			if (supplier &&
+			    !device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
+				return -EINVAL;
+		}
+	} else {
+		ret = devm_pm_clk_create(dev);
+		if (ret)
+			return ret;
+
+		ret = of_pm_clk_add_clks(dev);
+		if (ret < 0 && ret != -ENODEV)
+			return ret;
+	}
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
@@ -667,6 +695,73 @@ err_pinctrl:
 }
 EXPORT_SYMBOL_GPL(lpi_pinctrl_probe);
 
+static int lpi_pinctrl_runtime_suspend(struct device *dev)
+{
+	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
+
+	if (pctrl->use_bulk_clks) {
+		clk_bulk_disable_unprepare(pctrl->num_clks, pctrl->clks);
+		return 0;
+	}
+
+	return pm_clk_suspend(dev);
+}
+
+static int lpi_pinctrl_runtime_resume(struct device *dev)
+{
+	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
+	int ret;
+
+	if (pctrl->use_bulk_clks) {
+		ret = clk_bulk_prepare_enable(pctrl->num_clks, pctrl->clks);
+		if (ret)
+			dev_err(dev, "LPI runtime get failed %d\n", ret);
+		return ret;
+	}
+
+	return pm_clk_resume(dev);
+}
+
+static int lpi_pinctrl_suspend(struct device *dev)
+{
+	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (!pctrl->use_bulk_clks)
+		return pm_runtime_force_suspend(dev);
+
+	pm_runtime_disable(dev);
+	if (dev->power.runtime_error) {
+		pm_runtime_enable(dev);
+		return -EIO;
+	}
+	pctrl->retained = atomic_read(&dev->power.usage_count) > 1;
+	if (!pctrl->retained) {
+		ret = pm_runtime_force_suspend(dev);
+		pm_runtime_enable(dev);
+	}
+	dev_info(dev, "LPI system suspend retained=%d suspended=%d rc=%d\n",
+		 pctrl->retained, pm_runtime_status_suspended(dev), ret);
+	return ret;
+}
+
+static int lpi_pinctrl_resume(struct device *dev)
+{
+	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (!pctrl->use_bulk_clks)
+		return pm_runtime_force_resume(dev);
+
+	if (pctrl->retained)
+		pm_runtime_enable(dev);
+	else
+		ret = pm_runtime_force_resume(dev);
+	dev_info(dev, "LPI system resume retained=%d suspended=%d rc=%d\n",
+		 pctrl->retained, pm_runtime_status_suspended(dev), ret);
+	return ret;
+}
+
 void lpi_pinctrl_remove(struct platform_device *pdev)
 {
 	struct lpi_pinctrl *pctrl = platform_get_drvdata(pdev);
@@ -680,8 +775,8 @@ void lpi_pinctrl_remove(struct platform_device *pdev)
 EXPORT_SYMBOL_GPL(lpi_pinctrl_remove);
 
 EXPORT_GPL_DEV_PM_OPS(lpi_pinctrl_pm_ops) = {
-	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(lpi_pinctrl_suspend, lpi_pinctrl_resume)
+	RUNTIME_PM_OPS(lpi_pinctrl_runtime_suspend, lpi_pinctrl_runtime_resume, NULL)
 };
 
 MODULE_DESCRIPTION("QTI LPI GPIO pin control driver");
