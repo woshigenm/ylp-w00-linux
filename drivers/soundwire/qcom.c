@@ -226,6 +226,7 @@ struct qcom_swrm_ctrl {
 	u32 wr_fifo_depth;
 	bool clock_stop_not_supported;
 	bool retained;
+	bool system_suspended;
 	/* Per-Slave SCP_ADDRPAGE1/2 shadow; -1 = unknown. */
 	s16 page1_cache[SDW_MAX_DEVICES + 1];
 	s16 page2_cache[SDW_MAX_DEVICES + 1];
@@ -1799,10 +1800,43 @@ static void qcom_swrm_remove(struct platform_device *pdev)
 	clk_disable_unprepare(ctrl->hclk);
 }
 
+/* On this board each enabled link has one fixed WCD939x slave. Check
+ * the live slot, since a cached ATTACHED can predate clock stop.
+ */
+static int swrm_check_wcd(struct qcom_swrm_ctrl *ctrl)
+{
+	struct sdw_slave *slave;
+	u32 value;
+	int ret = -ENODEV;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return 0;
+	if (ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &value) != SDW_CMD_OK)
+		return -EIO;
+	mutex_lock(&ctrl->bus.bus_lock);
+	list_for_each_entry(slave, &ctrl->bus.slaves, node) {
+		u32 status;
+
+		if (!slave->dev.of_node)
+			continue;
+		if (!slave->dev_num || slave->dev_num > SDW_MAX_DEVICES)
+			break;
+		status = (value >> (slave->dev_num * 2)) & SWRM_MCP_SLV_STATUS_MASK;
+		if ((status == SDW_SLAVE_ATTACHED || status == SDW_SLAVE_ALERT) &&
+		    (slave->status == SDW_SLAVE_ATTACHED ||
+		     slave->status == SDW_SLAVE_ALERT))
+			ret = 0;
+		break;
+	}
+	mutex_unlock(&ctrl->bus.bus_lock);
+	return ret;
+}
+
 static int __maybe_unused swrm_runtime_resume(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
-	bool enumerate = ctrl->clock_stop_not_supported;
+	bool enumerate = ctrl->clock_stop_not_supported || ctrl->system_suspended;
+	bool fallback_tried = false;
 	u32 comp_cfg = 0;
 	int ret;
 
@@ -1818,6 +1852,7 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 	}
 	enable_irq(ctrl->irq);
 
+start_bus:
 	if (!enumerate) {
 		/* Detect hardware register loss after LPASS power collapse. */
 		if (ctrl->reg_read(ctrl, SWRM_COMP_CFG_ADDR, &comp_cfg) != SDW_CMD_OK ||
@@ -1830,27 +1865,40 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 		memset(ctrl->page2_cache, 0xff, sizeof(ctrl->page2_cache));
 		sdw_clear_slave_status(&ctrl->bus, SDW_UNATTACH_REQUEST_MASTER_RESET);
 		reinit_completion(&ctrl->enumeration);
+		ctrl->slave_status = 0;
 		ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
 		usleep_range(100, 105);
 
 		ret = qcom_swrm_init(ctrl);
-		if (ret)
+		if (ret) {
 			dev_err(ctrl->dev, "SWR init failed: %d\n", ret);
+			goto check_failed;
+		}
 
 		usleep_range(100, 105);
-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
-			dev_err(ctrl->dev, "link failed to connect\n");
+		if (!swrm_wait_for_frame_gen_enabled(ctrl)) {
+			ret = -ETIMEDOUT;
+			goto check_failed;
+		}
 
 		/* wait for hw enumeration to complete */
 		if (!wait_for_completion_timeout(&ctrl->enumeration,
-						 msecs_to_jiffies(TIMEOUT_MS)))
-			dev_warn(ctrl->dev, "SWR enumeration timed out\n");
+						 msecs_to_jiffies(TIMEOUT_MS))) {
+			dev_err(ctrl->dev, "SWR enumeration timed out\n");
+			ret = -ETIMEDOUT;
+			goto check_failed;
+		}
 		qcom_swrm_get_device_status(ctrl);
 		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
+		ret = swrm_check_wcd(ctrl);
+		if (ret)
+			goto check_failed;
 	} else {
 		ret = reset_control_reset(ctrl->audio_cgcr);
-		if (ret)
+		if (ret) {
 			dev_err(ctrl->dev, "SWR audio reset failed: %d\n", ret);
+			goto check_failed;
+		}
 
 		if (ctrl->version == SWRM_VERSION_1_7_0) {
 			ctrl->reg_write(ctrl, SWRM_LINK_MANAGER_EE, ctrl->ee);
@@ -1878,15 +1926,35 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 				ctrl->intr_mask);
 
 		usleep_range(100, 105);
-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
-			dev_err(ctrl->dev, "link failed to connect\n");
+		if (!swrm_wait_for_frame_gen_enabled(ctrl)) {
+			ret = -ETIMEDOUT;
+			goto check_failed;
+		}
 
 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
-		if (ret < 0)
+		if (ret < 0) {
 			dev_err(ctrl->dev, "bus failed to exit clock stop %d\n", ret);
+			goto check_failed;
+		}
+		ret = swrm_check_wcd(ctrl);
+		if (ret)
+			goto check_failed;
 	}
 
+	ctrl->system_suspended = false;
+	if (of_machine_is_compatible("honor,ylp-w00"))
+		dev_info(dev, "SWR resume rc=0\n");
 	return 0;
+
+check_failed:
+	if (!enumerate && !fallback_tried) {
+		dev_warn(dev, "SWR shallow resume failed rc=%d, retrying full reset\n", ret);
+		enumerate = true;
+		fallback_tried = true;
+		goto start_bus;
+	}
+	dev_err(dev, "SWR resume failed rc=%d\n", ret);
+	return ret;
 }
 
 static int __maybe_unused swrm_runtime_suspend(struct device *dev)
@@ -1949,6 +2017,8 @@ static int swrm_suspend(struct device *dev)
 			 atomic_read(&dev->power.child_count);
 	if (!ctrl->retained) {
 		ret = pm_runtime_force_suspend(dev);
+		if (!ret)
+			ctrl->system_suspended = true;
 		pm_runtime_enable(dev);
 	}
 	dev_info(dev, "SWR system suspend retained=%d rc=%d\n",
