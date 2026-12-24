@@ -9,6 +9,7 @@
 #include <linux/usb/func_utils.h>
 #include <linux/usb/gadget_configfs.h>
 #include <linux/usb/webusb.h>
+#include <linux/usb/android_usb_configfs.h>
 #include "configfs.h"
 #include "u_os_desc.h"
 
@@ -1819,6 +1820,7 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
 	}
 
 	usb_ep_autoconfig_reset(cdev->gadget);
+	android_usb_configfs_set_state(ANDROID_USB_STATE_CONNECTED);
 	return 0;
 
 err_purge_funcs:
@@ -1853,6 +1855,7 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	gadget->deactivated = false;
 	set_gadget_data(gadget, NULL);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
+	android_usb_configfs_set_state(ANDROID_USB_STATE_DISCONNECTED);
 }
 
 static int configfs_composite_setup(struct usb_gadget *gadget,

@@ -249,6 +249,18 @@ config USB_CONFIGFS
 	  appropriate symbolic links.
 	  For more information see Documentation/usb/gadget_configfs.rst.
 
+config ANDROID_USB_CONFIGFS_UEVENT
+	bool "Android USB configfs uevent compatibility"
+	depends on USB_CONFIGFS
+	default y
+	help
+	  Provide the legacy /sys/class/android_usb/android0 state interface
+	  and USB_STATE kobject uevents for configfs gadgets. Android userspace
+	  UsbService creates UsbDeviceManager only when this class exists, and
+	  MtpService depends on its control fd and state broadcasts. This is a
+	  minimal compatibility layer for mainline kernels without the vendor
+	  Android USB configfs uevent driver.
+
 config USB_CONFIGFS_SERIAL
 	bool "Generic serial bulk in/out"
 	depends on USB_CONFIGFS

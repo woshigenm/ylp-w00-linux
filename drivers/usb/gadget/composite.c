@@ -19,6 +19,7 @@
 #include <linux/usb/composite.h>
 #include <linux/usb/otg.h>
 #include <linux/usb/webusb.h>
+#include <linux/usb/android_usb_configfs.h>
 #include <linux/unaligned.h>
 
 #include "u_os_desc.h"
@@ -1057,6 +1058,12 @@ done:
 		usb_gadget_set_selfpowered(gadget);
 
 	usb_gadget_vbus_draw(gadget, power);
+	if (result >= 0) {
+		if (c)
+			android_usb_configfs_set_state(ANDROID_USB_STATE_CONFIGURED);
+		else
+			android_usb_configfs_set_state(ANDROID_USB_STATE_CONNECTED);
+	}
 	if (result >= 0 && cdev->delayed_status)
 		result = USB_GADGET_DELAYED_STATUS;
 	return result;
@@ -2300,6 +2307,7 @@ static void __composite_disconnect(struct usb_gadget *gadget)
 	if (cdev->driver->disconnect)
 		cdev->driver->disconnect(cdev);
 	spin_unlock_irqrestore(&cdev->lock, flags);
+	android_usb_configfs_set_state(ANDROID_USB_STATE_DISCONNECTED);
 }
 
 void composite_disconnect(struct usb_gadget *gadget)
@@ -2317,6 +2325,7 @@ void composite_reset(struct usb_gadget *gadget)
 	 */
 	usb_gadget_vbus_draw(gadget, 100);
 	__composite_disconnect(gadget);
+	android_usb_configfs_set_state(ANDROID_USB_STATE_CONNECTED);
 }
 
 /*-------------------------------------------------------------------------*/
@@ -2366,6 +2375,7 @@ static void __composite_unbind(struct usb_gadget *gadget, bool unbind_driver)
 static void composite_unbind(struct usb_gadget *gadget)
 {
 	__composite_unbind(gadget, true);
+	android_usb_configfs_set_state(ANDROID_USB_STATE_DISCONNECTED);
 }
 
 static void update_unchanged_dev_desc(struct usb_device_descriptor *new,
@@ -2570,6 +2580,7 @@ static int composite_bind(struct usb_gadget *gadget,
 		WARNING(cdev, "userspace failed to provide iSerialNumber\n");
 
 	INFO(cdev, "%s ready\n", composite->name);
+	android_usb_configfs_set_state(ANDROID_USB_STATE_CONNECTED);
 	return 0;
 
 fail:
