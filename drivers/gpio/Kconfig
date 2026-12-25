@@ -5,6 +5,7 @@
 
 config GPIOLIB_LEGACY
 	bool "Legacy GPIO interfaces" if COMPILE_TEST
+	default y
 	help
 	  There are a few legacy platforms that use the traditional GPIO
 	  number based interfaces instead of GPIO descriptors.
