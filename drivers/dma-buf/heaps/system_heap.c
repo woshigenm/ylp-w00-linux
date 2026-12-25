@@ -533,6 +533,18 @@ static int __init system_heap_create(void)
 	if (IS_ERR(sys_heap))
 		return PTR_ERR(sys_heap);
 
+	/*
+	 * Camera-kernel looks up the vendor "qcom,display" heap unconditionally
+	 * during initialization.  The vendor heap is secure-display capable; on
+	 * mainline provide a non-secure system-heap alias so the non-secure
+	 * camera path can initialize.  Secure camera/display paths remain
+	 * unsupported and must not rely on this alias.
+	 */
+	exp_info.name = "qcom,display";
+	sys_heap = dma_heap_add(&exp_info);
+	if (IS_ERR(sys_heap))
+		return PTR_ERR(sys_heap);
+
 	if (IS_ENABLED(CONFIG_HIGHMEM) ||
 	    !IS_ENABLED(CONFIG_DMABUF_HEAPS_SYSTEM_CC_SHARED) ||
 	    !cc_platform_has(CC_ATTR_MEM_ENCRYPT))
