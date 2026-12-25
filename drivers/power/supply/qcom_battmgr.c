@@ -8,7 +8,11 @@
 #include <linux/auxiliary_bus.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/device/class.h>
 #include <linux/devm-helpers.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
+#include <linux/uidgid.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
@@ -303,6 +307,148 @@ static const u8 ylp_charger_dts_config[184] = {
 };
 
 static_assert(sizeof(ylp_charger_dts_config) == 184);
+
+/* YLP-W00 stock adsp_dts wireless/reverse-charge configs (Magic-Pencil TX). */
+
+static const u8 ylp_wls_priority_config[16] = {
+	0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x00,
+};
+
+static const u8 ylp_wls_psy_config[80] = {
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x0a, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const u8 ylp_wls_acc_tx_config[86] = {
+	0x01, 0x05, 0x2c, 0x01, 0x68, 0x10, 0x9c, 0x18, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x01, 0x00, 0x0a, 0x00, 0x05, 0x00, 0xb4, 0x00, 0xb0, 0x04,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x0a, 0x00,
+	0x05, 0x00, 0xc0, 0x12, 0xb0, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x32, 0x00, 0x09, 0x00, 0x88, 0x13, 0xc8, 0x00, 0x00, 0x00, 0x0a, 0x00,
+	0x28, 0x23, 0x78, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00,
+};
+
+static const u8 ylp_wls_cps8601_tx_config[156] = {
+	0x54, 0x4f, 0x50, 0x5f, 0x51, 0x55, 0x50, 0x5f, 0x31, 0x5f, 0x53, 0x45,
+	0x5f, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+	0x06, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+	0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x0a, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00,
+	0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+};
+
+static const u8 ylp_wls_mt5806_tx_config[156] = {
+	0x54, 0x4f, 0x50, 0x5f, 0x51, 0x55, 0x50, 0x5f, 0x31, 0x5f, 0x53, 0x45,
+	0x5f, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+	0x06, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+	0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x05, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00,
+	0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+};
+
+static const u8 ylp_wls_reverse_charge_config[1264] = {
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0xdc, 0x05, 0x00, 0x00, 0x8c, 0x0a, 0x00, 0x00, 0xb8, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+	0x0a, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x88, 0x13, 0x00, 0x00, 0xe8, 0x03, 0x00, 0x00,
+	0x28, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x88, 0x13, 0x00, 0x00,
+	0xd0, 0x07, 0x00, 0x00, 0x28, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0xa0, 0x0f, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00,
+	0x88, 0x13, 0x00, 0x00, 0xd0, 0x07, 0x00, 0x00, 0x28, 0x23, 0x00, 0x00, 0xdc, 0x05, 0x00, 0x00,
+	0x98, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x0f, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00,
+	0x64, 0x00, 0x00, 0x00, 0x88, 0x13, 0x00, 0x00, 0xd0, 0x07, 0x00, 0x00, 0x28, 0x23, 0x00, 0x00,
+	0x8c, 0x0a, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x17, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x88, 0x13, 0x00, 0x00,
+	0xe8, 0x03, 0x00, 0x00, 0x40, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00,
+	0x88, 0x13, 0x00, 0x00, 0xd0, 0x07, 0x00, 0x00, 0x40, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x98, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x0f, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00,
+	0x50, 0x00, 0x00, 0x00, 0x88, 0x13, 0x00, 0x00, 0xd0, 0x07, 0x00, 0x00, 0x40, 0x1f, 0x00, 0x00,
+	0xdc, 0x05, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x0f, 0x00, 0x00,
+	0x50, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x88, 0x13, 0x00, 0x00, 0xd0, 0x07, 0x00, 0x00,
+	0x40, 0x1f, 0x00, 0x00, 0x8c, 0x0a, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x64, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+	0x88, 0x13, 0x00, 0x00, 0xe8, 0x03, 0x00, 0x00, 0x28, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x98, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x64, 0x00, 0x00, 0x00, 0x88, 0x13, 0x00, 0x00, 0xe8, 0x03, 0x00, 0x00, 0x40, 0x1f, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+};
 
 enum qcom_battmgr_variant {
 	QCOM_BATTMGR_SC8280XP,
@@ -723,6 +869,27 @@ struct qcom_battmgr {
 	u32 oem_set_last_value;
 	int oem_set_last_rc;
 	u32 oem_set_count;
+
+	/* YLP-W00 wireless TX (Magic-Pencil 3 reverse wireless charging). */
+	bool wls_probe_ok;
+	struct class *wls_hw_power_class;
+	struct device *wls_charger_dev;
+	struct device *wls_wtx_dev;
+	struct device *wls_waux_dev;
+	struct class *wls_acc_class;
+	struct device *wls_monitor_dev;
+	struct work_struct wls_acc_work;
+	struct delayed_work wls_config_work;
+	bool wls_config_started;
+	bool wls_cfg_acked[37];
+	u32 wls_cfg_retry_count;
+	u32 wls_tx_status;
+	u32 wls_aux_tx_status;
+	u32 wls_prx;
+	u32 wls_rx_type;
+	u32 wls_kp_power;
+	u32 wls_kp_attach;
+	u8 wls_acc_payload[512];
 
 	/* YLP-W00 software battery/board temperature guard; inactive elsewhere. */
 	bool ylp_guard_enabled;
@@ -3175,6 +3342,7 @@ static void qcom_battmgr_oem_receive(const void *data, size_t len, void *priv)
 	const u8 *payload = (const u8 *)(event + 1);
 	unsigned long flags;
 	u32 id, slot, payload_len, copy_len;
+	bool wls_acc_sched = false;
 	int error = 0;
 
 	if (len < sizeof(*hdr))
@@ -3217,8 +3385,49 @@ static void qcom_battmgr_oem_receive(const void *data, size_t len, void *priv)
 				battmgr->oem_last_42_size = copy_len;
 				memcpy(battmgr->oem_last_42, payload, copy_len);
 			}
+			switch (id) {
+			case 0x10a: {
+				u32 idx;
+
+				if (copy_len < 4)
+					break;
+				idx = get_unaligned_le32(payload);
+				if (idx < ARRAY_SIZE(battmgr->wls_cfg_acked))
+					battmgr->wls_cfg_acked[idx] = true;
+				break;
+			}
+			case 0x28:
+				if (copy_len >= 4) {
+					u32 st = get_unaligned_le32(payload);
+
+					battmgr->wls_tx_status = st;
+					battmgr->wls_aux_tx_status = st;
+				}
+				break;
+			case 0x33:
+				if (copy_len >= 4)
+					battmgr->wls_prx = get_unaligned_le32(payload);
+				break;
+			case 0x34:
+				if (copy_len >= 4)
+					battmgr->wls_rx_type = get_unaligned_le32(payload);
+				break;
+			case 0x53: {
+				size_t l = min_t(size_t, copy_len,
+						 sizeof(battmgr->wls_acc_payload) - 1);
+
+				memcpy(battmgr->wls_acc_payload, payload, l);
+				battmgr->wls_acc_payload[l] = '\0';
+				wls_acc_sched = true;
+				break;
+			}
+			default:
+				break;
+			}
 		}
 		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		if (wls_acc_sched)
+			schedule_work(&battmgr->wls_acc_work);
 		return;
 	}
 
@@ -3380,6 +3589,23 @@ static int qcom_battmgr_oem_set_u32(struct qcom_battmgr *battmgr, u32 session,
 		.size = cpu_to_le32(sizeof(__le32)),
 	};
 
+	guard(mutex)(&battmgr->oem_transaction);
+	return qcom_battmgr_oem_exchange(battmgr, session, &req, sizeof(req),
+					 YLP_OEM_SET, property, submitted);
+}
+
+static int qcom_battmgr_oem_set_u64(struct qcom_battmgr *battmgr, u32 session,
+				    u32 property, u64 value, bool *submitted)
+{
+	struct qcom_battmgr_oem_set_request req = {
+		.hdr.owner = cpu_to_le32(YLP_OEM_OWNER),
+		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+		.hdr.opcode = cpu_to_le32(YLP_OEM_SET),
+		.property = cpu_to_le32(property),
+		.size = cpu_to_le32(sizeof(value)),
+	};
+
+	memcpy(req.data, &value, sizeof(value));
 	guard(mutex)(&battmgr->oem_transaction);
 	return qcom_battmgr_oem_exchange(battmgr, session, &req, sizeof(req),
 					 YLP_OEM_SET, property, submitted);
@@ -3600,6 +3826,610 @@ static int qcom_battmgr_oem_get_prop(struct qcom_battmgr *battmgr, u32 session,
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 
 	return ret;
+}
+
+/* YLP-W00 wireless TX (Magic-Pencil 3 reverse wireless charging). */
+struct ylp_wls_config_desc {
+	u32 id;
+	u32 table_idx;
+	bool need_ack;
+	const u8 *data;
+	u32 size;
+};
+
+static const struct ylp_wls_config_desc ylp_wls_configs[] = {
+	{ 24, 11, true, ylp_wls_priority_config, sizeof(ylp_wls_priority_config) },
+	{ 25, 12, true, ylp_wls_psy_config, sizeof(ylp_wls_psy_config) },
+	{ 50, 17, true, ylp_wls_acc_tx_config, sizeof(ylp_wls_acc_tx_config) },
+	{ 51, 29, true, ylp_wls_cps8601_tx_config, sizeof(ylp_wls_cps8601_tx_config) },
+	{ 52, 30, true, ylp_wls_mt5806_tx_config, sizeof(ylp_wls_mt5806_tx_config) },
+	{ 54, 36, false, ylp_wls_reverse_charge_config,
+	  sizeof(ylp_wls_reverse_charge_config) },
+};
+
+static const char *qcom_battmgr_wls_acc_state(int state)
+{
+	switch (state) {
+	case 0: return "DISCONNECTED";
+	case 1: return "CONNECTED";
+	case 2: return "PING_SUCC";
+	case 3: return "PING_ERR";
+	case 4: return "PING_TIMEOUT";
+	default: return "UNKNOWN";
+	}
+}
+
+static void qcom_battmgr_wls_acc_work(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr,
+						    wls_acc_work);
+	char t0[24], t1[24], t2[40], t3[24], t4[16], t5[16], t6[16];
+	char env0[64], env1[64], env2[96], env3[64], env4[64], env5[64], env6[64];
+	char payload[512], *envp[8];
+	unsigned long flags;
+	int state, n, rc;
+
+	if (!battmgr->wls_monitor_dev)
+		return;
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	memcpy(payload, battmgr->wls_acc_payload, sizeof(payload));
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	payload[sizeof(payload) - 1] = '\0';
+
+	n = sscanf(payload, "%23s %23s %39s %23s %15s %15s %15s",
+		   t0, t1, t2, t3, t4, t5, t6);
+	if (n < 7) {
+		dev_warn(battmgr->dev, "YLP WLS acc payload parse failed n=%d raw=%s\n",
+			 n, payload);
+		return;
+	}
+	if (kstrtoint(t1, 10, &state))
+		state = -1;
+	snprintf(env0, sizeof(env0), "DEVICENO=%s", t0);
+	snprintf(env1, sizeof(env1), "DEVICESTATE=%s", qcom_battmgr_wls_acc_state(state));
+	snprintf(env2, sizeof(env2), "DEVICEMAC=%s", t2);
+	snprintf(env3, sizeof(env3), "DEVICEMODELID=%s", t3);
+	snprintf(env4, sizeof(env4), "DEVICESUBMODELID=%s", t4);
+	snprintf(env5, sizeof(env5), "DEVICEVERSION=%s", t5);
+	snprintf(env6, sizeof(env6), "DEVICEBUSINESS=%s", t6);
+	envp[0] = env0;
+	envp[1] = env1;
+	envp[2] = env2;
+	envp[3] = env3;
+	envp[4] = env4;
+	envp[5] = env5;
+	envp[6] = env6;
+	envp[7] = NULL;
+	dev_info(battmgr->dev, "YLP WLS acc devno=%s state=%s mac=%s model=%s sub=%s ver=%s biz=%s\n",
+		 t0, qcom_battmgr_wls_acc_state(state), t2, t3, t4, t5, t6);
+	rc = kobject_uevent_env(&battmgr->wls_monitor_dev->kobj, KOBJ_CHANGE, envp);
+	if (rc)
+		dev_warn(battmgr->dev, "YLP WLS acc uevent failed: %d\n", rc);
+}
+
+static void qcom_battmgr_wls_config_work(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr,
+						    wls_config_work);
+	unsigned long flags;
+	bool retry_only, up, all_acked = true;
+	u32 session, tries;
+	size_t i;
+	int ret;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	up = battmgr->oem_enabled && battmgr->oem_up &&
+		!battmgr->oem_faulted && !battmgr->oem_retired &&
+		battmgr->oem_module_up_sent;
+	retry_only = battmgr->wls_cfg_retry_count > 0;
+	battmgr->wls_cfg_retry_count++;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	if (!up)
+		return;
+	if (!retry_only)
+		dev_info(battmgr->dev, "YLP WLS sending wireless configs\n");
+
+	session = pmic_glink_session(battmgr->oem_client);
+	for (i = 0; i < ARRAY_SIZE(ylp_wls_configs); i++) {
+		const struct ylp_wls_config_desc *cfg = &ylp_wls_configs[i];
+		bool acked;
+
+		if (retry_only && !cfg->need_ack)
+			continue;
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		acked = cfg->table_idx < ARRAY_SIZE(battmgr->wls_cfg_acked) &&
+			battmgr->wls_cfg_acked[cfg->table_idx];
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		if (retry_only && acked)
+			continue;
+
+		ret = qcom_battmgr_oem_update_config(battmgr, session, cfg->id,
+						     cfg->data, cfg->size, NULL);
+		if (ret) {
+			dev_warn_ratelimited(battmgr->dev,
+					     "YLP WLS config %u failed: %d\n",
+					     cfg->id, ret);
+		} else if (!retry_only || cfg->id == 51 || cfg->id == 52) {
+			dev_info(battmgr->dev, "YLP WLS config %u sent\n", cfg->id);
+		}
+	}
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(ylp_wls_configs); i++) {
+		const struct ylp_wls_config_desc *cfg = &ylp_wls_configs[i];
+
+		if (!cfg->need_ack)
+			continue;
+		if (!battmgr->wls_cfg_acked[cfg->table_idx])
+			all_acked = false;
+	}
+	tries = battmgr->wls_cfg_retry_count;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	if (all_acked) {
+		dev_info(battmgr->dev, "YLP WLS all wireless configs acked\n");
+		return;
+	}
+	if (tries < 20) {
+		mod_delayed_work(system_freezable_wq, &battmgr->wls_config_work,
+				 msecs_to_jiffies(2500));
+	} else {
+		dev_warn(battmgr->dev, "YLP WLS wireless config retry limit reached\n");
+	}
+}
+
+static int qcom_battmgr_wls_get_prop(struct qcom_battmgr *battmgr, u32 property,
+				     void *out, u32 size)
+{
+	u32 reply_size = 0;
+
+	if (!battmgr->oem_client || !battmgr->wls_probe_ok)
+		return -ENODEV;
+	memset(out, 0, size);
+	return qcom_battmgr_oem_get_prop(battmgr,
+					 pmic_glink_session(battmgr->oem_client),
+					 property, size, out, &reply_size);
+}
+
+static int qcom_battmgr_wls_set_prop(struct qcom_battmgr *battmgr, u32 property,
+				     u64 value)
+{
+	if (!battmgr->oem_client || !battmgr->wls_probe_ok)
+		return -ENODEV;
+	return qcom_battmgr_oem_set_u64(battmgr,
+					pmic_glink_session(battmgr->oem_client),
+					property, value, NULL);
+}
+
+#define YLP_WLS_ATTR_RO(_pfx, _name, _prop, _size)			\
+static ssize_t _pfx##_##_name##_show(struct device *dev,		\
+				     struct device_attribute *attr,	\
+				     char *buf)				\
+{									\
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);		\
+	u8 raw[16];							\
+	u32 val = 0;							\
+	qcom_battmgr_wls_get_prop(battmgr, _prop, raw, _size);		\
+	if ((_size) == 2)						\
+		val = get_unaligned_le16(raw);				\
+	else if ((_size) == 4)						\
+		val = get_unaligned_le32(raw);				\
+	return sysfs_emit(buf, "%u\n", val);				\
+}									\
+static struct device_attribute dev_attr_##_pfx##_##_name =		\
+	__ATTR(_name, 0444, _pfx##_##_name##_show, NULL)
+
+#define YLP_WLS_ATTR_RW_U64(_pfx, _name, _getprop, _getsize, _setprop, _base) \
+static ssize_t _pfx##_##_name##_show(struct device *dev,		\
+				     struct device_attribute *attr,	\
+				     char *buf)				\
+{									\
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);		\
+	u8 raw[16];							\
+	u32 val = 0;							\
+	qcom_battmgr_wls_get_prop(battmgr, _getprop, raw, _getsize);	\
+	if ((_getsize) == 2)						\
+		val = get_unaligned_le16(raw);				\
+	else if ((_getsize) == 4)					\
+		val = get_unaligned_le32(raw);				\
+	return sysfs_emit(buf, "%u\n", val);				\
+}									\
+static ssize_t _pfx##_##_name##_store(struct device *dev,		\
+				      struct device_attribute *attr,	\
+				      const char *buf, size_t count)	\
+{									\
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);		\
+	long long val;							\
+	int ret;							\
+	if (kstrtoll(buf, _base, &val))					\
+		return -EINVAL;						\
+	ret = qcom_battmgr_wls_set_prop(battmgr, _setprop, (u64)val);	\
+	if (ret)							\
+		dev_warn_ratelimited(battmgr->dev,			\
+				     "YLP WLS set prop %#x failed: %d\n", \
+				     _setprop, ret);			\
+	return count;							\
+}									\
+static struct device_attribute dev_attr_##_pfx##_##_name =		\
+	__ATTR(_name, 0644, _pfx##_##_name##_show, _pfx##_##_name##_store)
+
+static ssize_t ylp_wtx_tx_open_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	u32 val = 0;
+
+	qcom_battmgr_wls_get_prop(battmgr, 0x500, &val, sizeof(val));
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t ylp_wtx_tx_open_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	long long val;
+	unsigned long flags;
+	int ret;
+
+	if (kstrtoll(buf, 10, &val))
+		return -EINVAL;
+	if (val) {
+		spin_lock_irqsave(&battmgr->oem_lock, flags);
+		battmgr->wls_tx_status = 0;
+		battmgr->wls_prx = 0;
+		battmgr->wls_rx_type = 0;
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	}
+	ret = qcom_battmgr_wls_set_prop(battmgr, 0x500, (u64)val);
+	dev_info(battmgr->dev, "YLP WLS tx_open val=%lld rc=%d\n", val, ret);
+	return count;
+}
+
+static struct device_attribute dev_attr_ylp_wtx_tx_open =
+	__ATTR(tx_open, 0644, ylp_wtx_tx_open_show, ylp_wtx_tx_open_store);
+
+static ssize_t ylp_wtx_tx_status_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(battmgr->wls_tx_status));
+}
+
+static struct device_attribute dev_attr_ylp_wtx_tx_status =
+	__ATTR(tx_status, 0444, ylp_wtx_tx_status_show, NULL);
+
+YLP_WLS_ATTR_RO(ylp_wtx, tx_iin_avg, 0x502, 4);
+YLP_WLS_ATTR_RW_U64(ylp_wtx, dping_freq, 0x503, 2, 0x503, 10);
+YLP_WLS_ATTR_RW_U64(ylp_wtx, dping_interval, 0x504, 2, 0x504, 10);
+YLP_WLS_ATTR_RW_U64(ylp_wtx, max_fop, 0x505, 2, 0x505, 10);
+YLP_WLS_ATTR_RW_U64(ylp_wtx, min_fop, 0x506, 2, 0x506, 10);
+YLP_WLS_ATTR_RO(ylp_wtx, tx_fop, 0x507, 2);
+YLP_WLS_ATTR_RO(ylp_wtx, tx_handshake, 0x508, 4);
+
+static ssize_t ylp_wtx_stub_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "\n");
+}
+
+static ssize_t ylp_wtx_accept_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	return count;
+}
+
+static struct device_attribute dev_attr_ylp_wtx_log_interval =
+	__ATTR(log_interval, 0644, ylp_wtx_stub_show, ylp_wtx_accept_store);
+static struct device_attribute dev_attr_ylp_wtx_q_vals =
+	__ATTR(q_vals, 0644, ylp_wtx_stub_show, NULL);
+
+static ssize_t ylp_wtx_prx_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(battmgr->wls_prx));
+}
+
+static struct device_attribute dev_attr_ylp_wtx_prx =
+	__ATTR(prx, 0444, ylp_wtx_prx_show, NULL);
+
+static ssize_t ylp_wtx_rx_product_type_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(battmgr->wls_rx_type));
+}
+
+static struct device_attribute dev_attr_ylp_wtx_rx_product_type =
+	__ATTR(rx_product_type, 0444, ylp_wtx_rx_product_type_show, NULL);
+
+static ssize_t ylp_wtx_kp_power_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%x\n", READ_ONCE(battmgr->wls_kp_power));
+}
+
+static ssize_t ylp_wtx_kp_power_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	unsigned long long val;
+	int ret;
+
+	if (kstrtoull(buf, 16, &val))
+		return -EINVAL;
+	if (val > U32_MAX)
+		return -EINVAL;
+	WRITE_ONCE(battmgr->wls_kp_power, (u32)val);
+	ret = qcom_battmgr_wls_set_prop(battmgr, 0x538, val);
+	dev_info(battmgr->dev, "YLP WLS kp_power val=%#llx rc=%d\n", val, ret);
+	return count;
+}
+
+static struct device_attribute dev_attr_ylp_wtx_kp_power =
+	__ATTR(kp_power, 0644, ylp_wtx_kp_power_show, ylp_wtx_kp_power_store);
+
+static ssize_t ylp_wtx_kp_attach_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(battmgr->wls_kp_attach));
+}
+
+static ssize_t ylp_wtx_kp_attach_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	unsigned long long val;
+	int ret;
+
+	if (kstrtoull(buf, 10, &val) || val > U32_MAX)
+		return -EINVAL;
+	WRITE_ONCE(battmgr->wls_kp_attach, (u32)val);
+	ret = qcom_battmgr_wls_set_prop(battmgr, 0x537, val);
+	if (ret)
+		dev_warn_ratelimited(battmgr->dev,
+				     "YLP WLS kp_attach failed: %d\n", ret);
+	return count;
+}
+
+static struct device_attribute dev_attr_ylp_wtx_kp_attach =
+	__ATTR(kp_attach, 0644, ylp_wtx_kp_attach_show, ylp_wtx_kp_attach_store);
+
+YLP_WLS_ATTR_RW_U64(ylp_wtx, q_cali, 0x541, 2, 0x541, 10);
+YLP_WLS_ATTR_RO(ylp_wtx, q_cali_result, 0x542, 2);
+YLP_WLS_ATTR_RW_U64(ylp_wtx, q_scan, 0x544, 2, 0x544, 10);
+YLP_WLS_ATTR_RO(ylp_wtx, q_scan_support, 0x545, 2);
+
+static ssize_t ylp_wtx_q_cali_value_show(struct device *dev,
+					 struct device_attribute *attr,
+					 char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	u8 raw[16];
+
+	qcom_battmgr_wls_get_prop(battmgr, 0x543, raw, sizeof(raw));
+	return sysfs_emit(buf, "%u %u %u %u\n",
+			  get_unaligned_le32(raw), get_unaligned_le32(raw + 4),
+			  get_unaligned_le32(raw + 8), get_unaligned_le32(raw + 12));
+}
+
+static struct device_attribute dev_attr_ylp_wtx_q_cali_value =
+	__ATTR(q_cali_value, 0444, ylp_wtx_q_cali_value_show, NULL);
+static struct device_attribute dev_attr_ylp_wtx_pwr_info =
+	__ATTR(pwr_info, 0444, ylp_wtx_stub_show, NULL);
+static struct device_attribute dev_attr_ylp_wtx_off_chg_info =
+	__ATTR(off_chg_info, 0444, ylp_wtx_stub_show, NULL);
+static struct device_attribute dev_attr_ylp_wtx_qval =
+	__ATTR(qval, 0444, ylp_wtx_stub_show, NULL);
+
+static struct attribute *ylp_wtx_attrs[] = {
+	&dev_attr_ylp_wtx_tx_open.attr,
+	&dev_attr_ylp_wtx_tx_status.attr,
+	&dev_attr_ylp_wtx_tx_iin_avg.attr,
+	&dev_attr_ylp_wtx_dping_freq.attr,
+	&dev_attr_ylp_wtx_dping_interval.attr,
+	&dev_attr_ylp_wtx_max_fop.attr,
+	&dev_attr_ylp_wtx_min_fop.attr,
+	&dev_attr_ylp_wtx_tx_fop.attr,
+	&dev_attr_ylp_wtx_tx_handshake.attr,
+	&dev_attr_ylp_wtx_log_interval.attr,
+	&dev_attr_ylp_wtx_q_vals.attr,
+	&dev_attr_ylp_wtx_prx.attr,
+	&dev_attr_ylp_wtx_rx_product_type.attr,
+	&dev_attr_ylp_wtx_kp_power.attr,
+	&dev_attr_ylp_wtx_kp_attach.attr,
+	&dev_attr_ylp_wtx_q_cali.attr,
+	&dev_attr_ylp_wtx_q_cali_result.attr,
+	&dev_attr_ylp_wtx_q_cali_value.attr,
+	&dev_attr_ylp_wtx_q_scan.attr,
+	&dev_attr_ylp_wtx_q_scan_support.attr,
+	&dev_attr_ylp_wtx_pwr_info.attr,
+	&dev_attr_ylp_wtx_off_chg_info.attr,
+	&dev_attr_ylp_wtx_qval.attr,
+	NULL,
+};
+static const struct attribute_group ylp_wtx_group = { .attrs = ylp_wtx_attrs };
+
+static ssize_t ylp_waux_tx_open_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	u32 val = 0;
+
+	qcom_battmgr_wls_get_prop(battmgr, 0x539, &val, sizeof(val));
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t ylp_waux_tx_open_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	long long val;
+	int ret;
+
+	if (kstrtoll(buf, 10, &val))
+		return -EINVAL;
+	ret = qcom_battmgr_wls_set_prop(battmgr, 0x539, (u64)val);
+	dev_info(battmgr->dev, "YLP WLS aux tx_open val=%lld rc=%d\n", val, ret);
+	return count;
+}
+
+static struct device_attribute dev_attr_ylp_waux_tx_open =
+	__ATTR(tx_open, 0644, ylp_waux_tx_open_show, ylp_waux_tx_open_store);
+
+static ssize_t ylp_waux_tx_status_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(battmgr->wls_aux_tx_status));
+}
+
+static struct device_attribute dev_attr_ylp_waux_tx_status =
+	__ATTR(tx_status, 0444, ylp_waux_tx_status_show, NULL);
+YLP_WLS_ATTR_RO(ylp_waux, tx_iin_avg, 0x502, 4);
+
+static struct attribute *ylp_waux_attrs[] = {
+	&dev_attr_ylp_waux_tx_open.attr,
+	&dev_attr_ylp_waux_tx_status.attr,
+	&dev_attr_ylp_waux_tx_iin_avg.attr,
+	NULL,
+};
+static const struct attribute_group ylp_waux_group = { .attrs = ylp_waux_attrs };
+
+static void qcom_battmgr_wls_cleanup(struct qcom_battmgr *battmgr)
+{
+	if (battmgr->wls_monitor_dev) {
+		device_destroy(battmgr->wls_acc_class, battmgr->wls_monitor_dev->devt);
+		battmgr->wls_monitor_dev = NULL;
+	}
+	if (battmgr->wls_acc_class) {
+		class_destroy(battmgr->wls_acc_class);
+		battmgr->wls_acc_class = NULL;
+	}
+	if (battmgr->wls_wtx_dev) {
+		sysfs_remove_group(&battmgr->wls_wtx_dev->kobj, &ylp_wtx_group);
+		device_destroy(battmgr->wls_hw_power_class, battmgr->wls_wtx_dev->devt);
+		battmgr->wls_wtx_dev = NULL;
+	}
+	if (battmgr->wls_waux_dev) {
+		sysfs_remove_group(&battmgr->wls_waux_dev->kobj, &ylp_waux_group);
+		device_destroy(battmgr->wls_hw_power_class, battmgr->wls_waux_dev->devt);
+		battmgr->wls_waux_dev = NULL;
+	}
+	if (battmgr->wls_charger_dev) {
+		device_destroy(battmgr->wls_hw_power_class, battmgr->wls_charger_dev->devt);
+		battmgr->wls_charger_dev = NULL;
+	}
+	if (battmgr->wls_hw_power_class) {
+		class_destroy(battmgr->wls_hw_power_class);
+		battmgr->wls_hw_power_class = NULL;
+	}
+	battmgr->wls_probe_ok = false;
+}
+
+static int qcom_battmgr_wls_probe(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	INIT_WORK(&battmgr->wls_acc_work, qcom_battmgr_wls_acc_work);
+	INIT_DELAYED_WORK(&battmgr->wls_config_work,
+			  qcom_battmgr_wls_config_work);
+
+	battmgr->wls_hw_power_class = class_create("hw_power");
+	if (IS_ERR(battmgr->wls_hw_power_class)) {
+		ret = PTR_ERR(battmgr->wls_hw_power_class);
+		battmgr->wls_hw_power_class = NULL;
+		dev_warn(battmgr->dev, "YLP WLS class hw_power failed: %d\n", ret);
+		return ret;
+	}
+	battmgr->wls_charger_dev = device_create(battmgr->wls_hw_power_class,
+						 NULL, 0, battmgr, "charger");
+	if (IS_ERR(battmgr->wls_charger_dev)) {
+		ret = PTR_ERR(battmgr->wls_charger_dev);
+		battmgr->wls_charger_dev = NULL;
+		goto err;
+	}
+	battmgr->wls_wtx_dev = device_create(battmgr->wls_hw_power_class,
+					     battmgr->wls_charger_dev, 0,
+					     battmgr, "wireless_tx");
+	if (IS_ERR(battmgr->wls_wtx_dev)) {
+		ret = PTR_ERR(battmgr->wls_wtx_dev);
+		battmgr->wls_wtx_dev = NULL;
+		goto err;
+	}
+	battmgr->wls_waux_dev = device_create(battmgr->wls_hw_power_class,
+					      battmgr->wls_charger_dev, 0,
+					      battmgr, "wireless_aux_tx");
+	if (IS_ERR(battmgr->wls_waux_dev)) {
+		ret = PTR_ERR(battmgr->wls_waux_dev);
+		battmgr->wls_waux_dev = NULL;
+		goto err;
+	}
+	ret = sysfs_create_group(&battmgr->wls_wtx_dev->kobj, &ylp_wtx_group);
+	if (ret)
+		goto err;
+	sysfs_group_change_owner(&battmgr->wls_wtx_dev->kobj, &ylp_wtx_group,
+				 KUIDT_INIT(1000), KGIDT_INIT(1000));
+	ret = sysfs_create_group(&battmgr->wls_waux_dev->kobj, &ylp_waux_group);
+	if (ret)
+		goto err;
+	sysfs_group_change_owner(&battmgr->wls_waux_dev->kobj, &ylp_waux_group,
+				 KUIDT_INIT(1000), KGIDT_INIT(1000));
+
+	battmgr->wls_acc_class = class_create("hw_accessory");
+	if (IS_ERR(battmgr->wls_acc_class)) {
+		ret = PTR_ERR(battmgr->wls_acc_class);
+		battmgr->wls_acc_class = NULL;
+		goto err;
+	}
+	battmgr->wls_monitor_dev = device_create(battmgr->wls_acc_class, NULL, 0,
+						 battmgr, "monitor");
+	if (IS_ERR(battmgr->wls_monitor_dev)) {
+		ret = PTR_ERR(battmgr->wls_monitor_dev);
+		battmgr->wls_monitor_dev = NULL;
+		goto err;
+	}
+	battmgr->wls_probe_ok = true;
+	return 0;
+
+err:
+	dev_warn(battmgr->dev, "YLP WLS sysfs setup failed: %d\n", ret);
+	qcom_battmgr_wls_cleanup(battmgr);
+	return ret;
+}
+
+static void qcom_battmgr_wls_start(struct qcom_battmgr *battmgr)
+{
+	unsigned long flags;
+	bool start = false;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_enabled && battmgr->oem_up &&
+	    !battmgr->oem_faulted && !battmgr->oem_retired &&
+	    battmgr->oem_module_up_sent && battmgr->wls_probe_ok &&
+	    !battmgr->wls_config_started) {
+		battmgr->wls_config_started = true;
+		start = true;
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	if (start)
+		mod_delayed_work(system_freezable_wq, &battmgr->wls_config_work,
+				 msecs_to_jiffies(100));
 }
 
 static void qcom_battmgr_oem_announce_failed(struct qcom_battmgr *battmgr,
@@ -3868,6 +4698,7 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 		if (ret)
 			qcom_battmgr_oem_announce_failed(battmgr, ret);
 	}
+	qcom_battmgr_wls_start(battmgr);
 }
 
 static void qcom_battmgr_oem_dc_work(struct work_struct *work)
@@ -4002,6 +4833,9 @@ static void qcom_battmgr_oem_stop(void *data)
 	cancel_delayed_work_sync(&battmgr->oem_announce);
 	if (battmgr->oem_dc_auto_enabled)
 		cancel_delayed_work_sync(&battmgr->oem_dc_work);
+	cancel_delayed_work_sync(&battmgr->wls_config_work);
+	cancel_work_sync(&battmgr->wls_acc_work);
+	qcom_battmgr_wls_cleanup(battmgr);
 }
 
 static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
@@ -4042,6 +4876,13 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		battmgr->oem_notify_bad_len = 0;
 		battmgr->oem_dc_guard_off = false;
 		battmgr->oem_dc_guard_temp = 0;
+		memset(battmgr->wls_cfg_acked, 0, sizeof(battmgr->wls_cfg_acked));
+		battmgr->wls_cfg_retry_count = 0;
+		battmgr->wls_config_started = false;
+		battmgr->wls_tx_status = 0;
+		battmgr->wls_aux_tx_status = 0;
+		battmgr->wls_prx = 0;
+		battmgr->wls_rx_type = 0;
 		WRITE_ONCE(battmgr->ylp_power_guard_off, false);
 		WRITE_ONCE(battmgr->ylp_last_power_mw, 0);
 		WRITE_ONCE(battmgr->ylp_last_current_ma, 0);
@@ -4765,6 +5606,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			battmgr->oem_client = NULL;
 			battmgr->oem_enabled = false;
 		} else {
+			qcom_battmgr_wls_probe(battmgr);
 			ret = devm_device_add_group(dev,
 						    &qcom_battmgr_oem_group);
 			if (ret)
