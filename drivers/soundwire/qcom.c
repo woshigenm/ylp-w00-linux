@@ -203,6 +203,7 @@ struct qcom_swrm_ctrl {
 	/* Port alloc/free lock */
 	struct mutex port_lock;
 	struct clk *hclk;
+	bool hclk_enabled;
 	int irq;
 	u32 ee;
 	unsigned int version;
@@ -1686,6 +1687,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	ret = clk_prepare_enable(ctrl->hclk);
 	if (ret)
 		goto err_init;
+	ctrl->hclk_enabled = true;
 
 	ctrl->dev = dev;
 	dev_set_drvdata(&pdev->dev, ctrl);
@@ -1723,9 +1725,16 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	ctrl->reg_read(ctrl, SWRM_COMP_HW_VERSION, &ctrl->version);
 	qcom_swrm_set_ee_register_layout(ctrl, data);
 
+	/*
+	 * Leave the trigger type to the DT (GIC_SPI IRQ_TYPE_LEVEL_HIGH).
+	 * Passing IRQF_TRIGGER_RISING overrides the mapping trigger; after an
+	 * ADSP PDR reset unbinds and re-probes this driver, of_irq_get() then
+	 * fails with a trigger type mismatch (ENXIO) because the existing
+	 * virq mapping is edge-triggered while the firmware interrupt spec is
+	 * level-high.
+	 */
 	ret = devm_request_threaded_irq(dev, ctrl->irq, NULL,
 					qcom_swrm_irq_handler,
-					IRQF_TRIGGER_RISING |
 					IRQF_ONESHOT,
 					"soundwire", ctrl);
 	if (ret) {
@@ -1787,7 +1796,10 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 err_master_add:
 	sdw_bus_master_delete(&ctrl->bus);
 err_clk:
-	clk_disable_unprepare(ctrl->hclk);
+	if (ctrl->hclk_enabled) {
+		clk_disable_unprepare(ctrl->hclk);
+		ctrl->hclk_enabled = false;
+	}
 err_init:
 	return ret;
 }
@@ -1796,8 +1808,12 @@ static void qcom_swrm_remove(struct platform_device *pdev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(&pdev->dev);
 
+	pm_runtime_disable(&pdev->dev);
 	sdw_bus_master_delete(&ctrl->bus);
-	clk_disable_unprepare(ctrl->hclk);
+	if (ctrl->hclk_enabled) {
+		clk_disable_unprepare(ctrl->hclk);
+		ctrl->hclk_enabled = false;
+	}
 }
 
 /* On this board each enabled link has one fixed WCD939x slave. Check
@@ -1864,6 +1880,7 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 		dev_err(dev, "failed to enable interface clock: %d\n", ret);
 		return ret;
 	}
+	ctrl->hclk_enabled = true;
 	if (irqd_irq_disabled(irq_get_irq_data(ctrl->irq)))
 		enable_irq(ctrl->irq);
 
@@ -2003,7 +2020,10 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 
 	if (!irqd_irq_disabled(irq_get_irq_data(ctrl->irq)))
 		disable_irq(ctrl->irq);
-	clk_disable_unprepare(ctrl->hclk);
+	if (ctrl->hclk_enabled) {
+		clk_disable_unprepare(ctrl->hclk);
+		ctrl->hclk_enabled = false;
+	}
 
 	usleep_range(300, 305);
 
