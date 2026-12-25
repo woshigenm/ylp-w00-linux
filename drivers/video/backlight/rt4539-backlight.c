@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/leds.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -21,6 +22,7 @@ struct rt4539_backlight {
 	struct i2c_client *client;
 	struct gpio_desc *enable_gpio;
 	struct backlight_device *bd;
+	struct led_classdev led;
 	struct list_head node;
 	bool owns_panel_bd;
 };
@@ -142,10 +144,9 @@ static const struct backlight_ops rt4539_backlight_ops = {
 	.update_status = rt4539_update_status,
 };
 
-static int rt4539_panel_update_status(struct backlight_device *bd)
+static int rt4539_set_all_brightness(unsigned int brightness)
 {
 	struct rt4539_backlight *bl;
-	unsigned int brightness = backlight_get_brightness(bd);
 	int ret = 0;
 
 	mutex_lock(&rt4539_shared_lock);
@@ -162,6 +163,17 @@ static int rt4539_panel_update_status(struct backlight_device *bd)
 	mutex_unlock(&rt4539_shared_lock);
 
 	return ret;
+}
+
+static int rt4539_panel_update_status(struct backlight_device *bd)
+{
+	return rt4539_set_all_brightness(backlight_get_brightness(bd));
+}
+
+static int rt4539_led_set_brightness(struct led_classdev *led_cdev,
+				     enum led_brightness brightness)
+{
+	return rt4539_set_all_brightness(brightness);
 }
 
 static const struct backlight_ops rt4539_panel_backlight_ops = {
@@ -303,6 +315,28 @@ static int rt4539_probe(struct i2c_client *client)
 		bl->owns_panel_bd = true;
 	}
 	mutex_unlock(&rt4539_shared_lock);
+
+	if (bl->owns_panel_bd) {
+		/*
+		 * Honor's HwLightsService reads this legacy LED class node to
+		 * detect a 12-bit backlight; without it, it falls back to 8-bit
+		 * range and reports a clamped auto-brightness float to SystemUI.
+		 */
+		bl->led.name = "lcd_backlight0";
+		bl->led.max_brightness = RT4539_MAX_BRIGHTNESS;
+		bl->led.brightness = bd->props.brightness;
+		bl->led.brightness_set_blocking = rt4539_led_set_brightness;
+		ret = devm_led_classdev_register(dev, &bl->led);
+		if (ret) {
+			mutex_lock(&rt4539_shared_lock);
+			list_del(&bl->node);
+			rt4539_panel_bd = NULL;
+			bl->owns_panel_bd = false;
+			mutex_unlock(&rt4539_shared_lock);
+			return dev_err_probe(dev, ret,
+					     "failed to register lcd_backlight0 LED\n");
+		}
+	}
 
 	return 0;
 }
