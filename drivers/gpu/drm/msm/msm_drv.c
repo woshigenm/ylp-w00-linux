@@ -18,6 +18,8 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_of.h>
 
+#include "../drm_crtc_internal.h"
+
 #include "msm_drv.h"
 #include "msm_debugfs.h"
 #include "msm_gem.h"
@@ -884,6 +886,29 @@ static int msm_ioctl_sde_noop(struct drm_device *dev, void *data,
 	return 0;
 }
 
+static int msm_ioctl_rmfb2(struct drm_device *dev, void *data,
+			   struct drm_file *file)
+{
+	struct drm_mode_closefb req = { };
+	u32 fb_id;
+
+	if (!data)
+		return -EINVAL;
+	fb_id = *(u32 *)data;
+	if (!fb_id)
+		return -EINVAL;
+
+	/*
+	 * SDM releases framebuffers as soon as they are superseded, while the
+	 * active planes may still reference them.  Drop the file reference and
+	 * let the plane reference free the buffer after the next flip; forcing
+	 * an atomic removal here disables active planes and makes concurrent
+	 * commits fail with -EINVAL.
+	 */
+	req.fb_id = fb_id;
+	return drm_mode_closefb_ioctl(dev, &req, file);
+}
+
 static int msm_ioctl_get_pid(struct drm_device *dev, void *data,
 			     struct drm_file *file)
 {
@@ -913,7 +938,7 @@ static const struct drm_ioctl_desc msm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_PERFCNTR_CONFIG,   msm_ioctl_perfcntr_config,    DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_REGISTER_EVENT,   msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_DEREGISTER_EVENT, msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(MSM_RMFB2,           msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_RMFB2,           msm_ioctl_rmfb2,        DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_POWER_CTRL,      msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_DISPLAY_HINT,    msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_EARLY_EPT,       msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
