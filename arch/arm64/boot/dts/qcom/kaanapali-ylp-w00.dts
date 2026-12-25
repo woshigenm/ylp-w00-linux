@@ -3388,4 +3388,8 @@
 	};
 };
 
+#ifdef YLP_CAMX_CAMERA
+#include "kaanapali-ylp-w00-camx-camera.dtsi"
+#else
 #include "kaanapali-ylp-w00-camera.dtsi"
+#endif

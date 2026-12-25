@@ -71,8 +71,10 @@ dtb-$(CONFIG_ARCH_QCOM)	+= kaanapali-mtp.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= kaanapali-qrd.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= kaanapali-xiaomi-nezha-cn.dtb kaanapali-xiaomi-nezha-eea.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= kaanapali-ylp-w00.dtb
+dtb-$(CONFIG_ARCH_QCOM)	+= kaanapali-ylp-w00-camx.dtb
 
 DTC_FLAGS_kaanapali-ylp-w00 := -@
+DTC_FLAGS_kaanapali-ylp-w00-camx := -@
 dtb-$(CONFIG_ARCH_QCOM)	+= kalambo-crd.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= lemans-evk.dtb
 

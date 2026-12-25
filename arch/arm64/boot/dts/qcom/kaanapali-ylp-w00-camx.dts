@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * YLP-W00 CamX variant DTB: same board as kaanapali-ylp-w00.dts with the
+ * vendor camera nodes replacing the mainline CAMSS/sensor nodes.
+ */
+
+#define YLP_CAMX_CAMERA 1
+#include "kaanapali-ylp-w00.dts"
