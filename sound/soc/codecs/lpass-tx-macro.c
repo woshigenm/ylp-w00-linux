@@ -3110,7 +3110,6 @@ static struct platform_driver tx_macro_driver = {
 	.driver = {
 		.name = "tx_macro",
 		.of_match_table = tx_macro_dt_match,
-		.suppress_bind_attrs = true,
 		.pm = pm_ptr(&tx_macro_pm_ops),
 	},
 	.probe = tx_macro_probe,

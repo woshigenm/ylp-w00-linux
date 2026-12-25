@@ -2258,7 +2258,6 @@ static struct platform_driver va_macro_driver = {
 	.driver = {
 		.name = "va_macro",
 		.of_match_table = va_macro_dt_match,
-		.suppress_bind_attrs = true,
 		.pm = pm_ptr(&va_macro_pm_ops),
 	},
 	.probe = va_macro_probe,
