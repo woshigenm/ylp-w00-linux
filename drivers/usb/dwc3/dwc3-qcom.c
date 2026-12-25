@@ -831,6 +831,19 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
 	int ret;
 
 	if (dwc3_qcom_keep_gadget_alive(qcom)) {
+		/*
+		 * The keepalive path leaves the DWC3/PHY powered and does not
+		 * soft-disconnect, but system suspend masks the non-wakeup DWC3
+		 * IRQ (no device-mode wake IRQ is armed). A host that already
+		 * enumerated the gadget would then time out on EP0 while the AP
+		 * sleeps and reset the port. Abort this s2idle attempt instead
+		 * so USB remains responsive; wall charging (not connected)
+		 * still enters s2idle through the keepalive path.
+		 */
+		if (dwc->connected) {
+			qcom->keep_alive = false;
+			return -EBUSY;
+		}
 		qcom->keep_alive = true;
 		return 0;
 	}
