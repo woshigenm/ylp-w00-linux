@@ -218,6 +218,15 @@ struct ffs_data {
 	struct ffs_function		*func;
 
 	/*
+	 * Pending endpoint enable for a no_disconnect instance that stayed
+	 * bound across a host reset and daemon close/reopen.  The daemon
+	 * rewrites descriptors asynchronously; endpoints are enabled once the
+	 * instance becomes FFS_ACTIVE again.
+	 */
+	struct ffs_function		*pending_func;
+	bool				enable_pending;
+
+	/*
 	 * Device name, write once when file system is mounted.
 	 * Intended for user to read if she wants.
 	 */
