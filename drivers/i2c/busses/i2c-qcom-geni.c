@@ -903,8 +903,13 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 	/*
 	 * If number of write messages are two and higher then
 	 * configure hardware for multi descriptor transfers with BEI.
+	 * Boards with qcom,no-multi-desc keep the GPI engine but submit
+	 * one interrupt-driven descriptor per message; this avoids a
+	 * long BEI batch stalling when a camera init table emits hundreds
+	 * of tiny non-contiguous writes.
 	 */
-	if (num >= QCOM_I2C_MIN_NUM_OF_MSGS_MULTI_DESC) {
+	if (num >= QCOM_I2C_MIN_NUM_OF_MSGS_MULTI_DESC &&
+	    !of_property_read_bool(gi2c->se.dev->of_node, "qcom,no-multi-desc")) {
 		gi2c->is_tx_multi_desc_xfer = true;
 		for (i = 0; i < num; i++) {
 			if (msgs[i].flags & I2C_M_RD) {
