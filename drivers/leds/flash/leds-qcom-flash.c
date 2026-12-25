@@ -12,6 +12,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <media/v4l2-flash-led-class.h>
+#include <linux/soc/qcom/leds-qcom-flash.h>
 
 /* registers definitions */
 #define FLASH_REVISION_REG		0x00
@@ -967,6 +968,19 @@ static void qcom_flash_led_remove(struct platform_device *pdev)
 
 	mutex_destroy(&flash_data->lock);
 }
+
+int qcom_flash_led_get_max_avail_current(struct led_classdev *led_cdev,
+					 int *max_current_ma)
+{
+	struct led_classdev_flash *fled_cdev = lcdev_to_flcdev(led_cdev);
+	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
+
+	*max_current_ma = min_t(u32, led->max_flash_current_ma,
+				FLASH_CURRENT_MAX_UA / UA_PER_MA);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_led_get_max_avail_current);
 
 static const struct of_device_id qcom_flash_led_match_table[] = {
 	{ .compatible = "qcom,spmi-flash-led" },
