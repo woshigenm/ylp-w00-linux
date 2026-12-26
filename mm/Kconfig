@@ -1533,6 +1533,19 @@ config PTDUMP
 	bool
 
 
+config YLP_HUGEPAGE_POOL
+	bool "YLP-W00 2MiB frozen-page hugepage pool"
+	depends on TRANSPARENT_HUGEPAGE
+	depends on 64BIT
+	default n
+	help
+	  In-tree 2MiB (order-9) hugepage pool built on the frozen page
+	  allocator interfaces.  Reserved order-9 compound pages are served
+	  to movable/compound order-9 frozen allocations (for example shmem
+	  THP and khugepaged collapse) and reclaimed after the normal folio
+	  release path.  This is a YLP-W00 prototype and is not required for
+	  normal operation; keep it disabled unless explicitly testing it.
+
 source "mm/damon/Kconfig"
 
 endmenu

@@ -2,13 +2,35 @@
 
 #define pr_fmt(fmt) "gunyah_vm_mgr: " fmt
 
+#include <linux/bits.h>
+#include <linux/compat.h>
+#include <linux/delay.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/err.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/ioctl.h>
 #include <linux/list.h>
+#include <linux/miscdevice.h>
 #include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
+
 #include <uapi/linux/gunyah.h>
 
 #include "rsc_mgr.h"
 #include "vm_mgr.h"
+
+/*
+ * Runtime SHARE parcels are stored on the VM and reclaimed either explicitly
+ * through GHSM_UNSHARE_BLOB or when the VM is released. Keep the user-visible
+ * label in @label for lookup; namespace the RM parcel label so runtime shares
+ * cannot collide with boot memory-region labels (crosvm uses MemSlots there).
+ */
+#define GUNYAH_RUNTIME_LABEL_NS	BIT(31)
 
 struct gunyah_runtime_parcel {
 	struct list_head list;
@@ -16,15 +38,42 @@ struct gunyah_runtime_parcel {
 	struct page **pages;
 	unsigned long npages;
 	u64 guest_phys_addr;
+	u32 label;
+	bool has_label;
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attachment;
+	struct sg_table *sgt;
 };
 
-static void gunyah_runtime_parcel_free(struct gunyah_runtime_parcel *rp)
+static struct miscdevice gunyah_share_dev;
+static bool gunyah_share_registered;
+
+static void gunyah_runtime_free_parcel_buffers(struct gunyah_runtime_parcel *rp)
 {
-	unpin_user_pages(rp->pages, rp->npages);
 	kvfree(rp->pages);
 	kvfree(rp->parcel.mem_entries);
 	kfree(rp->parcel.acl_entries);
 	kfree(rp);
+}
+
+static void gunyah_runtime_parcel_free(struct gunyah_runtime_parcel *rp)
+{
+	if (rp->dmabuf) {
+		if (rp->sgt) {
+			dma_buf_unmap_sgt_unlocked(rp->attachment, rp->sgt,
+						   DMA_BIDIRECTIONAL);
+			rp->sgt = NULL;
+		}
+		if (rp->attachment) {
+			dma_buf_detach(rp->dmabuf, rp->attachment);
+			rp->attachment = NULL;
+		}
+		dma_buf_put(rp->dmabuf);
+		rp->dmabuf = NULL;
+	} else if (rp->pages) {
+		unpin_user_pages(rp->pages, rp->npages);
+	}
+	gunyah_runtime_free_parcel_buffers(rp);
 }
 
 static u8 gunyah_runtime_acl_perms(u32 flags)
@@ -40,52 +89,56 @@ static u8 gunyah_runtime_acl_perms(u32 flags)
 	return perms;
 }
 
-int gunyah_vm_runtime_share(struct gunyah_vm *ghvm, struct gunyah_runtime_share *req)
+static int gunyah_runtime_validate_flags(u32 flags)
+{
+	if (!(flags & GUNYAH_MEM_ALLOW_RWX) ||
+	    (flags & ~GUNYAH_MEM_ALLOW_RWX))
+		return -EINVAL;
+	return 0;
+}
+
+static struct gunyah_runtime_parcel *
+gunyah_runtime_build_gup(u64 uaddr, u64 size, u64 guest_phys_addr, u32 label,
+			 bool has_label, u32 flags)
 {
 	struct gunyah_runtime_parcel *rp;
 	struct gunyah_rm_mem_entry *entry;
 	unsigned long i, entries = 0;
-	u16 host_vmid;
-	int pinned, ret;
+	unsigned int gup_flags = FOLL_LONGTERM;
+	long pinned;
+	int ret;
 
-	if (!req->size || !PAGE_ALIGNED(req->size) ||
-	    !PAGE_ALIGNED(req->userspace_addr) ||
-	    !PAGE_ALIGNED(req->guest_phys_addr))
-		return -EINVAL;
-	if (!(req->flags & GUNYAH_MEM_ALLOW_RWX) || (req->flags & ~GUNYAH_MEM_ALLOW_RWX))
-		return -EINVAL;
-	if (ghvm->mm_s != current->mm)
-		return -EPERM;
-
-	ret = gunyah_rm_get_vmid(ghvm->rm, &host_vmid);
-	if (ret)
-		return ret;
-
-	rp = kzalloc(sizeof(*rp), GFP_KERNEL_ACCOUNT);
+	rp = kzalloc_obj(*rp, GFP_KERNEL_ACCOUNT);
 	if (!rp)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 
-	rp->npages = req->size >> PAGE_SHIFT;
-	rp->guest_phys_addr = req->guest_phys_addr;
+	INIT_LIST_HEAD(&rp->list);
+	rp->npages = size >> PAGE_SHIFT;
+	rp->guest_phys_addr = guest_phys_addr;
+	rp->label = label;
+	rp->has_label = has_label;
+
 	rp->pages = kvcalloc(rp->npages, sizeof(*rp->pages), GFP_KERNEL_ACCOUNT);
-	rp->parcel.mem_entries = kvcalloc(rp->npages, sizeof(*rp->parcel.mem_entries),
+	rp->parcel.mem_entries = kvcalloc(rp->npages,
+					  sizeof(*rp->parcel.mem_entries),
 					  GFP_KERNEL_ACCOUNT);
-	rp->parcel.acl_entries = kcalloc(2, sizeof(*rp->parcel.acl_entries), GFP_KERNEL_ACCOUNT);
-	if (!rp->pages || !rp->parcel.mem_entries || !rp->parcel.acl_entries) {
+	if (!rp->pages || !rp->parcel.mem_entries) {
 		ret = -ENOMEM;
-		goto free;
+		goto free_arrays;
 	}
 
-	pinned = pin_user_pages_fast(req->userspace_addr, rp->npages,
-				     FOLL_LONGTERM | FOLL_WRITE, rp->pages);
+	if (flags & GUNYAH_MEM_ALLOW_WRITE)
+		gup_flags |= FOLL_WRITE;
+
+	pinned = pin_user_pages_fast(uaddr, rp->npages, gup_flags, rp->pages);
 	if (pinned < 0) {
 		ret = pinned;
-		goto free;
+		goto free_arrays;
 	}
 	if (pinned != rp->npages) {
 		unpin_user_pages(rp->pages, pinned);
 		ret = -EFAULT;
-		goto free;
+		goto free_arrays;
 	}
 
 	for (i = 0; i < rp->npages; i++) {
@@ -101,37 +154,373 @@ int gunyah_vm_runtime_share(struct gunyah_vm *ghvm, struct gunyah_runtime_share 
 		entry->phys_addr = cpu_to_le64(pa);
 		entry->size = cpu_to_le64(PAGE_SIZE);
 	}
-
 	rp->parcel.n_mem_entries = entries;
-	rp->parcel.mem_type = GUNYAH_RM_MEM_TYPE_NORMAL;
-	rp->parcel.n_acl_entries = 2;
-	rp->parcel.acl_entries[0].vmid = cpu_to_le16(ghvm->vmid);
-	rp->parcel.acl_entries[0].perms = gunyah_runtime_acl_perms(req->flags);
-	rp->parcel.acl_entries[1].vmid = cpu_to_le16(host_vmid);
-	rp->parcel.acl_entries[1].perms = GUNYAH_RM_ACL_R | GUNYAH_RM_ACL_W | GUNYAH_RM_ACL_X;
-	rp->parcel.mem_handle = GUNYAH_MEM_HANDLE_INVAL;
+	return rp;
 
-	ret = gunyah_rm_mem_share(ghvm->rm, &rp->parcel);
-	if (ret) {
-		unpin_user_pages(rp->pages, rp->npages);
-		goto free;
+free_arrays:
+	gunyah_runtime_free_parcel_buffers(rp);
+	return ERR_PTR(ret);
+}
+
+static struct gunyah_runtime_parcel *
+gunyah_runtime_build_dmabuf(int dmabuf_fd, u64 offset, u64 size,
+			    u64 guest_phys_addr, u32 label, bool has_label)
+{
+	struct gunyah_runtime_parcel *rp;
+	struct gunyah_rm_mem_entry *entries;
+	struct dma_buf_attachment *attachment;
+	struct dma_buf *dmabuf;
+	struct scatterlist *sg;
+	struct sg_table *sgt;
+	size_t n_entries = 0;
+	u64 skip, remain;
+	unsigned int i;
+	int ret;
+
+	dmabuf = dma_buf_get(dmabuf_fd);
+	if (IS_ERR(dmabuf)) {
+		ret = PTR_ERR(dmabuf);
+		/* Tell userspace that an ordinary fd should use GHSM_SHARE_BLOB. */
+		return ERR_PTR(ret == -EINVAL ? -ENOTTY : ret);
+	}
+	if (offset > dmabuf->size || size > dmabuf->size - offset) {
+		dma_buf_put(dmabuf);
+		return ERR_PTR(-EINVAL);
 	}
 
-	req->handle = rp->parcel.mem_handle;
-	dev_info(ghvm->parent, "VM %u: runtime share gpa %#llx size %#llx entries %lu -> handle %u\n",
-		 ghvm->vmid, req->guest_phys_addr, req->size, entries, req->handle);
+	attachment = dma_buf_attach(dmabuf, gunyah_share_dev.this_device);
+	if (IS_ERR(attachment)) {
+		ret = PTR_ERR(attachment);
+		dma_buf_put(dmabuf);
+		return ERR_PTR(ret);
+	}
+
+	rp = kzalloc_obj(*rp, GFP_KERNEL_ACCOUNT);
+	if (!rp) {
+		ret = -ENOMEM;
+		goto err_detach;
+	}
+	INIT_LIST_HEAD(&rp->list);
+	rp->npages = size >> PAGE_SHIFT;
+	rp->guest_phys_addr = guest_phys_addr;
+	rp->label = label;
+	rp->has_label = has_label;
+	rp->dmabuf = dmabuf;
+	rp->attachment = attachment;
+
+	sgt = dma_buf_map_sgt_unlocked(attachment, DMA_BIDIRECTIONAL);
+	if (IS_ERR_OR_NULL(sgt)) {
+		ret = sgt ? PTR_ERR(sgt) : -EINVAL;
+		gunyah_runtime_parcel_free(rp);
+		return ERR_PTR(ret);
+	}
+	rp->sgt = sgt;
+	if (!sgt->nents) {
+		ret = -EINVAL;
+		goto err_free_rp;
+	}
+
+	entries = kvcalloc(sgt->nents, sizeof(*entries), GFP_KERNEL_ACCOUNT);
+	if (!entries) {
+		ret = -ENOMEM;
+		goto err_free_rp;
+	}
+	rp->parcel.mem_entries = entries;
+
+	skip = offset;
+	remain = size;
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 phys, take, len;
+
+		if (!remain)
+			break;
+		len = sg_dma_len(sg);
+		phys = sg_dma_address(sg);
+		if (skip >= len) {
+			skip -= len;
+			continue;
+		}
+		phys += skip;
+		take = min_t(u64, len - skip, remain);
+		if (!IS_ALIGNED(phys, PAGE_SIZE) || !IS_ALIGNED(take, PAGE_SIZE)) {
+			pr_err("runtime SHARE_DMABUF label=%u: unaligned SG phys=%#llx len=%#llx\n",
+			       label, phys, take);
+			ret = -EINVAL;
+			goto err_free_rp;
+		}
+		if (n_entries &&
+		    le64_to_cpu(entries[n_entries - 1].phys_addr) +
+		    le64_to_cpu(entries[n_entries - 1].size) == phys) {
+			entries[n_entries - 1].size = cpu_to_le64(
+				le64_to_cpu(entries[n_entries - 1].size) + take);
+		} else {
+			entries[n_entries].phys_addr = cpu_to_le64(phys);
+			entries[n_entries].size = cpu_to_le64(take);
+			n_entries++;
+		}
+		remain -= take;
+		skip = 0;
+	}
+	if (remain || !n_entries) {
+		pr_err("runtime SHARE_DMABUF label=%u: sg-table short by %#llx bytes\n",
+		       label, remain);
+		ret = -EINVAL;
+		goto err_free_rp;
+	}
+	rp->parcel.n_mem_entries = n_entries;
+	return rp;
+
+err_free_rp:
+	gunyah_runtime_parcel_free(rp);
+	return ERR_PTR(ret);
+
+err_detach:
+	dma_buf_detach(dmabuf, attachment);
+	dma_buf_put(dmabuf);
+	return ERR_PTR(ret);
+}
+
+static int gunyah_runtime_submit_share(struct gunyah_vm *ghvm,
+				       struct gunyah_runtime_parcel *rp,
+				       u32 flags)
+{
+	struct gunyah_rm_mem_acl_entry *acl;
+	u16 host_vmid;
+	int ret, tries;
+
+	ret = gunyah_rm_get_vmid(ghvm->rm, &host_vmid);
+	if (ret)
+		return ret;
+
+	acl = kcalloc(2, sizeof(*acl), GFP_KERNEL_ACCOUNT);
+	if (!acl)
+		return -ENOMEM;
+
+	acl[0].vmid = cpu_to_le16(ghvm->vmid);
+	acl[0].perms = gunyah_runtime_acl_perms(flags);
+	acl[1].vmid = cpu_to_le16(host_vmid);
+	acl[1].perms = GUNYAH_RM_ACL_R | GUNYAH_RM_ACL_W | GUNYAH_RM_ACL_X;
+
+	rp->parcel.mem_type = GUNYAH_RM_MEM_TYPE_NORMAL;
+	rp->parcel.n_acl_entries = 2;
+	rp->parcel.acl_entries = acl;
+	rp->parcel.mem_handle = GUNYAH_MEM_HANDLE_INVAL;
+	rp->parcel.label = (rp->has_label ? rp->label : 0) |
+			   GUNYAH_RUNTIME_LABEL_NS;
+
+	/*
+	 * RM can transiently reject a share while a just-reclaimed parcel is
+	 * still settling; retry a few times as the out-of-tree module did.
+	 * An uncertain SCM/RM rollback is terminal: retrying could duplicate
+	 * a half-rolled-back share, so report it to the caller immediately.
+	 */
+	for (tries = 0; tries < 8; tries++) {
+		ret = gunyah_rm_mem_share(ghvm->rm, &rp->parcel);
+		if (!ret || ret == GUNYAH_RM_ERR_UNCERTAIN)
+			break;
+		usleep_range(500, 1500);
+	}
+	if (ret) {
+		if (ret != GUNYAH_RM_ERR_UNCERTAIN)
+			pr_warn_ratelimited("VM %u: runtime share label %u failed after %d tries: %d\n",
+					    ghvm->vmid, rp->label, tries + 1, ret);
+		return ret;
+	}
+	if (tries)
+		pr_info("VM %u: runtime share label %u succeeded after %d retries\n",
+			ghvm->vmid, rp->label, tries);
+	return 0;
+}
+
+static struct gunyah_runtime_parcel *
+gunyah_runtime_find(struct gunyah_vm *ghvm, u32 label)
+{
+	struct gunyah_runtime_parcel *rp;
+
+	list_for_each_entry(rp, &ghvm->runtime_shares, list)
+		if (rp->has_label && rp->label == label)
+			return rp;
+	return NULL;
+}
+
+/*
+ * An uncertain share/reclaim result means RM or SCM may still own the pages
+ * (or, for DMA-BUF, the attachment may still back a live mapping).  Notify
+ * the pool so it moves the folios to ERROR_HOLD, and deliberately keep the
+ * pins/attachment (and @rp itself) alive instead of unpinning or detaching.
+ * This leaks the accounting permanently, which is the safe choice until the
+ * device is rebooted.
+ */
+static void gunyah_runtime_hold_uncertain(struct gunyah_vm *ghvm,
+					  struct gunyah_runtime_parcel *rp,
+					  int err)
+{
+	gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false, err);
+	if (rp->dmabuf)
+		dev_err(ghvm->parent,
+			"VM %u: runtime SHARE_DMABUF label %u ownership uncertain (%d); keeping %lu pages and DMA-BUF attached\n",
+			ghvm->vmid, rp->label, err, rp->npages);
+	else
+		dev_err(ghvm->parent,
+			"VM %u: runtime share label %u ownership uncertain (%d); keeping %lu pages pinned\n",
+			ghvm->vmid, rp->label, err, rp->npages);
+}
+
+static int gunyah_runtime_share_common(struct gunyah_vm *ghvm,
+				       struct gunyah_runtime_parcel *rp,
+				       u32 flags, u32 *handle)
+{
+	int ret;
+
+	ret = gunyah_runtime_submit_share(ghvm, rp, flags);
+	if (ret) {
+		if (ret == GUNYAH_RM_ERR_UNCERTAIN)
+			gunyah_runtime_hold_uncertain(ghvm, rp, ret);
+		else {
+			gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid,
+						      false, 0);
+			gunyah_runtime_parcel_free(rp);
+		}
+		return ret;
+	}
+	gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, true, 0);
+
+	*handle = rp->parcel.mem_handle;
+	if (rp->has_label)
+		dev_info(ghvm->parent,
+			 "VM %u: runtime %s label %u gpa %#llx size %#llx entries %zu -> handle %u\n",
+			 ghvm->vmid,
+			 rp->dmabuf ? "SHARE_DMABUF" : "share (labeled)",
+			 rp->label, rp->guest_phys_addr,
+			 (u64)rp->npages << PAGE_SHIFT,
+			 rp->parcel.n_mem_entries, *handle);
+	else
+		dev_info(ghvm->parent,
+			 "VM %u: runtime share gpa %#llx size %#llx entries %zu -> handle %u\n",
+			 ghvm->vmid, rp->guest_phys_addr,
+			 (u64)rp->npages << PAGE_SHIFT,
+			 rp->parcel.n_mem_entries, *handle);
+
+	list_add_tail(&rp->list, &ghvm->runtime_shares);
+	return 0;
+}
+
+static int gunyah_runtime_share_gup(struct gunyah_vm *ghvm, u32 label,
+				    bool has_label, u64 uaddr, u64 size,
+				    u64 guest_phys_addr, u32 flags, u32 *handle)
+{
+	struct gunyah_runtime_parcel *rp;
+	int ret;
+
+	if (!size || !PAGE_ALIGNED(size) || !PAGE_ALIGNED(uaddr))
+		return -EINVAL;
+	ret = gunyah_runtime_validate_flags(flags);
+	if (ret)
+		return ret;
 
 	mutex_lock(&ghvm->runtime_shares_lock);
-	list_add_tail(&rp->list, &ghvm->runtime_shares);
+	if (has_label && gunyah_runtime_find(ghvm, label)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	rp = gunyah_runtime_build_gup(uaddr, size, guest_phys_addr, label,
+				      has_label, flags);
+	if (IS_ERR(rp)) {
+		ret = PTR_ERR(rp);
+		goto unlock;
+	}
+	ret = gunyah_runtime_share_common(ghvm, rp, flags, handle);
+
+unlock:
 	mutex_unlock(&ghvm->runtime_shares_lock);
+	return ret;
+}
+
+static int gunyah_runtime_share_dmabuf(struct gunyah_vm *ghvm, u32 label,
+				       int dmabuf_fd, u64 offset, u64 size,
+				       u64 guest_phys_addr, u32 flags, u32 *handle)
+{
+	struct gunyah_runtime_parcel *rp;
+	int ret;
+
+	if (!size || !PAGE_ALIGNED(size) || !PAGE_ALIGNED(offset))
+		return -EINVAL;
+	ret = gunyah_runtime_validate_flags(flags);
+	if (ret)
+		return ret;
+
+	mutex_lock(&ghvm->runtime_shares_lock);
+	if (gunyah_runtime_find(ghvm, label)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	rp = gunyah_runtime_build_dmabuf(dmabuf_fd, offset, size,
+					 guest_phys_addr, label, true);
+	if (IS_ERR(rp)) {
+		ret = PTR_ERR(rp);
+		goto unlock;
+	}
+	ret = gunyah_runtime_share_common(ghvm, rp, flags, handle);
+
+unlock:
+	mutex_unlock(&ghvm->runtime_shares_lock);
+	return ret;
+}
+
+static int gunyah_runtime_unshare(struct gunyah_vm *ghvm, u32 label)
+{
+	struct gunyah_runtime_parcel *rp;
+	int ret;
+
+	mutex_lock(&ghvm->runtime_shares_lock);
+	rp = gunyah_runtime_find(ghvm, label);
+	if (!rp) {
+		ret = -ENOENT;
+		goto unlock;
+	}
+	ret = gunyah_rm_mem_reclaim(ghvm->rm, &rp->parcel);
+	if (ret) {
+		gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false,
+					      ret);
+		/*
+		 * Keep the parcel on the VM so it stays visible and is retried
+		 * when the VM is released, after the RM resets the guest.
+		 */
+		dev_warn(ghvm->parent,
+			 "VM %u: runtime share label %u not reclaimed (%d); deferring\n",
+			 ghvm->vmid, label, ret);
+		goto unlock;
+	}
+	gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false, 0);
+	list_del_init(&rp->list);
+	mutex_unlock(&ghvm->runtime_shares_lock);
+
+	dev_info(ghvm->parent, "VM %u: runtime unshare label %u reclaimed\n",
+		 ghvm->vmid, label);
+	gunyah_runtime_parcel_free(rp);
 	return 0;
 
-free:
-	kvfree(rp->pages);
-	kvfree(rp->parcel.mem_entries);
-	kfree(rp->parcel.acl_entries);
-	kfree(rp);
+unlock:
+	mutex_unlock(&ghvm->runtime_shares_lock);
 	return ret;
+}
+
+int gunyah_vm_runtime_share(struct gunyah_vm *ghvm, struct gunyah_runtime_share *req)
+{
+	if (!req->size || !PAGE_ALIGNED(req->size) ||
+	    !PAGE_ALIGNED(req->userspace_addr) ||
+	    !PAGE_ALIGNED(req->guest_phys_addr))
+		return -EINVAL;
+	if (gunyah_runtime_validate_flags(req->flags))
+		return -EINVAL;
+	if (ghvm->mm_s != current->mm)
+		return -EPERM;
+
+	return gunyah_runtime_share_gup(ghvm, 0, false, req->userspace_addr,
+					req->size, req->guest_phys_addr,
+					req->flags, &req->handle);
 }
 
 void gunyah_vm_reclaim_runtime_shares(struct gunyah_vm *ghvm)
@@ -144,12 +533,149 @@ void gunyah_vm_reclaim_runtime_shares(struct gunyah_vm *ghvm)
 		ret = gunyah_rm_mem_reclaim(ghvm->rm, &rp->parcel);
 		list_del(&rp->list);
 		if (ret) {
+			gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid,
+						      false, ret);
 			dev_warn(ghvm->parent,
 				 "VM %u: runtime share handle %u not reclaimed (%d); leaving %lu pages pinned\n",
 				 ghvm->vmid, rp->parcel.mem_handle, ret, rp->npages);
 			continue;
 		}
+		gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false, 0);
 		gunyah_runtime_parcel_free(rp);
 	}
 	mutex_unlock(&ghvm->runtime_shares_lock);
 }
+
+static long gunyah_share_ioctl(struct file *filp, unsigned int cmd,
+			       unsigned long arg)
+{
+	void __user *argp = (void __user *)arg;
+	struct file *vm_file;
+	struct gunyah_vm *ghvm;
+	long ret;
+
+	switch (cmd) {
+	case GHSM_SHARE_BLOB: {
+		struct ghsm_share_blob blob;
+		u32 handle = 0;
+
+		if (copy_from_user(&blob, argp, sizeof(blob)))
+			return -EFAULT;
+		if (blob.flags & ~GUNYAH_MEM_ALLOW_RWX)
+			return -EINVAL;
+		ghvm = gunyah_vm_from_fd(blob.vm_fd, &vm_file);
+		if (IS_ERR(ghvm))
+			return PTR_ERR(ghvm);
+		down_read(&ghvm->status_lock);
+		if (ghvm->vm_status != GUNYAH_RM_VM_STATUS_RUNNING) {
+			up_read(&ghvm->status_lock);
+			fput(vm_file);
+			return -EBUSY;
+		}
+		ret = gunyah_runtime_share_gup(ghvm, blob.label, true,
+					       blob.userspace_addr,
+					       blob.memory_size,
+					       blob.guest_phys_addr,
+					       blob.flags, &handle);
+		up_read(&ghvm->status_lock);
+		fput(vm_file);
+		if (ret)
+			return ret;
+		blob.mem_handle = handle;
+		if (copy_to_user(argp, &blob, sizeof(blob)))
+			return -EFAULT;
+		return 0;
+	}
+	case GHSM_SHARE_DMABUF: {
+		struct ghsm_share_dmabuf dmabuf;
+		u32 handle = 0;
+
+		if (copy_from_user(&dmabuf, argp, sizeof(dmabuf)))
+			return -EFAULT;
+		if (dmabuf.reserved || (dmabuf.flags & ~GUNYAH_MEM_ALLOW_RWX))
+			return -EINVAL;
+		ghvm = gunyah_vm_from_fd(dmabuf.vm_fd, &vm_file);
+		if (IS_ERR(ghvm))
+			return PTR_ERR(ghvm);
+		down_read(&ghvm->status_lock);
+		if (ghvm->vm_status != GUNYAH_RM_VM_STATUS_RUNNING) {
+			up_read(&ghvm->status_lock);
+			fput(vm_file);
+			return -EBUSY;
+		}
+		ret = gunyah_runtime_share_dmabuf(ghvm, dmabuf.label,
+						  dmabuf.dmabuf_fd,
+						  dmabuf.dmabuf_offset,
+						  dmabuf.memory_size,
+						  dmabuf.guest_phys_addr,
+						  dmabuf.flags, &handle);
+		up_read(&ghvm->status_lock);
+		fput(vm_file);
+		if (ret)
+			return ret;
+		dmabuf.mem_handle = handle;
+		if (copy_to_user(argp, &dmabuf, sizeof(dmabuf)))
+			return -EFAULT;
+		return 0;
+	}
+	case GHSM_UNSHARE_BLOB: {
+		struct ghsm_unshare_blob unshare;
+
+		if (copy_from_user(&unshare, argp, sizeof(unshare)))
+			return -EFAULT;
+		ghvm = gunyah_vm_from_fd(unshare.vm_fd, &vm_file);
+		if (IS_ERR(ghvm))
+			return PTR_ERR(ghvm);
+		ret = gunyah_runtime_unshare(ghvm, unshare.label);
+		fput(vm_file);
+		return ret;
+	}
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations gunyah_share_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = gunyah_share_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+	.llseek = noop_llseek,
+};
+
+int gunyah_vm_runtime_share_init(void)
+{
+	struct miscdevice *dev = &gunyah_share_dev;
+	int ret;
+
+	if (gunyah_share_registered)
+		return 0;
+
+	dev->minor = MISC_DYNAMIC_MINOR;
+	dev->name = "gunyah_share";
+	dev->fops = &gunyah_share_fops;
+	dev->mode = 0600;
+
+	ret = misc_register(dev);
+	if (ret)
+		return ret;
+
+	ret = dma_coerce_mask_and_coherent(dev->this_device,
+					   DMA_BIT_MASK(64));
+	if (ret) {
+		misc_deregister(dev);
+		return ret;
+	}
+	gunyah_share_registered = true;
+	pr_info("runtime SHARE device /dev/gunyah_share registered\n");
+	return 0;
+}
+
+void gunyah_vm_runtime_share_exit(void)
+{
+	if (!gunyah_share_registered)
+		return;
+	misc_deregister(&gunyah_share_dev);
+	gunyah_share_registered = false;
+}
+
+MODULE_IMPORT_NS("DMA_BUF");

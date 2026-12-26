@@ -16,6 +16,13 @@
 
 #include <uapi/linux/gunyah.h>
 
+/*
+ * Returned by the memory-share/reclaim paths when an RM or SCM rollback could
+ * not be confirmed.  Callers must treat the affected pages as uncertain:
+ * keep them pinned and never reuse them for another VM or the host.
+ */
+#define GUNYAH_RM_ERR_UNCERTAIN	(-EUCLEAN)
+
 struct gunyah_vm;
 
 int __must_check gunyah_vm_get(struct gunyah_vm *ghvm);

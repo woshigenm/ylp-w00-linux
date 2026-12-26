@@ -6,9 +6,11 @@
 #define pr_fmt(fmt) "gunyah_vm_mgr: " fmt
 
 #include <asm/gunyah.h>
+#include <linux/gunyah_mem_pool.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/pagemap.h>
+#include <linux/rcupdate.h>
 
 #include "rsc_mgr.h"
 #include "vm_mgr.h"
@@ -16,6 +18,115 @@
 static bool gunyah_allow_unprotected;
 module_param_named(allow_unprotected, gunyah_allow_unprotected, bool, 0644);
 MODULE_PARM_DESC(allow_unprotected, "Allow VMs whose image parcel is shared (needs an RM that accepts it)");
+
+/* Optional pool lifecycle observer, registered by the in-tree page pool. */
+static DEFINE_SPINLOCK(gunyah_mem_pool_ops_lock);
+static const struct gunyah_mem_pool_ops *gunyah_mem_pool_ops;
+
+int gunyah_mem_pool_register_ops(const struct gunyah_mem_pool_ops *ops)
+{
+	int ret = 0;
+
+	if (!ops || (!ops->folio_owned && !ops->folio_released))
+		return -EINVAL;
+
+	spin_lock(&gunyah_mem_pool_ops_lock);
+	if (gunyah_mem_pool_ops)
+		ret = -EBUSY;
+	else
+		rcu_assign_pointer(gunyah_mem_pool_ops, ops);
+	spin_unlock(&gunyah_mem_pool_ops_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gunyah_mem_pool_register_ops);
+
+void gunyah_mem_pool_unregister_ops(const struct gunyah_mem_pool_ops *ops)
+{
+	bool cleared = false;
+
+	spin_lock(&gunyah_mem_pool_ops_lock);
+	if (gunyah_mem_pool_ops == ops) {
+		RCU_INIT_POINTER(gunyah_mem_pool_ops, NULL);
+		cleared = true;
+	}
+	spin_unlock(&gunyah_mem_pool_ops_lock);
+	if (cleared)
+		synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(gunyah_mem_pool_unregister_ops);
+
+static void gunyah_mem_pool_notify_owned(struct folio *folio, u64 gpa,
+					 u16 vmid, bool shared)
+{
+	const struct gunyah_mem_pool_ops *ops;
+
+	rcu_read_lock();
+	ops = rcu_dereference(gunyah_mem_pool_ops);
+	if (ops && ops->folio_owned)
+		ops->folio_owned(folio, gpa, vmid, shared);
+	rcu_read_unlock();
+}
+
+static void gunyah_mem_pool_notify_released(struct folio *folio, u64 gpa,
+					    bool shared, int err)
+{
+	const struct gunyah_mem_pool_ops *ops;
+
+	rcu_read_lock();
+	ops = rcu_dereference(gunyah_mem_pool_ops);
+	if (ops && ops->folio_released)
+		ops->folio_released(folio, gpa, shared, err);
+	rcu_read_unlock();
+}
+
+void gunyah_mem_pool_notify_parcel(struct gunyah_rm_mem_parcel *parcel,
+				   u16 vmid, bool owned, int err)
+{
+	struct gunyah_rm_mem_entry *entry;
+	bool shared = parcel->n_acl_entries > 1;
+	size_t i;
+
+	if (!rcu_access_pointer(gunyah_mem_pool_ops))
+		return;
+
+	for (i = 0; i < parcel->n_mem_entries; i++) {
+		u64 addr, end, size;
+
+		entry = &parcel->mem_entries[i];
+		addr = le64_to_cpu(entry->phys_addr);
+		size = le64_to_cpu(entry->size);
+		end = addr + size;
+		if (WARN_ON_ONCE(!size || end < addr))
+			continue;
+
+		/*
+		 * A runtime SHARE blob or DMA-BUF slice may start in the
+		 * middle of a larger folio (or end before the folio does).
+		 * Notify each touched folio exactly for the part covered by
+		 * this entry; never warn just because the folio is larger than
+		 * the requested range.  The pool treats the whole pool folio
+		 * as owned, which is the conservative direction for a 2MiB
+		 * folio that is only partially shared.
+		 */
+		while (addr < end) {
+			struct folio *folio = pfn_folio(PHYS_PFN(addr));
+			u64 fstart = (u64)folio_pfn(folio) << PAGE_SHIFT;
+			u64 fsize = folio_size(folio);
+			u64 cover_end;
+
+			if (WARN_ON_ONCE(!fsize || addr < fstart))
+				break;
+			cover_end = min(end, fstart + fsize);
+			if (owned)
+				gunyah_mem_pool_notify_owned(folio, 0, vmid,
+							     shared);
+			else
+				gunyah_mem_pool_notify_released(folio, 0,
+								shared, err);
+			addr = cover_end;
+		}
+	}
+}
 
 #define WRITE_TAG (1 << 0)
 #define SHARE_TAG (1 << 1)
@@ -80,7 +191,7 @@ int gunyah_vm_parcel_to_paged(struct gunyah_vm *ghvm,
 						 GFP_KERNEL);
 			if (ret) {
 				WARN_ON(ret != -ENOMEM);
-				gunyah_vm_mm_erase_range(ghvm, gfn, off - 1);
+				gunyah_vm_mm_erase_range(ghvm, gfn, off);
 				goto unlock;
 			}
 			off += folio_nr_pages(folio);
@@ -161,7 +272,8 @@ int gunyah_vm_provide_folio(struct gunyah_vm *ghvm, struct folio *folio,
 	size_t size = folio_size(folio);
 	enum gunyah_error gunyah_error;
 	unsigned long tag = 0;
-	int ret, tmp;
+	int ret, tmp, rollback_err = 0;
+	bool uncertain = false;
 
 	/* clang-format off */
 	if (!ghvm->is_protected) {
@@ -239,21 +351,31 @@ int gunyah_vm_provide_folio(struct gunyah_vm *ghvm, struct folio *folio,
 		goto memextent_reclaim;
 	}
 
+	gunyah_mem_pool_notify_owned(folio, gpa, ghvm->vmid, share);
 	return 0;
 memextent_reclaim:
 	gunyah_error = gunyah_hypercall_memextent_donate(
 		reclaim_flags(share, true), guest_extent->capid,
 		host_extent->capid, pa, size);
-	if (gunyah_error != GUNYAH_ERROR_OK)
+	if (gunyah_error != GUNYAH_ERROR_OK) {
 		pr_err("Failed to reclaim memory donation for guest address 0x%016llx: %d\n",
 		       gpa, gunyah_error);
+		rollback_err = gunyah_error_remap(gunyah_error);
+		uncertain = true;
+	}
 platform_release:
 	tmp = gunyah_rm_platform_reclaim_demand_page(ghvm->rm, ghvm->vmid,
 						     access, folio);
 	if (tmp) {
 		pr_err("Platform failed to reclaim memory for guest address 0x%016llx: %d",
 		       gpa, tmp);
-		return ret;
+		gunyah_mem_pool_notify_released(folio, gpa, share, tmp);
+		return GUNYAH_RM_ERR_UNCERTAIN;
+	}
+	if (uncertain) {
+		gunyah_mem_pool_notify_released(folio, gpa, share,
+						rollback_err);
+		return GUNYAH_RM_ERR_UNCERTAIN;
 	}
 reclaim_host:
 	gunyah_folio_host_reclaim(folio);
@@ -349,10 +471,19 @@ static int __gunyah_vm_reclaim_folio_locked(struct gunyah_vm *ghvm, void *entry,
 
 	BUG_ON(mtree_erase(&ghvm->mm, gfn) != entry);
 
+	/*
+	 * SCM ownership is back with the host and the stage-2 mapping is gone.
+	 * Notify before dropping the last pin so the pool can enter RETURNING
+	 * before its free path may see the folio.
+	 */
+	gunyah_mem_pool_notify_released(folio, gunyah_gfn_to_gpa(gfn), share,
+					0);
 	unpin_user_page(folio_page(folio, 0));
 	account_locked_vm(current->mm, 1, false);
 	return 0;
 err:
+	gunyah_mem_pool_notify_released(folio, gunyah_gfn_to_gpa(gfn), share,
+					ret);
 	return ret;
 }
 
@@ -492,6 +623,17 @@ static int gunyah_gup_demand_page(struct gunyah_vm *ghvm, struct gunyah_vm_bindi
 			pr_err_ratelimited(
 				"Failed to provide folio for guest addr: %016llx: %d\n",
 				gpa, ret);
+		if (ret == GUNYAH_RM_ERR_UNCERTAIN) {
+			/*
+			 * The folio may still be owned by RM/hypervisor. Keep the
+			 * GUP pin and locked_vm accounting in place (ERROR_HOLD)
+			 * instead of unpinning and handing it back to the host.
+			 */
+			pr_err_ratelimited(
+				"Uncertain Gunyah ownership for guest addr: %016llx; holding page pinned\n",
+				gpa);
+			return ret;
+		}
 		goto unpin_page;
 	}
 	return ret;
@@ -535,10 +677,12 @@ static int gunyah_gup_share_parcel(struct gunyah_vm *ghvm,
 {
 	struct gunyah_rm_mem_parcel *parcel = &vm_parcel->parcel;
 	struct page **pages;
-	int pinned, ret;
-	struct folio *folio;
+	unsigned long i, offset, entries, entry_size, remaining;
+	u64 parcel_start, parcel_pages;
 	unsigned int gup_flags;
-	unsigned long i, offset, entries, entry_size;
+	struct folio *folio;
+	unsigned long prev_pfn;
+	int pinned, ret;
 
 	offset = gunyah_gfn_to_gpa(*gfn) - b->guest_phys_addr;
 	pages = kcalloc(*nr, sizeof(*pages), GFP_KERNEL_ACCOUNT);
@@ -556,63 +700,102 @@ static int gunyah_gup_share_parcel(struct gunyah_vm *ghvm,
 		goto free_pages;
 	} else if (pinned != *nr) {
 		ret = -EFAULT;
-		goto unpin_pages;
+		goto unpin_all;
 	}
 
 	ret = account_locked_vm(current->mm, pinned, true);
 	if (ret)
-		goto unpin_pages;
+		goto unpin_all;
+	remaining = pinned;
 
 	/* overallocate & assume no large folios */
 	parcel->mem_entries = kcalloc(pinned, sizeof(parcel->mem_entries[0]),
 					GFP_KERNEL_ACCOUNT);
 	if (!parcel->mem_entries) {
 		ret = -ENOMEM;
-		goto unaccount_pages;
+		goto unaccount_remaining;
 	}
-	folio = page_folio(pages[0]);
-	*gfn -= folio_page_idx(folio, pages[0]);
-	*nr = folio_nr_pages(folio);
-	parcel->mem_entries[0].phys_addr = cpu_to_le64(PFN_PHYS(folio_pfn(folio)));
-	entry_size = cpu_to_le64(folio_size(folio));
 
-	for (i = 1, entries = 0; i < pinned; i++) {
+	folio = page_folio(pages[0]);
+	parcel_start = *gfn - folio_page_idx(folio, pages[0]);
+	parcel_pages = folio_nr_pages(folio);
+	parcel->mem_entries[0].phys_addr = cpu_to_le64(PFN_PHYS(folio_pfn(folio)));
+	entry_size = folio_size(folio);
+	entries = 0;
+	prev_pfn = page_to_pfn(pages[0]);
+
+	for (i = 1; i < pinned; i++) {
+		unsigned long pfn = page_to_pfn(pages[i]);
+
 		folio = page_folio(pages[i]);
-		if (pages[i] == folio_page(folio, 0)) {
-			if (page_to_pfn(pages[i - 1]) + 1 == page_to_pfn(pages[i])) {
-				entry_size += cpu_to_le64(folio_size(folio));
-				*nr += folio_nr_pages(folio);
-			} else {
-				parcel->mem_entries[entries].size = entry_size;
-				entries++;
-				parcel->mem_entries[entries].phys_addr = cpu_to_le64(PFN_PHYS(folio_pfn(folio)));
-				entry_size = cpu_to_le64(folio_size(folio));
-				*nr += folio_nr_pages(folio);
-			}
-		} else {
+		if (pages[i] != folio_page(folio, 0)) {
+			/*
+			 * Only the head page of each folio stays pinned.  Drop
+			 * the tail-page pin now and clear the slot so failure
+			 * rollback never unpins it a second time.
+			 */
 			unpin_user_page(pages[i]);
 			account_locked_vm(current->mm, 1, false);
+			pages[i] = NULL;
+			remaining--;
+		} else if (prev_pfn + 1 == pfn) {
+			entry_size += folio_size(folio);
+			parcel_pages += folio_nr_pages(folio);
+		} else {
+			parcel->mem_entries[entries].size = cpu_to_le64(entry_size);
+			entries++;
+			parcel->mem_entries[entries].phys_addr =
+				cpu_to_le64(PFN_PHYS(folio_pfn(folio)));
+			entry_size = folio_size(folio);
+			parcel_pages += folio_nr_pages(folio);
 		}
+		prev_pfn = pfn;
 	}
-	parcel->mem_entries[entries].size = entry_size;
+	parcel->mem_entries[entries].size = cpu_to_le64(entry_size);
 	parcel->n_mem_entries = entries + 1;
 	ret = gunyah_rm_mem_share(ghvm->rm, parcel);
-	if (ret)
+	if (ret) {
+		if (ret == GUNYAH_RM_ERR_UNCERTAIN) {
+			gunyah_mem_pool_notify_parcel(parcel, ghvm->vmid, false,
+						      ret);
+			pr_err("Gunyah memory ownership uncertain after share failure; keeping %lu pages pinned\n",
+			       remaining);
+			kfree(parcel->mem_entries);
+			parcel->mem_entries = NULL;
+			parcel->n_mem_entries = 0;
+			kfree(pages);
+			return ret;
+		}
+		/* Rollback confirmed: return pages to the host state. */
+		gunyah_mem_pool_notify_parcel(parcel, ghvm->vmid, false, 0);
 		goto free_mem_entries;
+	}
+	gunyah_mem_pool_notify_parcel(parcel, ghvm->vmid, true, 0);
 
+	*gfn = parcel_start;
+	*nr = parcel_pages;
 	vm_parcel->start = *gfn;
 	vm_parcel->pages = *nr;
 	b->vm_parcel = vm_parcel;
-	goto free_pages;
+	kfree(pages);
+	return 0;
 
 free_mem_entries:
 	kfree(parcel->mem_entries);
 	parcel->mem_entries = NULL;
 	parcel->n_mem_entries = 0;
-unaccount_pages:
-	account_locked_vm(current->mm, pinned, false);
-unpin_pages:
-	unpin_user_pages(pages, pinned);
+	account_locked_vm(current->mm, remaining, false);
+	for (i = 0; i < pinned; i++)
+		if (pages[i])
+			unpin_user_page(pages[i]);
+	kfree(pages);
+	return ret;
+unaccount_remaining:
+	account_locked_vm(current->mm, remaining, false);
+unpin_all:
+	for (i = 0; i < pinned; i++)
+		if (pages[i])
+			unpin_user_page(pages[i]);
 free_pages:
 	kfree(pages);
 	return ret;
@@ -761,23 +944,43 @@ static int gunyah_gup_reclaim_parcel(struct gunyah_vm *ghvm,
 	if (ret) {
 		dev_err(ghvm->parent, "Failed to reclaim parcel: %d\n",
 			ret);
+		gunyah_mem_pool_notify_parcel(parcel, ghvm->vmid, false, ret);
 		/* We can't reclaim the pages -- hold onto the pages
 		 * forever because we don't know what state the memory
 		 * is in
 		 */
 		return ret;
 	}
+	gunyah_mem_pool_notify_parcel(parcel, ghvm->vmid, false, 0);
 
 	for (i = 0; i < parcel->n_mem_entries; i++) {
+		u64 addr, size;
+
 		entry = &parcel->mem_entries[i];
+		addr = le64_to_cpu(entry->phys_addr);
+		size = le64_to_cpu(entry->size);
+		/*
+		 * gunyah_gup_share_parcel() merges physically contiguous
+		 * folios (and 4K pages) into one mem entry while keeping one
+		 * pin per folio head.  Unpin every folio covered by the entry,
+		 * not just the first one.
+		 */
+		while (size) {
+			size_t fsize;
 
-		folio = pfn_folio(PHYS_PFN(le64_to_cpu(entry->phys_addr)));
+			folio = pfn_folio(PHYS_PFN(addr));
+			fsize = folio_size(folio);
+			if (WARN_ON_ONCE(!fsize || fsize > size))
+				break;
 
-		if (folio_test_private(folio))
-			gunyah_folio_host_reclaim(folio);
+			if (folio_test_private(folio))
+				gunyah_folio_host_reclaim(folio);
 
-		unpin_user_page(folio_page(folio, 0));
-		account_locked_vm(ghvm->mm_s, 1, false);
+			unpin_user_page(folio_page(folio, 0));
+			account_locked_vm(ghvm->mm_s, 1, false);
+			addr += fsize;
+			size -= fsize;
+		}
 	}
 
 	parcel->mem_handle = GUNYAH_MEM_HANDLE_INVAL;
@@ -810,6 +1013,52 @@ static int gunyah_reclaim_parcel(struct gunyah_vm *ghvm,
 unlock:
 	up_write(&ghvm->bindings_lock);
 	return ret;
+}
+
+/*
+ * After VM_INIT, RM has converted the image (DTB) parcel into a paged
+ * extent, so MEM_RECLAIM on it returns MEM_INUSE.  Normally
+ * gunyah_generic_pre_vm_start() moves its folios into ghvm->mm and
+ * __gunyah_vm_put() reclaims them through the per-folio unmap/donate/SCM
+ * path.  If start fails before that conversion, quarantine the parcel:
+ * keep the GUP pins and locked_vm accounting, notify the pool that the
+ * ownership is uncertain, and drop the stale parcel state so the teardown
+ * path does not issue a doomed MEM_RECLAIM.
+ */
+void gunyah_quarantine_paged_image_parcel(struct gunyah_vm *ghvm)
+{
+	struct gunyah_vm_binding *b;
+
+	if (!ghvm->config_image_paged_at_rm)
+		return;
+
+	down_write(&ghvm->bindings_lock);
+	b = mtree_load(&ghvm->bindings, ghvm->config_image.parcel.start);
+	if (!b || b->vm_parcel != &ghvm->config_image.parcel) {
+		up_write(&ghvm->bindings_lock);
+		return;
+	}
+
+	if (b->vm_parcel->parcel.mem_handle == GUNYAH_MEM_HANDLE_INVAL) {
+		b->vm_parcel = NULL;
+		up_write(&ghvm->bindings_lock);
+		return;
+	}
+
+	dev_warn(ghvm->parent,
+		 "VM %u: image parcel %u became paged at VM_INIT but was not converted before start failure; holding its pages pinned\n",
+		 ghvm->vmid, b->vm_parcel->parcel.mem_handle);
+	gunyah_mem_pool_notify_parcel(&b->vm_parcel->parcel, ghvm->vmid, false,
+				      GUNYAH_RM_ERR_UNCERTAIN);
+	kfree(b->vm_parcel->parcel.mem_entries);
+	b->vm_parcel->parcel.mem_entries = NULL;
+	b->vm_parcel->parcel.n_mem_entries = 0;
+	kfree(b->vm_parcel->parcel.acl_entries);
+	b->vm_parcel->parcel.acl_entries = NULL;
+	b->vm_parcel->parcel.n_acl_entries = 0;
+	b->vm_parcel->parcel.mem_handle = GUNYAH_MEM_HANDLE_INVAL;
+	b->vm_parcel = NULL;
+	up_write(&ghvm->bindings_lock);
 }
 
 int gunyah_reclaim_parcels(struct gunyah_vm *ghvm, u64 start_gfn,

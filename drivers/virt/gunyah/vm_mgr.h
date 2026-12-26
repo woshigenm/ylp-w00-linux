@@ -156,6 +156,7 @@ struct gunyah_vm {
 	struct device *parent;
 	bool is_protected;
 	bool vmid_poisoned;
+	bool config_image_paged_at_rm;
 	struct mutex runtime_shares_lock;
 	struct list_head runtime_shares;
 	enum gunyah_rm_vm_auth_mechanism auth;
@@ -206,6 +207,12 @@ static bool folio_mmapped(struct folio *folio)
  * paged it in. We want to avoid causing fault to userspace.
  * If userspace doesn't have it mapped anywhere, then unmap from kernel
  * logical map to prevent accidental access (e.g. by load_unaligned_zeropad)
+ *
+ * Note: the 7.4 in-tree driver uses demand paging.  Every folio reaching
+ * gunyah_vm_provide_folio() is present in the VMM's VMA (that is what
+ * pin_user_pages_fast() just pinned), so this helper must not be called on
+ * that path; doing so would reject every demand page.  The direct-map
+ * invalidation is intentionally not applied to live shmem folios here.
  */
 static inline bool gunyah_folio_lend_safe(struct folio *folio)
 {
@@ -231,6 +238,13 @@ static inline bool gunyah_folio_lend_safe(struct folio *folio)
  */
 static inline void gunyah_folio_host_reclaim(struct folio *folio)
 {
+	/*
+	 * Companion to gunyah_folio_lend_safe().  Since the demand-paging path
+	 * never invalidates the direct map for a live shmem folio, there is no
+	 * direct-map state to restore here.  Keeping this a no-op avoids
+	 * rewriting valid direct-map entries for folios that the kernel may
+	 * still access through the linear map.
+	 */
 }
 
 int gunyah_vm_parcel_to_paged(struct gunyah_vm *ghvm,
@@ -252,12 +266,18 @@ int gunyah_share_range_as_parcels(struct gunyah_vm *ghvm, u64 start_addr,
 				  struct gunyah_vm_parcel **parcels);
 int gunyah_reclaim_parcels(struct gunyah_vm *ghvm,
 				u64 start_gfn, u64 end_gfn);
+void gunyah_mem_pool_notify_parcel(struct gunyah_rm_mem_parcel *parcel,
+				   u16 vmid, bool owned, int err);
+void gunyah_quarantine_paged_image_parcel(struct gunyah_vm *ghvm);
 int gunyah_demand_page(struct gunyah_vm *ghvm, u64 gpa, bool write);
 int gunyah_setup_demand_paging(struct gunyah_vm *ghvm, u64 start_gfn,
 				u64 end_gfn);
 int gunyah_vm_set_protected(struct gunyah_vm *ghvm);
 int gunyah_vm_runtime_share(struct gunyah_vm *ghvm, struct gunyah_runtime_share *req);
 void gunyah_vm_reclaim_runtime_shares(struct gunyah_vm *ghvm);
+int gunyah_vm_runtime_share_init(void);
+void gunyah_vm_runtime_share_exit(void);
+struct gunyah_vm *gunyah_vm_from_fd(int fd, struct file **out_file);
 #ifdef CONFIG_DMA_CMA
 int gunyah_cma_mem_init(void);
 void gunyah_cma_mem_exit(void);

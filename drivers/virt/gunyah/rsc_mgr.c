@@ -1161,6 +1161,10 @@ static int __init gunyah_rm_init(void)
 		goto free_rx_irq;
 	}
 
+	ret = gunyah_vm_runtime_share_init();
+	if (ret)
+		pr_err("Failed to register gunyah_share misc device: %d\n", ret);
+
 	ret = gunyah_adev_init(rm, "gh_rm_core");
 	if (ret) {
 		pr_err("Failed to add gh_rm_core device\n");
@@ -1178,6 +1182,7 @@ static int __init gunyah_rm_init(void)
 	__rm = no_free_ptr(rm);
 	return 0;
 deregister_misc:
+	gunyah_vm_runtime_share_exit();
 	misc_deregister(&rm->miscdev);
 free_rx_irq:
 	free_irq(rm->rx_ghrsc.irq, rm);
@@ -1199,6 +1204,7 @@ static void __exit gunyah_rm_exit(void)
 	gunyah_rm_sysfs_unregister();
 	gunyah_cma_mem_exit();
 	auxiliary_device_delete(&rm->adev);
+	gunyah_vm_runtime_share_exit();
 	misc_deregister(&rm->miscdev);
 	free_irq(rm->rx_ghrsc.irq, rm);
 	free_irq(rm->tx_ghrsc.irq, rm);

@@ -174,13 +174,15 @@ static int gunyah_generic_pre_vm_start(struct gunyah_vm *ghvm)
 
 static void gunyah_generic_vm_start_fail(struct gunyah_vm *ghvm)
 {
-	/**
-	 * need to rollback parcel_to_paged because RM is still
-	 * tracking the parcel
+	/*
+	 * Do not erase the paged image range here.  If pre_vm_start already
+	 * moved the DTB folios into ghvm->mm, __gunyah_vm_put() will reclaim
+	 * them through gunyah_vm_reclaim_range() (unmap, donate back, SCM
+	 * return to HLOS, unpin).  Erasing the mtree entries lost the folios
+	 * and left them pinned and owned by RM forever.  If the failure
+	 * happened before the conversion, gunyah_quarantine_paged_image_parcel()
+	 * handles the now-paged RM parcel during teardown.
 	 */
-	gunyah_vm_mm_erase_range(ghvm,
-		ghvm->config_image.parcel.start,
-		ghvm->config_image.parcel.pages);
 }
 
 static struct gunyah_auth_vm_mgr_ops generic_vm_ops = {
@@ -906,6 +908,7 @@ static int gunyah_vm_start(struct gunyah_vm *ghvm)
 		goto err;
 	}
 	ghvm->vm_status = GUNYAH_RM_VM_STATUS_READY;
+	ghvm->config_image_paged_at_rm = true;
 
 	ret = gunyah_rm_get_hyp_resources(ghvm->rm, ghvm->vmid, &resources);
 	if (ret) {
@@ -1218,6 +1221,7 @@ static void _gunyah_vm_put(struct kref *kref)
 	}
 
 	gunyah_vm_reclaim_runtime_shares(ghvm);
+	gunyah_quarantine_paged_image_parcel(ghvm);
 	WARN_ON(gunyah_reclaim_parcels(ghvm, 0, ULONG_MAX));
 	down_write(&ghvm->bindings_lock);
 	mt_for_each(&ghvm->bindings, b, index, ULONG_MAX) {
@@ -1272,6 +1276,31 @@ static const struct file_operations gunyah_vm_fops = {
 	.release = gunyah_vm_release,
 	.llseek = noop_llseek,
 };
+
+/*
+ * Resolve a userspace VM fd to its struct gunyah_vm for the runtime SHARE
+ * device. Holds a reference to the VM file until the caller fput()s it.
+ */
+struct gunyah_vm *gunyah_vm_from_fd(int fd, struct file **out_file)
+{
+	struct file *file;
+	struct gunyah_vm *ghvm;
+
+	file = fget(fd);
+	if (!file)
+		return ERR_PTR(-EBADF);
+	if (file->f_op != &gunyah_vm_fops) {
+		fput(file);
+		return ERR_PTR(-EINVAL);
+	}
+	ghvm = file->private_data;
+	if (!ghvm) {
+		fput(file);
+		return ERR_PTR(-EINVAL);
+	}
+	*out_file = file;
+	return ghvm;
+}
 
 static long gunyah_dev_ioctl_create_vm(struct gunyah_rm *rm, unsigned long arg)
 {

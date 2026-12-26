@@ -62,6 +62,7 @@
 #include "page_alloc.h"
 #include "shuffle.h"
 #include "page_reporting.h"
+#include <linux/ylp_hugepage_pool.h>
 
 /* Free Page Internal flags: for internal, non-pcp variants of free_pages(). */
 typedef int __bitwise fpi_t;
@@ -1612,8 +1613,13 @@ static void __free_pages_ok(struct page *page, unsigned int order,
 	unsigned long pfn = page_to_pfn(page);
 	struct zone *zone = page_zone(page);
 
-	if (__free_pages_prepare(page, order, fpi_flags))
+	if (__free_pages_prepare(page, order, fpi_flags)) {
+#ifdef CONFIG_YLP_HUGEPAGE_POOL
+		if (ylp_hp_reclaim_frozen_page(page, order))
+			return;
+#endif
 		free_one_page(zone, page, pfn, order, fpi_flags);
+	}
 }
 
 void __meminit __free_pages_core(struct page *page, unsigned int order,
@@ -2990,6 +2996,10 @@ static void __free_frozen_pages(struct page *page, unsigned int order,
 
 	if (!__free_pages_prepare(page, order, fpi_flags))
 		return;
+#ifdef CONFIG_YLP_HUGEPAGE_POOL
+	if (ylp_hp_reclaim_frozen_page(page, order))
+		return;
+#endif
 
 	/*
 	 * We only track unmovable, reclaimable and movable on pcp lists.
@@ -3033,6 +3043,19 @@ void free_frozen_pages_nolock(struct page *page, unsigned int order)
 	__free_frozen_pages(page, order, FPI_NOLOCK);
 }
 
+#ifdef CONFIG_YLP_HUGEPAGE_POOL
+/*
+ * Free a page that already went through __free_pages_prepare() and is kept
+ * outside buddy/PCP by the YLP hugepage pool.  Callers removed the page from
+ * the pool's ownership table first, so the reclaim hook is not triggered.
+ */
+void ylp_hp_free_prepared_page(struct page *page, unsigned int order)
+{
+	free_one_page(page_zone(page), page, page_to_pfn(page), order,
+		      FPI_NONE);
+}
+#endif
+
 /*
  * Free a batch of folios
  */
@@ -3050,6 +3073,10 @@ void free_unref_folios(struct folio_batch *folios)
 
 		if (!__free_pages_prepare(&folio->page, order, FPI_NONE))
 			continue;
+#ifdef CONFIG_YLP_HUGEPAGE_POOL
+		if (ylp_hp_reclaim_frozen_page(&folio->page, order))
+			continue;
+#endif
 		/*
 		 * Free orders not handled on the PCP directly to the
 		 * allocator.
@@ -5574,7 +5601,19 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
 	fastpath_alloc_flags |= alloc_flags_nonblocking(gfp, order) & ALLOC_HIGHATOMIC;
 
 	/* First allocation attempt (or, for nolock, only attempt) */
-	page = get_page_from_freelist(alloc_gfp, order, fastpath_alloc_flags, &ac);
+	page = NULL;
+#ifdef CONFIG_YLP_HUGEPAGE_POOL
+	if (order == YLP_HP_ORDER && !(alloc_flags & ALLOC_NOLOCK) &&
+	    (alloc_gfp & (__GFP_COMP | __GFP_MOVABLE)) ==
+	    (__GFP_COMP | __GFP_MOVABLE) &&
+	    ylp_hp_alloc_enabled_for_task())
+		page = ylp_hp_alloc_frozen_page(alloc_gfp, order,
+						preferred_nid, ac.nodemask,
+						ac.highest_zoneidx);
+#endif
+	if (!page)
+		page = get_page_from_freelist(alloc_gfp, order,
+					      fastpath_alloc_flags, &ac);
 	if (likely(page) && unlikely(check_retry_zonelist(zonelist_iter_cookie))) {
 		__free_frozen_pages(page, order,
 				    alloc_flags & ALLOC_NOLOCK ? FPI_NOLOCK : 0);

@@ -21,6 +21,7 @@ qcom_scm_gunyah_rm_pre_mem_share(struct gunyah_rm *rm,
 	struct qcom_scm_vmperm *new_perms __free(kfree) = NULL;
 	u64 src, src_cpy;
 	int ret = 0, i, n;
+	bool rollback_failed = false;
 	u16 vmid;
 
 	new_perms = kcalloc(mem_parcel->n_acl_entries, sizeof(*new_perms),
@@ -72,13 +73,23 @@ qcom_scm_gunyah_rm_pre_mem_share(struct gunyah_rm *rm,
 			    QCOM_SCM_PERM_READ;
 
 	for (i--; i >= 0; i--) {
+		int ret2;
+
 		src_cpy = src;
-		WARN_ON_ONCE(qcom_scm_assign_mem(
+		ret2 = qcom_scm_assign_mem(
 			le64_to_cpu(mem_parcel->mem_entries[i].phys_addr),
 			le64_to_cpu(mem_parcel->mem_entries[i].size), &src_cpy,
-			new_perms, 1));
+			new_perms, 1);
+		if (ret2) {
+			WARN_ON_ONCE(ret2);
+			pr_err("Failed to roll back SCM ownership for parcel entry %d: %d\n",
+			       i, ret2);
+			rollback_failed = true;
+		}
 	}
 
+	if (rollback_failed)
+		return GUNYAH_RM_ERR_UNCERTAIN;
 	return ret;
 }
 
@@ -88,7 +99,7 @@ qcom_scm_gunyah_rm_post_mem_reclaim(struct gunyah_rm *rm,
 {
 	struct qcom_scm_vmperm new_perms;
 	u64 src = 0, src_cpy;
-	int ret = 0, i, n;
+	int first_err = 0, i, n, ret;
 	u16 vmid;
 
 	new_perms.vmid = QCOM_SCM_VMID_HLOS;
@@ -109,10 +120,14 @@ qcom_scm_gunyah_rm_post_mem_reclaim(struct gunyah_rm *rm,
 			le64_to_cpu(mem_parcel->mem_entries[i].phys_addr),
 			le64_to_cpu(mem_parcel->mem_entries[i].size), &src_cpy,
 			&new_perms, 1);
-		WARN_ON_ONCE(ret);
+		if (ret) {
+			WARN_ON_ONCE(ret);
+			if (!first_err)
+				first_err = ret;
+		}
 	}
 
-	return ret;
+	return first_err;
 }
 
 static int
