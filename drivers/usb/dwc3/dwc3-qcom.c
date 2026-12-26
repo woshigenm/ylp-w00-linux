@@ -838,7 +838,9 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
 		 * enumerated the gadget would then time out on EP0 while the AP
 		 * sleeps and reset the port. Abort this s2idle attempt instead
 		 * so USB remains responsive; wall charging (not connected)
-		 * still enters s2idle through the keepalive path.
+		 * still enters s2idle through the keepalive path. Normally an
+		 * enumerated gadget is already rejected in ->prepare(), before
+		 * any device is suspended; keep this as a late safety net.
 		 */
 		if (dwc->connected) {
 			qcom->keep_alive = false;
@@ -919,6 +921,19 @@ static int dwc3_qcom_prepare(struct device *dev)
 	struct dwc3 *dwc = dev_get_drvdata(dev);
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 	int ret;
+
+	/*
+	 * Abort s2idle in the prepare phase while the peripheral gadget is
+	 * enumerated.  Returning -EBUSY later from dwc3_qcom_pm_suspend()
+	 * leaves LPI/SoundWire and other devices partially suspended and
+	 * resumed; that partial transition has been observed together with
+	 * an ADSP sensor I2C timeout and fatal error on YLP-W00, which in
+	 * turn blocks SCREEN_ON sensor registration for more than 10s.
+	 * Aborting here keeps all devices untouched so the next wakeup is
+	 * not delayed by a failed suspend/resume cycle.
+	 */
+	if (dwc3_qcom_keep_gadget_alive(qcom) && dwc->connected)
+		return -EBUSY;
 
 	/* Never issue a second disconnect against a clock-gated wrapper. */
 	if (of_machine_is_compatible("honor,ylp-w00")) {
