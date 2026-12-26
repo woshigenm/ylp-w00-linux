@@ -470,7 +470,6 @@ static int fw_decompress_xz(struct device *dev, struct fw_priv *fw_priv,
 /* direct firmware loading support */
 static char fw_path_para[256];
 static const char * const fw_path[] = {
-	fw_path_para,
 	"/lib/firmware/updates/" UTS_RELEASE,
 	"/lib/firmware/updates",
 	"/lib/firmware/" UTS_RELEASE,
@@ -494,11 +493,15 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
 					     const void *in_buffer))
 {
 	size_t size;
-	int i, len, maxlen = 0;
+	int i, len;
 	int rc = -ENOENT;
 	char *path, *nt = NULL;
 	size_t msize = INT_MAX;
 	void *buffer = NULL;
+	char fw_para[sizeof(fw_path_para)];
+	const char *paths[sizeof(fw_path_para) / 2 + ARRAY_SIZE(fw_path)];
+	char *p;
+	int npaths = 0;
 
 	/* Already populated data member means we're loading into a buffer */
 	if (!decompress && fw_priv->data) {
@@ -510,26 +513,37 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
 	if (!path)
 		return -ENOMEM;
 
+	/*
+	 * The custom firmware_class.path parameter may contain a
+	 * comma-separated list of directories (Android convention used by
+	 * container runtimes). Split it without modifying the module
+	 * parameter; a newline still terminates the list.
+	 */
+	memcpy(fw_para, fw_path_para, sizeof(fw_para));
+	fw_para[sizeof(fw_para) - 1] = '\0';
+	nt = strchr(fw_para, '\n');
+	if (nt)
+		*nt = '\0';
+	for (p = fw_para; p && *p; ) {
+		char *comma = strchr(p, ',');
+
+		if (comma)
+			*comma = '\0';
+		if (*p)
+			paths[npaths++] = p;
+		p = comma ? comma + 1 : NULL;
+	}
+	for (i = 0; i < ARRAY_SIZE(fw_path); i++)
+		if (fw_path[i][0])
+			paths[npaths++] = fw_path[i];
+
 	wait_for_initramfs();
-	for (i = 0; i < ARRAY_SIZE(fw_path); i++) {
+	for (i = 0; i < npaths; i++) {
 		size_t file_size = 0;
 		size_t *file_size_ptr = NULL;
 
-		/* skip the unset customized path */
-		if (!fw_path[i][0])
-			continue;
-
-		/* strip off \n from customized path */
-		maxlen = strlen(fw_path[i]);
-		if (i == 0) {
-			nt = strchr(fw_path[i], '\n');
-			if (nt)
-				maxlen = nt - fw_path[i];
-		}
-
-		len = snprintf(path, PATH_MAX, "%.*s/%s%s",
-			       maxlen, fw_path[i],
-			       fw_priv->fw_name, suffix);
+		len = snprintf(path, PATH_MAX, "%s/%s%s",
+			       paths[i], fw_priv->fw_name, suffix);
 		if (len >= PATH_MAX) {
 			rc = -ENAMETOOLONG;
 			break;
