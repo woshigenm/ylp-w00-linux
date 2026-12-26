@@ -1617,9 +1617,15 @@ static int ufshcd_devfreq_target(struct device *dev,
 		if (ufshcd_eh_in_progress(hba))
 			return 0;
 
-		/* Skip scaling clock when clock scaling is suspended */
+		/*
+		 * Skip scaling clock when clock scaling is suspended. This is
+		 * a safety net for transient races with suspend_work; avoid
+		 * spamming the log if the governor is ever polled while
+		 * suspended.
+		 */
 		if (hba->clk_scaling.is_suspended) {
-			dev_warn(hba->dev, "clock scaling is suspended, skip");
+			dev_dbg_ratelimited(hba->dev,
+					    "clock scaling is suspended, skip\n");
 			return 0;
 		}
 

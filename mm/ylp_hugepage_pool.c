@@ -50,6 +50,7 @@
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
 #include <linux/ioctl.h>
+#include <linux/suspend.h>
 #include <linux/uaccess.h>
 #include <linux/ylp_hugepage_pool.h>
 
@@ -114,7 +115,9 @@ static unsigned long ylp_stat_owned;
 static unsigned long ylp_stat_released;
 static unsigned long ylp_stat_error_hold;
 static unsigned long ylp_stat_unreleased_owned;
+/* Kept in stats for sysfs ABI compatibility; held pages no longer free. */
 static unsigned long ylp_stat_error_hold_freed;
+static unsigned long ylp_stat_error_hold_held;
 
 static struct kobject *ylp_kobj;
 static struct shrinker *ylp_shrinker;
@@ -576,21 +579,23 @@ bool ylp_hp_reclaim_frozen_page(struct page *page, unsigned int order)
 
 	/*
 	 * The folio is still owned by RM (LENT/SHARED) or its ownership is
-	 * uncertain (ERROR_HOLD).  Never hand it back to the pool; let the
-	 * normal free path proceed after disowning, and account it as an error.
+	 * uncertain (ERROR_HOLD).  Never hand it back to the pool or to the
+	 * buddy allocator: keep the slot quarantined as ERROR_HOLD and return
+	 * true so the caller stops the free path.  This turns a late/leaked
+	 * release of RM-owned memory into a bounded leak until reboot instead
+	 * of letting the host or another VM reuse it.
 	 */
 	if (slot->gstate == GUNYAH_MEM_POOL_LENT ||
-	    slot->gstate == GUNYAH_MEM_POOL_SHARED) {
-		ylp_stat_unreleased_owned++;
-		ylp_slot_disown_locked(idx, YLP_SLOT_INFLIGHT);
+	    slot->gstate == GUNYAH_MEM_POOL_SHARED ||
+	    slot->gstate == GUNYAH_MEM_POOL_ERROR_HOLD) {
+		if (slot->gstate != GUNYAH_MEM_POOL_ERROR_HOLD) {
+			ylp_stat_unreleased_owned++;
+			slot->gstate = GUNYAH_MEM_POOL_ERROR_HOLD;
+			ylp_stat_error_hold++;
+		}
+		ylp_stat_error_hold_held++;
 		spin_unlock_irqrestore(&ylp_lock, flags);
-		return false;
-	}
-	if (slot->gstate == GUNYAH_MEM_POOL_ERROR_HOLD) {
-		ylp_stat_error_hold_freed++;
-		ylp_slot_disown_locked(idx, YLP_SLOT_INFLIGHT);
-		spin_unlock_irqrestore(&ylp_lock, flags);
-		return false;
+		return true;
 	}
 
 	/*
@@ -653,8 +658,24 @@ static void ylp_hp_folio_owned(struct folio *folio, u64 gpa, u16 vmid,
 		goto out;
 
 	slot = &ylp_slots[found];
-	if (slot->state != YLP_SLOT_INFLIGHT ||
-	    slot->gstate != GUNYAH_MEM_POOL_RESERVED) {
+	if (slot->state != YLP_SLOT_INFLIGHT) {
+		ylp_stat_bad_state++;
+		goto out;
+	}
+
+	/*
+	 * A runtime SHARE parcel may contain several non-contiguous entries
+	 * that touch the same 2MiB folio, so gunyah_mem_pool_notify_parcel()
+	 * can report the same ownership more than once.  Treat an identical
+	 * repeat as idempotent instead of counting a spurious state error.
+	 */
+	if ((slot->gstate == GUNYAH_MEM_POOL_LENT ||
+	     slot->gstate == GUNYAH_MEM_POOL_SHARED) &&
+	    slot->gpa == gpa && slot->vmid == vmid &&
+	    slot->shared == shared)
+		goto out;
+
+	if (slot->gstate != GUNYAH_MEM_POOL_RESERVED) {
 		ylp_stat_bad_state++;
 		goto out;
 	}
@@ -715,6 +736,44 @@ static const struct gunyah_mem_pool_ops ylp_hp_gunyah_ops = {
 	.folio_owned = ylp_hp_folio_owned,
 	.folio_released = ylp_hp_folio_released,
 };
+
+#ifdef CONFIG_PM_SLEEP
+/*
+ * Refuse system suspend while any pool page is in flight (including
+ * LENT/SHARED/RETURNING and quarantined ERROR_HOLD) or any Gunyah VM is
+ * still open.  Idle AVAIL pages are plain frozen pages and need no guard.
+ * Returning NOTIFY_BAD/EBUSY from PM_SUSPEND_PREPARE aborts the transition
+ * before processes are frozen or devices are suspended.
+ */
+static int ylp_hp_pm_notify(struct notifier_block *nb, unsigned long action,
+			    void *data)
+{
+	unsigned long inflight;
+	bool vm_active = false;
+	bool busy;
+
+	if (action != PM_SUSPEND_PREPARE)
+		return NOTIFY_DONE;
+
+	spin_lock_irq(&ylp_lock);
+	inflight = ylp_inflight;
+	spin_unlock_irq(&ylp_lock);
+#if IS_REACHABLE(CONFIG_GUNYAH)
+	vm_active = gunyah_vm_any_active();
+#endif
+	busy = inflight || vm_active;
+	if (busy) {
+		pr_warn_ratelimited("refusing suspend: active_gunyah_vm=%d pool_inflight=%lu\n",
+				    vm_active ? 1 : 0, inflight);
+		return notifier_from_errno(-EBUSY);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ylp_hp_pm_nb = {
+	.notifier_call = ylp_hp_pm_notify,
+};
+#endif /* CONFIG_PM_SLEEP */
 
 static unsigned long ylp_hp_shrink_count(struct shrinker *shrinker,
 					 struct shrink_control *sc)
@@ -888,7 +947,7 @@ static ssize_t ylp_hp_stats_show(struct kobject *kobj,
 	unsigned long served, reclaimed, retired, split, unexpected, bad;
 	unsigned long reserve_fail, prep_fail;
 	unsigned long owned, released, error_hold;
-	unsigned long unreleased_owned, error_hold_freed;
+	unsigned long unreleased_owned, error_hold_freed, error_hold_held;
 
 	spin_lock_irq(&ylp_lock);
 	total = ylp_total;
@@ -907,17 +966,19 @@ static ssize_t ylp_hp_stats_show(struct kobject *kobj,
 	error_hold = ylp_stat_error_hold;
 	unreleased_owned = ylp_stat_unreleased_owned;
 	error_hold_freed = ylp_stat_error_hold_freed;
+	error_hold_held = ylp_stat_error_hold_held;
 	spin_unlock_irq(&ylp_lock);
 
 	return sysfs_emit(buf,
 		"target=%u max_slots=%u total=%lu avail=%lu inflight=%lu\n"
 		"served=%lu reclaimed=%lu retired=%lu disowned_split=%lu\n"
 		"disowned_unexpected=%lu bad_state=%lu reserve_fail=%lu prep_fail=%lu\n"
-		"owned=%lu released=%lu error_hold=%lu unreleased_owned=%lu error_hold_freed=%lu\n",
+		"owned=%lu released=%lu error_hold=%lu unreleased_owned=%lu error_hold_freed=%lu error_hold_held=%lu\n",
 		READ_ONCE(ylp_target_pages), READ_ONCE(ylp_max_slots),
 		total, avail, inflight, served, reclaimed, retired, split,
 		unexpected, bad, reserve_fail, prep_fail, owned, released,
-		error_hold, unreleased_owned, error_hold_freed);
+		error_hold, unreleased_owned, error_hold_freed,
+		error_hold_held);
 }
 static struct kobj_attribute ylp_hp_stats_attr =
 	__ATTR(stats, 0444, ylp_hp_stats_show, NULL);
@@ -1160,6 +1221,12 @@ static int __init ylp_hp_init(void)
 		pr_warn("/dev/gh_pinprobe unavailable: %d\n", ret);
 	else
 		pr_info("/dev/gh_pinprobe ready (longterm-pinnability probe)\n");
+
+#ifdef CONFIG_PM_SLEEP
+	ret = register_pm_notifier(&ylp_hp_pm_nb);
+	if (ret)
+		pr_warn("register_pm_notifier failed: %d\n", ret);
+#endif
 
 	if (READ_ONCE(ylp_target_pages)) {
 		ret = ylp_hp_set_target(ylp_target_pages);

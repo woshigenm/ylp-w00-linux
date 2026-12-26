@@ -52,6 +52,8 @@ static LIST_HEAD(devfreq_governor_list);
 /* The list of all device-devfreq */
 static LIST_HEAD(devfreq_list);
 static DEFINE_MUTEX(devfreq_list_lock);
+/* Tracks whether a system-wide devfreq_suspend() is pending resume */
+static bool devfreq_suspended;
 
 static const char timer_name[][DEVFREQ_NAME_LEN] = {
 	[DEVFREQ_TIMER_DEFERRABLE] = { "deferrable" },
@@ -1228,12 +1230,18 @@ void devfreq_suspend(void)
 	int ret;
 
 	mutex_lock(&devfreq_list_lock);
+	if (devfreq_suspended) {
+		mutex_unlock(&devfreq_list_lock);
+		return;
+	}
+
 	list_for_each_entry(devfreq, &devfreq_list, node) {
 		ret = devfreq_suspend_device(devfreq);
 		if (ret)
 			dev_err(&devfreq->dev,
 				"failed to suspend devfreq device\n");
 	}
+	devfreq_suspended = true;
 	mutex_unlock(&devfreq_list_lock);
 }
 
@@ -1249,6 +1257,12 @@ void devfreq_resume(void)
 	int ret;
 
 	mutex_lock(&devfreq_list_lock);
+	if (!devfreq_suspended) {
+		mutex_unlock(&devfreq_list_lock);
+		return;
+	}
+	devfreq_suspended = false;
+
 	list_for_each_entry(devfreq, &devfreq_list, node) {
 		ret = devfreq_resume_device(devfreq);
 		if (ret)

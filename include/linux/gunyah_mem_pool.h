@@ -33,6 +33,7 @@
 #ifndef _LINUX_GUNYAH_MEM_POOL_H
 #define _LINUX_GUNYAH_MEM_POOL_H
 
+#include <linux/kconfig.h>
 #include <linux/types.h>
 
 struct folio;
@@ -87,5 +88,18 @@ struct gunyah_mem_pool_ops {
 
 int gunyah_mem_pool_register_ops(const struct gunyah_mem_pool_ops *ops);
 void gunyah_mem_pool_unregister_ops(const struct gunyah_mem_pool_ops *ops);
+
+#if IS_ENABLED(CONFIG_GUNYAH)
+/*
+ * True while any Gunyah VM file is still open, including teardown.  Used by
+ * the pool suspend guard to refuse s2idle with an active VM.
+ */
+bool gunyah_vm_any_active(void);
+#else
+static inline bool gunyah_vm_any_active(void)
+{
+	return false;
+}
+#endif
 
 #endif /* _LINUX_GUNYAH_MEM_POOL_H */

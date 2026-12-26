@@ -15,8 +15,11 @@
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/uaccess.h>
 
 #include <uapi/linux/gunyah.h>
@@ -31,6 +34,12 @@
  * cannot collide with boot memory-region labels (crosvm uses MemSlots there).
  */
 #define GUNYAH_RUNTIME_LABEL_NS	BIT(31)
+
+static bool gunyah_runtime_require_large_page;
+module_param_named(require_large_page, gunyah_runtime_require_large_page,
+		   bool, 0644);
+MODULE_PARM_DESC(require_large_page,
+		 "Reject runtime SHARE mem entries not aligned to 2MiB (default: 0)");
 
 struct gunyah_runtime_parcel {
 	struct list_head list;
@@ -97,16 +106,106 @@ static int gunyah_runtime_validate_flags(u32 flags)
 	return 0;
 }
 
+struct gunyah_runtime_range {
+	u64 phys;
+	u64 size;
+};
+
+static int gunyah_runtime_range_cmp(const void *a, const void *b)
+{
+	const struct gunyah_runtime_range *ra = a;
+	const struct gunyah_runtime_range *rb = b;
+
+	if (ra->phys != rb->phys)
+		return ra->phys < rb->phys ? -1 : 1;
+	return 0;
+}
+
+static int gunyah_runtime_validate_parcel(struct gunyah_rm_mem_parcel *parcel)
+{
+	struct gunyah_runtime_range *ranges;
+	struct gunyah_rm_mem_entry *entry;
+	size_t i;
+	int ret = 0;
+
+	if (!parcel->n_mem_entries || !parcel->mem_entries) {
+		pr_err_ratelimited("runtime SHARE: empty mem_entries\n");
+		return -EINVAL;
+	}
+
+	for (i = 0; i < parcel->n_mem_entries; i++) {
+		u64 phys = le64_to_cpu(parcel->mem_entries[i].phys_addr);
+		u64 size = le64_to_cpu(parcel->mem_entries[i].size);
+
+		if (!size || !IS_ALIGNED(phys, PAGE_SIZE) ||
+		    !IS_ALIGNED(size, PAGE_SIZE)) {
+			pr_err_ratelimited("runtime SHARE: bad mem_entry[%zu] phys=%#llx size=%#llx\n",
+					   i, phys, size);
+			return -EINVAL;
+		}
+		if (phys + size < phys) {
+			pr_err_ratelimited("runtime SHARE: mem_entry[%zu] phys=%#llx size=%#llx wraps\n",
+					   i, phys, size);
+			return -EOVERFLOW;
+		}
+		if (gunyah_runtime_require_large_page &&
+		    (!IS_ALIGNED(phys, SZ_2M) || !IS_ALIGNED(size, SZ_2M))) {
+			pr_err_ratelimited("runtime SHARE: mem_entry[%zu] phys=%#llx size=%#llx is not 2MiB aligned\n",
+					   i, phys, size);
+			return -EINVAL;
+		}
+	}
+
+	if (parcel->n_mem_entries == 1)
+		return 0;
+
+	ranges = kvmalloc_array(parcel->n_mem_entries, sizeof(*ranges),
+				GFP_KERNEL_ACCOUNT);
+	if (!ranges)
+		return -ENOMEM;
+
+	for (i = 0; i < parcel->n_mem_entries; i++) {
+		entry = &parcel->mem_entries[i];
+		ranges[i].phys = le64_to_cpu(entry->phys_addr);
+		ranges[i].size = le64_to_cpu(entry->size);
+	}
+	sort(ranges, parcel->n_mem_entries, sizeof(*ranges),
+	     gunyah_runtime_range_cmp, NULL);
+
+	for (i = 1; i < parcel->n_mem_entries; i++) {
+		u64 prev_end = ranges[i - 1].phys + ranges[i - 1].size;
+
+		if (ranges[i].phys < prev_end) {
+			pr_err_ratelimited("runtime SHARE: overlap entries %#llx size %#llx and %#llx size %#llx\n",
+					   ranges[i - 1].phys,
+					   ranges[i - 1].size,
+					   ranges[i].phys,
+					   ranges[i].size);
+			ret = -EINVAL;
+			break;
+		}
+	}
+	kvfree(ranges);
+	return ret;
+}
+
 static struct gunyah_runtime_parcel *
 gunyah_runtime_build_gup(u64 uaddr, u64 size, u64 guest_phys_addr, u32 label,
 			 bool has_label, u32 flags)
 {
 	struct gunyah_runtime_parcel *rp;
 	struct gunyah_rm_mem_entry *entry;
-	unsigned long i, entries = 0;
+	unsigned long i, entries = 0, npages;
 	unsigned int gup_flags = FOLL_LONGTERM;
 	long pinned;
 	int ret;
+
+	if (!size || !PAGE_ALIGNED(size) || !PAGE_ALIGNED(uaddr) ||
+	    size > ULONG_MAX - uaddr)
+		return ERR_PTR(-EINVAL);
+	npages = size >> PAGE_SHIFT;
+	if (npages > INT_MAX || npages > totalram_pages())
+		return ERR_PTR(-EINVAL);
 
 	rp = kzalloc_obj(*rp, GFP_KERNEL_ACCOUNT);
 	if (!rp)
@@ -286,7 +385,7 @@ static int gunyah_runtime_submit_share(struct gunyah_vm *ghvm,
 {
 	struct gunyah_rm_mem_acl_entry *acl;
 	u16 host_vmid;
-	int ret, tries;
+	int attempts, ret, tries;
 
 	ret = gunyah_rm_get_vmid(ghvm->rm, &host_vmid);
 	if (ret)
@@ -314,7 +413,8 @@ static int gunyah_runtime_submit_share(struct gunyah_vm *ghvm,
 	 * An uncertain SCM/RM rollback is terminal: retrying could duplicate
 	 * a half-rolled-back share, so report it to the caller immediately.
 	 */
-	for (tries = 0; tries < 8; tries++) {
+	for (attempts = 0, tries = 0; tries < 8; tries++) {
+		attempts++;
 		ret = gunyah_rm_mem_share(ghvm->rm, &rp->parcel);
 		if (!ret || ret == GUNYAH_RM_ERR_UNCERTAIN)
 			break;
@@ -322,8 +422,10 @@ static int gunyah_runtime_submit_share(struct gunyah_vm *ghvm,
 	}
 	if (ret) {
 		if (ret != GUNYAH_RM_ERR_UNCERTAIN)
-			pr_warn_ratelimited("VM %u: runtime share label %u failed after %d tries: %d\n",
-					    ghvm->vmid, rp->label, tries + 1, ret);
+			pr_warn_ratelimited("VM %u: runtime share label %u entries %zu failed after %d attempts: %d\n",
+					    ghvm->vmid, rp->label,
+					    rp->parcel.n_mem_entries,
+					    attempts, ret);
 		return ret;
 	}
 	if (tries)
@@ -371,6 +473,12 @@ static int gunyah_runtime_share_common(struct gunyah_vm *ghvm,
 				       u32 flags, u32 *handle)
 {
 	int ret;
+
+	ret = gunyah_runtime_validate_parcel(&rp->parcel);
+	if (ret) {
+		gunyah_runtime_parcel_free(rp);
+		return ret;
+	}
 
 	ret = gunyah_runtime_submit_share(ghvm, rp, flags);
 	if (ret) {
@@ -482,11 +590,24 @@ static int gunyah_runtime_unshare(struct gunyah_vm *ghvm, u32 label)
 	}
 	ret = gunyah_rm_mem_reclaim(ghvm->rm, &rp->parcel);
 	if (ret) {
+		if (ret == GUNYAH_RM_ERR_UNCERTAIN) {
+			/*
+			 * RM released the handle but SCM ownership could not be
+			 * returned to the host.  Retrying MEM_RECLAIM on the stale
+			 * handle is wrong: drop it from the table and keep the
+			 * pins/attachment held as ERROR_HOLD until reboot.
+			 */
+			list_del_init(&rp->list);
+			mutex_unlock(&ghvm->runtime_shares_lock);
+			gunyah_runtime_hold_uncertain(ghvm, rp, ret);
+			return ret;
+		}
 		gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false,
 					      ret);
 		/*
-		 * Keep the parcel on the VM so it stays visible and is retried
-		 * when the VM is released, after the RM resets the guest.
+		 * RM rejected the reclaim; keep the parcel on the VM so it stays
+		 * visible and is retried when the VM is released, after the RM
+		 * resets the guest.
 		 */
 		dev_warn(ghvm->parent,
 			 "VM %u: runtime share label %u not reclaimed (%d); deferring\n",
@@ -535,9 +656,16 @@ void gunyah_vm_reclaim_runtime_shares(struct gunyah_vm *ghvm)
 		if (ret) {
 			gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid,
 						      false, ret);
-			dev_warn(ghvm->parent,
-				 "VM %u: runtime share handle %u not reclaimed (%d); leaving %lu pages pinned\n",
-				 ghvm->vmid, rp->parcel.mem_handle, ret, rp->npages);
+			if (ret == GUNYAH_RM_ERR_UNCERTAIN)
+				dev_err(ghvm->parent,
+					"VM %u: share %u uncertain (%d); keeping %lu pins\n",
+					ghvm->vmid, rp->parcel.mem_handle, ret,
+					rp->npages);
+			else
+				dev_warn(ghvm->parent,
+					 "VM %u: share %u not reclaimed (%d); leaving %lu pins\n",
+					 ghvm->vmid, rp->parcel.mem_handle, ret,
+					 rp->npages);
 			continue;
 		}
 		gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false, 0);
@@ -566,6 +694,10 @@ static long gunyah_share_ioctl(struct file *filp, unsigned int cmd,
 		ghvm = gunyah_vm_from_fd(blob.vm_fd, &vm_file);
 		if (IS_ERR(ghvm))
 			return PTR_ERR(ghvm);
+		if (ghvm->mm_s != current->mm) {
+			fput(vm_file);
+			return -EPERM;
+		}
 		down_read(&ghvm->status_lock);
 		if (ghvm->vm_status != GUNYAH_RM_VM_STATUS_RUNNING) {
 			up_read(&ghvm->status_lock);
@@ -597,6 +729,10 @@ static long gunyah_share_ioctl(struct file *filp, unsigned int cmd,
 		ghvm = gunyah_vm_from_fd(dmabuf.vm_fd, &vm_file);
 		if (IS_ERR(ghvm))
 			return PTR_ERR(ghvm);
+		if (ghvm->mm_s != current->mm) {
+			fput(vm_file);
+			return -EPERM;
+		}
 		down_read(&ghvm->status_lock);
 		if (ghvm->vm_status != GUNYAH_RM_VM_STATUS_RUNNING) {
 			up_read(&ghvm->status_lock);

@@ -7,12 +7,17 @@
 #include <linux/gunyah.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/types.h>
 #include <linux/uuid.h>
 
 #define QCOM_SCM_RM_MANAGED_VMID 0x3A
 #define QCOM_SCM_MAX_MANAGED_VMID 0x3F
+
+static bool gunyah_qcom_share_diag = true;
+module_param_named(share_diag, gunyah_qcom_share_diag, bool, 0644);
+MODULE_PARM_DESC(share_diag, "Log SCM memory-protection assignment failures for Gunyah parcels");
 
 static int
 qcom_scm_gunyah_rm_pre_mem_share(struct gunyah_rm *rm,
@@ -59,6 +64,17 @@ qcom_scm_gunyah_rm_pre_mem_share(struct gunyah_rm *rm,
 	if (!ret)
 		return 0;
 
+	if (gunyah_qcom_share_diag) {
+		pr_err_ratelimited("Gunyah pre_mem_share entry=%d/%zu phys=%#llx size=%#llx src=%#llx ret=%d\n",
+				   i, mem_parcel->n_mem_entries,
+				   le64_to_cpu(mem_parcel->mem_entries[i].phys_addr),
+				   le64_to_cpu(mem_parcel->mem_entries[i].size),
+				   src, ret);
+		for (n = 0; n < mem_parcel->n_acl_entries; n++)
+			pr_err_ratelimited("Gunyah pre_mem_share acl[%d] vmid=%#x perm=%#x\n",
+					   n, new_perms[n].vmid, new_perms[n].perm);
+	}
+
 	src = 0;
 	for (n = 0; n < mem_parcel->n_acl_entries; n++) {
 		vmid = le16_to_cpu(mem_parcel->acl_entries[n].vmid);
@@ -81,9 +97,14 @@ qcom_scm_gunyah_rm_pre_mem_share(struct gunyah_rm *rm,
 			le64_to_cpu(mem_parcel->mem_entries[i].size), &src_cpy,
 			new_perms, 1);
 		if (ret2) {
-			WARN_ON_ONCE(ret2);
-			pr_err("Failed to roll back SCM ownership for parcel entry %d: %d\n",
-			       i, ret2);
+			if (gunyah_qcom_share_diag)
+				pr_err_ratelimited("pre_mem_share rollback fail entry=%d/%zu phys=%#llx size=%#llx ret=%d\n",
+						   i, mem_parcel->n_mem_entries,
+						   le64_to_cpu(
+						   mem_parcel->mem_entries[i].phys_addr),
+						   le64_to_cpu(
+						   mem_parcel->mem_entries[i].size),
+						   ret2);
 			rollback_failed = true;
 		}
 	}
@@ -99,7 +120,7 @@ qcom_scm_gunyah_rm_post_mem_reclaim(struct gunyah_rm *rm,
 {
 	struct qcom_scm_vmperm new_perms;
 	u64 src = 0, src_cpy;
-	int first_err = 0, i, n, ret;
+	int failed = 0, first_err = 0, i, n, ret;
 	u16 vmid;
 
 	new_perms.vmid = QCOM_SCM_VMID_HLOS;
@@ -121,11 +142,23 @@ qcom_scm_gunyah_rm_post_mem_reclaim(struct gunyah_rm *rm,
 			le64_to_cpu(mem_parcel->mem_entries[i].size), &src_cpy,
 			&new_perms, 1);
 		if (ret) {
-			WARN_ON_ONCE(ret);
+			if (gunyah_qcom_share_diag)
+				pr_err_ratelimited("Gunyah post_reclaim entry=%d/%zu phys=%#llx size=%#llx ret=%d\n",
+						   i, mem_parcel->n_mem_entries,
+						   le64_to_cpu(
+						   mem_parcel->mem_entries[i].phys_addr),
+						   le64_to_cpu(
+						   mem_parcel->mem_entries[i].size),
+						   ret);
+			failed++;
 			if (!first_err)
 				first_err = ret;
 		}
 	}
+
+	if (gunyah_qcom_share_diag && failed > 1)
+		pr_err_ratelimited("Gunyah post_mem_reclaim: %d/%zu entries failed; first error=%d\n",
+				   failed, mem_parcel->n_mem_entries, first_err);
 
 	return first_err;
 }

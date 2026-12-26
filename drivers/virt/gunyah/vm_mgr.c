@@ -6,8 +6,10 @@
 #define pr_fmt(fmt) "gunyah_vm_mgr: " fmt
 
 #include <linux/anon_inodes.h>
+#include <linux/atomic.h>
 #include <linux/compat.h>
 #include <linux/file.h>
+#include <linux/gunyah_mem_pool.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/xarray.h>
@@ -35,6 +37,15 @@
 
 static DEFINE_XARRAY(gunyah_vm_functions);
 static DEFINE_XARRAY(gunyah_auth_vm_mgr);
+
+/* Number of VMs whose file is still open (from create until final put). */
+static atomic_t gunyah_active_vms = ATOMIC_INIT(0);
+
+bool gunyah_vm_any_active(void)
+{
+	return atomic_read(&gunyah_active_vms) > 0;
+}
+EXPORT_SYMBOL_GPL(gunyah_vm_any_active);
 
 static inline int gunyah_vm_fill_boot_context(struct gunyah_vm *ghvm)
 {
@@ -1251,6 +1262,7 @@ static void _gunyah_vm_put(struct kref *kref)
 	xa_destroy(&ghvm->boot_context);
 	gunyah_rm_put(ghvm->rm);
 	mmdrop(ghvm->mm_s);
+	atomic_dec(&gunyah_active_vms);
 	kfree(ghvm);
 }
 
@@ -1329,6 +1341,7 @@ static long gunyah_dev_ioctl_create_vm(struct gunyah_rm *rm, unsigned long arg)
 	}
 
 	fd_install(fd, file);
+	atomic_inc(&gunyah_active_vms);
 
 	return fd;
 
