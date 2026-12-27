@@ -2821,13 +2821,12 @@
 };
 
 /*
- * Iris4 video codec: keep disabled until the OEM-signed VPU 4.0 firmware is
- * staged and CONFIG_VIDEO_QCOM_IRIS is loaded; an enabled but unbound node
- * leaves its clock/interconnect/power-domain sync_state pending.
+ * Iris4 video codec: the OEM-signed VPU 4.0 firmware is shipped as
+ * /vendor/firmware/vpu40_2v.mbn, which matches firmware_class.path.
  */
 &iris {
-	firmware-name = "qcom/kaanapali/ylp-w00/vpu40_2v.mbn";
-	status = "disabled";
+	firmware-name = "vpu40_2v.mbn";
+	status = "okay";
 };
 
 /*
