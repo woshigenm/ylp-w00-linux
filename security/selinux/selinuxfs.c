@@ -151,6 +151,7 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 
 	new_value = !!scan_value;
 
+#ifdef CONFIG_YLP_W00_DEBUG
 	/*
 	 * Debug build for mainline Android bring-up: keep SELinux permissive.
 	 * Android init writes "1" to /sys/fs/selinux/enforce after loading the
@@ -160,6 +161,7 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 		pr_warn_ratelimited("SELinux: ignoring request to enable enforcing\n");
 		new_value = false;
 	}
+#endif
 
 	old_value = enforcing_enabled();
 	if (new_value != old_value) {

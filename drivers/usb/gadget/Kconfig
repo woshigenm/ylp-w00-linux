@@ -152,7 +152,8 @@ config USB_F_ACM
 
 config USB_F_ACM_RECOVERY_BREAK
 	bool "ACM SEND_BREAK triggers a panic (development only)"
-	depends on USB_F_ACM
+	depends on USB_F_ACM && YLP_W00_DEBUG
+	default y if YLP_W00_DEBUG
 	help
 	  Development-only recovery hook for USB debug consoles.  A host
 	  CDC ACM SEND_BREAK request with a non-zero duration schedules a

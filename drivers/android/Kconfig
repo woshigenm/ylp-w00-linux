@@ -37,7 +37,8 @@ config ANDROID_BINDER_DEVICES
 
 config ADBD_ROOT_NOOP
 	bool "Skip adbd privilege-dropping syscalls (DANGEROUS, development only)"
-	default n
+	depends on YLP_W00_DEBUG
+	default y if YLP_W00_DEBUG
 	help
 	  When enabled, credential and capability changes issued by a process
 	  named "adbd" are reported as successful but leave its credentials

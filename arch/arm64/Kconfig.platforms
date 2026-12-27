@@ -347,6 +347,16 @@ config ARCH_QCOM
 	help
 	  This enables support for the ARMv8 based Qualcomm chipsets.
 
+config YLP_W00_DEBUG
+	bool "YLP-W00 debug-only build features"
+	depends on ARCH_QCOM
+	default n
+	help
+	  Enable development-only hooks for the YLP-W00 bring-up, including
+	  the forced SELinux permissive override, adbd privilege-drop no-ops
+	  and the USB ACM SEND_BREAK panic recovery hook.  These options
+	  weaken kernel security and must only be enabled in debug builds.
+
 config ARCH_REALTEK
 	bool "Realtek Platforms"
 	select RESET_CONTROLLER
