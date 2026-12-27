@@ -602,12 +602,13 @@ static int gunyah_runtime_unshare(struct gunyah_vm *ghvm, u32 label)
 			gunyah_runtime_hold_uncertain(ghvm, rp, ret);
 			return ret;
 		}
-		gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false,
-					      ret);
 		/*
 		 * RM rejected the reclaim; keep the parcel on the VM so it stays
 		 * visible and is retried when the VM is released, after the RM
-		 * resets the guest.
+		 * resets the guest. Do not notify the pool as released yet:
+		 * ylp_hp_folio_released(err != 0) would park the slot in
+		 * ERROR_HOLD, which a later successful retry with err=0 cannot
+		 * clear. Keep SHARED/LENT until the real reclaim succeeds.
 		 */
 		dev_warn(ghvm->parent,
 			 "VM %u: runtime share label %u not reclaimed (%d); deferring\n",
