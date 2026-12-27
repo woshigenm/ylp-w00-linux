@@ -7,8 +7,10 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
+#include <linux/ylp-panel-notify.h>
 #include <linux/regulator/consumer.h>
 #include <linux/rt4539-backlight.h>
 
@@ -40,6 +42,27 @@ static const struct regulator_bulk_data ylp_supplies[] = {
 	{ .supply = "vci" },
 	{ .supply = "tvdd" },
 };
+
+static BLOCKING_NOTIFIER_HEAD(ylp_panel_power_chain);
+
+int ylp_panel_register_power_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&ylp_panel_power_chain, nb);
+}
+EXPORT_SYMBOL_GPL(ylp_panel_register_power_notifier);
+
+int ylp_panel_unregister_power_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&ylp_panel_power_chain, nb);
+}
+EXPORT_SYMBOL_GPL(ylp_panel_unregister_power_notifier);
+
+static void ylp_panel_notify_power(bool on)
+{
+	blocking_notifier_call_chain(&ylp_panel_power_chain,
+				     on ? YLP_PANEL_POWER_ON : YLP_PANEL_POWER_OFF,
+				     NULL);
+}
 
 static inline struct ylp_panel *to_ylp_panel(struct drm_panel *panel)
 {
@@ -166,6 +189,7 @@ static int ylp_panel_prepare(struct drm_panel *panel)
 
 	rt4539_reinit();
 
+	ylp_panel_notify_power(true);
 	dev_dbg(panel->dev, "ylp panel prepare done\n");
 	return 0;
 
@@ -185,6 +209,7 @@ static int ylp_panel_unprepare(struct drm_panel *panel)
 	struct mipi_dsi_device *dsi = ylp_primary_dsi(ctx);
 	int ret;
 
+	ylp_panel_notify_power(false);
 	ret = ylp_send_cmd_table(dsi, ylp_off_cmd, sizeof(ylp_off_cmd));
 	if (ret < 0)
 		dev_err(panel->dev, "failed to send off commands: %d\n", ret);

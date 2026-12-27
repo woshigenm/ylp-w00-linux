@@ -35,6 +35,7 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <linux/ylp-panel-notify.h>
 
 #define THP_IO_TYPE				0xB8
 #define THP_IOCTL_CMD_GET_FRAME			_IOWR(THP_IO_TYPE, 0x01, struct thp_ioctl_get_frame_data)
@@ -344,6 +345,7 @@ struct thp_state {
 	bool block;
 	bool irq_enabled;
 	bool suspended;
+	bool panel_on;
 	bool reset_flag;
 	u32 status;
 	struct thp_scene_info scene_info;
@@ -388,6 +390,7 @@ struct thp_state {
 	bool stylus_gesture_status;
 	u32 stylus_wakeup_value;
 	unsigned int screen_status;
+	struct notifier_block panel_nb;
 	unsigned int large_object_event;
 	unsigned int volume_side;
 	unsigned int power_switch;
@@ -693,6 +696,25 @@ static void thp_set_power(struct thp_state *st, bool on)
 		thp_set_status(st, THP_STATUS_POWER, 0);
 	}
 	wake_up_interruptible(&st->frame_wq);
+}
+
+static int thp_panel_power_notify(struct notifier_block *nb,
+				  unsigned long event, void *data)
+{
+	struct thp_state *st = g_thp;
+
+	if (!st)
+		return NOTIFY_DONE;
+	if (event == YLP_PANEL_POWER_ON) {
+		st->panel_on = true;
+		thp_set_power(st, true);
+	} else if (event == YLP_PANEL_POWER_OFF) {
+		st->panel_on = false;
+		thp_set_power(st, false);
+	} else {
+		return NOTIFY_DONE;
+	}
+	return NOTIFY_OK;
 }
 
 static long thp_ioctl_get_frame(struct thp_state *st,
@@ -1005,7 +1027,7 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 	}
 	case THP_IOCTL_CMD_SET_RESUME_STATUS:
 		if (arg == 3) {
-			st->screen_status = THP_SCREEN_STATUS_ON;
+			st->panel_on = true;
 			thp_set_power(st, true);
 			wake_up_interruptible(&st->wrapper_wq);
 		}
@@ -1984,8 +2006,8 @@ static ssize_t thp_screen_status_switch_store(struct device *dev,
 		return -ENODEV;
 	if (kstrtoint(buf, 0, &val) || (val != 0 && val != 1))
 		return -EINVAL;
-	st->screen_status = val ? THP_SCREEN_STATUS_ON : THP_SCREEN_STATUS_OFF;
-	wake_up_interruptible(&st->wrapper_wq);
+	st->panel_on = val != 0;
+	thp_set_power(st, st->panel_on);
 	return count;
 }
 static DEVICE_ATTR(screen_status_switch, 0644,
@@ -2262,6 +2284,7 @@ static int thp_probe(struct spi_device *spi)
 		     BIT(THP_STATUS_WINDOW_UPDATE) |
 		     BIT(THP_STATUS_TOUCH_SCENE);
 	st->screen_status = THP_SCREEN_STATUS_ON;
+	st->panel_on = true;
 	st->input_cfg.abs_max_x = THP_MT_WRAPPER_MAX_X;
 	st->input_cfg.abs_max_y = THP_MT_WRAPPER_MAX_Y;
 	st->input_cfg.abs_max_z = THP_MT_WRAPPER_MAX_Z;
@@ -2370,6 +2393,13 @@ static int thp_probe(struct spi_device *spi)
 	if (ret)
 		goto err_thp_misc;
 
+	st->panel_nb.notifier_call = thp_panel_power_notify;
+	ret = ylp_panel_register_power_notifier(&st->panel_nb);
+	if (ret) {
+		misc_deregister(&st->wrapper_misc);
+		goto err_thp_misc;
+	}
+
 	dev_info(dev, "THP hostprocessing driver ready: %s\n", st->chip_info);
 	return 0;
 
@@ -2387,6 +2417,7 @@ static void thp_remove(struct spi_device *spi)
 
 	if (!st)
 		return;
+	ylp_panel_unregister_power_notifier(&st->panel_nb);
 	misc_deregister(&st->wrapper_misc);
 	misc_deregister(&st->thp_misc);
 	thp_exit_sysfs(st);
@@ -2408,7 +2439,7 @@ static int thp_resume(struct device *dev)
 {
 	struct thp_state *st = dev_get_drvdata(dev);
 
-	thp_set_power(st, true);
+	thp_set_power(st, st->panel_on);
 	return 0;
 }
 
