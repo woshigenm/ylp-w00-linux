@@ -477,8 +477,22 @@ static void fastrpc_buf_free(struct fastrpc_buf *buf)
 	if (!buf)
 		return;
 
-	dma_free_coherent(buf->dev, buf->size, buf->virt,
-			  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
+	/*
+	 * A DSP SSR removes the compute-cb device and its IOMMU dma_ops while
+	 * contexts/buffers may still be freed asynchronously or on fd close.
+	 * Freeing the IOVA through the unbound device turns it into a direct
+	 * physical address (bad page / reserved-memory corruption).  Leak the
+	 * coherent allocation in that rare teardown case instead of corrupting
+	 * memory; normal close paths still free immediately.
+	 */
+	if (READ_ONCE(buf->fl->cctx->rpdev) && device_is_bound(buf->dev))
+		dma_free_coherent(buf->dev, buf->size, buf->virt,
+				  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
+	else
+		dev_warn_ratelimited(buf->dev,
+				     "device removed; leaking %llu-byte DMA buffer\n",
+				     buf->size);
+	put_device(buf->dev);
 	kfree(buf);
 }
 
@@ -499,12 +513,13 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	buf->virt = NULL;
 	buf->dma_addr = 0;
 	buf->size = size;
-	buf->dev = dev;
+	buf->dev = get_device(dev);
 	buf->raddr = 0;
 
 	buf->virt = dma_alloc_coherent(dev, buf->size, &buf->dma_addr,
 				       GFP_KERNEL);
 	if (!buf->virt) {
+		put_device(buf->dev);
 		mutex_destroy(&buf->lock);
 		kfree(buf);
 		return -ENOMEM;
@@ -2753,9 +2768,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		return -EINVAL;
 	}
 
-	if (devm_of_reserved_mem_device_init(rdev))
-		dev_dbg(rdev, "no reserved DMA memory for FASTRPC\n");
-
 	vmcount = of_property_read_variable_u32_array(rdev->of_node,
 				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
 	if (vmcount < 0)
@@ -2790,6 +2802,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	rdev->dma_mask = &data->dma_mask;
 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+	if (devm_of_reserved_mem_device_init(rdev))
+		dev_dbg(rdev, "no reserved DMA memory for FASTRPC\n");
 	INIT_LIST_HEAD(&data->users);
 	spin_lock_init(&data->lock);
 	idr_init(&data->ctx_idr);
