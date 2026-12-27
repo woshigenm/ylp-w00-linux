@@ -2,6 +2,7 @@
 
 #define pr_fmt(fmt) "gunyah_vm_mgr: " fmt
 
+#include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/compat.h>
 #include <linux/delay.h>
@@ -11,6 +12,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/ioctl.h>
+#include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -41,6 +43,11 @@ module_param_named(require_large_page, gunyah_runtime_require_large_page,
 MODULE_PARM_DESC(require_large_page,
 		 "Reject runtime SHARE mem entries not aligned to 2MiB (default: 0)");
 
+static int gunyah_fault_unshare_defer;
+module_param_named(fault_unshare_defer, gunyah_fault_unshare_defer, int, 0644);
+MODULE_PARM_DESC(fault_unshare_defer,
+		 "Fault-inject MEM_INUSE unshare deferrals for the next N runtime unshares (0=off)");
+
 struct gunyah_runtime_parcel {
 	struct list_head list;
 	struct gunyah_rm_mem_parcel parcel;
@@ -49,10 +56,36 @@ struct gunyah_runtime_parcel {
 	u64 guest_phys_addr;
 	u32 label;
 	bool has_label;
+	bool deferred;
+	bool live_accounted;
+	u32 defer_count;
 	struct dma_buf *dmabuf;
 	struct dma_buf_attachment *attachment;
 	struct sg_table *sgt;
 };
+
+struct gunyah_runtime_stats {
+	atomic64_t live_parcels;
+	atomic64_t live_pages;
+	atomic64_t shares_ok;
+	atomic64_t shares_gup;
+	atomic64_t shares_dmabuf;
+	atomic64_t shares_fail;
+	atomic64_t shares_uncertain;
+	atomic64_t unshare_ok;
+	atomic64_t unshare_deferred;
+	atomic64_t unshare_uncertain;
+	atomic64_t release_ok;
+	atomic64_t release_retried;
+	atomic64_t release_fail;
+	atomic64_t release_uncertain;
+	atomic64_t deferred_parcels;
+	atomic64_t uncertain_held;
+	atomic64_t uncertain_pages;
+	atomic64_t fault_defer_injected;
+};
+
+static struct gunyah_runtime_stats gunyah_runtime_stats;
 
 static struct miscdevice gunyah_share_dev;
 static bool gunyah_share_registered;
@@ -65,8 +98,59 @@ static void gunyah_runtime_free_parcel_buffers(struct gunyah_runtime_parcel *rp)
 	kfree(rp);
 }
 
+static void gunyah_runtime_account_live(struct gunyah_runtime_parcel *rp)
+{
+	rp->live_accounted = true;
+	atomic64_inc(&gunyah_runtime_stats.live_parcels);
+	atomic64_add(rp->npages, &gunyah_runtime_stats.live_pages);
+}
+
+static void gunyah_runtime_unaccount_live(struct gunyah_runtime_parcel *rp)
+{
+	if (!rp->live_accounted)
+		return;
+	rp->live_accounted = false;
+	atomic64_dec(&gunyah_runtime_stats.live_parcels);
+	atomic64_sub(rp->npages, &gunyah_runtime_stats.live_pages);
+}
+
+static void gunyah_runtime_mark_deferred(struct gunyah_runtime_parcel *rp)
+{
+	if (!rp->deferred) {
+		rp->deferred = true;
+		atomic64_inc(&gunyah_runtime_stats.deferred_parcels);
+	}
+	rp->defer_count++;
+	atomic64_inc(&gunyah_runtime_stats.unshare_deferred);
+}
+
+static void gunyah_runtime_clear_deferred(struct gunyah_runtime_parcel *rp)
+{
+	if (rp->deferred) {
+		rp->deferred = false;
+		atomic64_dec(&gunyah_runtime_stats.deferred_parcels);
+	}
+}
+
+static bool gunyah_runtime_take_fault_unshare_defer(void)
+{
+	int cur = READ_ONCE(gunyah_fault_unshare_defer);
+
+	while (cur > 0) {
+		int prev = cmpxchg(&gunyah_fault_unshare_defer, cur, cur - 1);
+
+		if (prev == cur) {
+			atomic64_inc(&gunyah_runtime_stats.fault_defer_injected);
+			return true;
+		}
+		cur = prev;
+	}
+	return false;
+}
+
 static void gunyah_runtime_parcel_free(struct gunyah_runtime_parcel *rp)
 {
+	gunyah_runtime_unaccount_live(rp);
 	if (rp->dmabuf) {
 		if (rp->sgt) {
 			dma_buf_unmap_sgt_unlocked(rp->attachment, rp->sgt,
@@ -254,6 +338,7 @@ gunyah_runtime_build_gup(u64 uaddr, u64 size, u64 guest_phys_addr, u32 label,
 		entry->size = cpu_to_le64(PAGE_SIZE);
 	}
 	rp->parcel.n_mem_entries = entries;
+	gunyah_runtime_account_live(rp);
 	return rp;
 
 free_arrays:
@@ -367,6 +452,7 @@ gunyah_runtime_build_dmabuf(int dmabuf_fd, u64 offset, u64 size,
 		goto err_free_rp;
 	}
 	rp->parcel.n_mem_entries = n_entries;
+	gunyah_runtime_account_live(rp);
 	return rp;
 
 err_free_rp:
@@ -457,6 +543,9 @@ static void gunyah_runtime_hold_uncertain(struct gunyah_vm *ghvm,
 					  struct gunyah_runtime_parcel *rp,
 					  int err)
 {
+	gunyah_runtime_clear_deferred(rp);
+	atomic64_inc(&gunyah_runtime_stats.uncertain_held);
+	atomic64_add(rp->npages, &gunyah_runtime_stats.uncertain_pages);
 	gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false, err);
 	if (rp->dmabuf)
 		dev_err(ghvm->parent,
@@ -476,21 +565,29 @@ static int gunyah_runtime_share_common(struct gunyah_vm *ghvm,
 
 	ret = gunyah_runtime_validate_parcel(&rp->parcel);
 	if (ret) {
+		atomic64_inc(&gunyah_runtime_stats.shares_fail);
 		gunyah_runtime_parcel_free(rp);
 		return ret;
 	}
 
 	ret = gunyah_runtime_submit_share(ghvm, rp, flags);
 	if (ret) {
-		if (ret == GUNYAH_RM_ERR_UNCERTAIN)
+		if (ret == GUNYAH_RM_ERR_UNCERTAIN) {
+			atomic64_inc(&gunyah_runtime_stats.shares_uncertain);
 			gunyah_runtime_hold_uncertain(ghvm, rp, ret);
-		else {
+		} else {
+			atomic64_inc(&gunyah_runtime_stats.shares_fail);
 			gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid,
 						      false, 0);
 			gunyah_runtime_parcel_free(rp);
 		}
 		return ret;
 	}
+	if (rp->dmabuf)
+		atomic64_inc(&gunyah_runtime_stats.shares_dmabuf);
+	else
+		atomic64_inc(&gunyah_runtime_stats.shares_gup);
+	atomic64_inc(&gunyah_runtime_stats.shares_ok);
 	gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, true, 0);
 
 	*handle = rp->parcel.mem_handle;
@@ -588,6 +685,22 @@ static int gunyah_runtime_unshare(struct gunyah_vm *ghvm, u32 label)
 		ret = -ENOENT;
 		goto unlock;
 	}
+
+	/*
+	 * Test hook: force the recoverable MEM_INUSE deferral path without
+	 * disturbing a live RM parcel.  The parcel stays on the VM list and
+	 * the real RM reclaim happens at VM release, exactly like a genuine
+	 * RM rejection, so #14's no-ERROR_HOLD deferral path can be verified.
+	 */
+	if (gunyah_runtime_take_fault_unshare_defer()) {
+		ret = -EINVAL;
+		gunyah_runtime_mark_deferred(rp);
+		dev_warn(ghvm->parent,
+			 "VM %u: runtime share label %u fault-injected deferral (%d), defer_count %u\n",
+			 ghvm->vmid, label, ret, rp->defer_count);
+		goto unlock;
+	}
+
 	ret = gunyah_rm_mem_reclaim(ghvm->rm, &rp->parcel);
 	if (ret) {
 		if (ret == GUNYAH_RM_ERR_UNCERTAIN) {
@@ -598,6 +711,7 @@ static int gunyah_runtime_unshare(struct gunyah_vm *ghvm, u32 label)
 			 * pins/attachment held as ERROR_HOLD until reboot.
 			 */
 			list_del_init(&rp->list);
+			atomic64_inc(&gunyah_runtime_stats.unshare_uncertain);
 			mutex_unlock(&ghvm->runtime_shares_lock);
 			gunyah_runtime_hold_uncertain(ghvm, rp, ret);
 			return ret;
@@ -610,11 +724,14 @@ static int gunyah_runtime_unshare(struct gunyah_vm *ghvm, u32 label)
 		 * ERROR_HOLD, which a later successful retry with err=0 cannot
 		 * clear. Keep SHARED/LENT until the real reclaim succeeds.
 		 */
+		gunyah_runtime_mark_deferred(rp);
 		dev_warn(ghvm->parent,
-			 "VM %u: runtime share label %u not reclaimed (%d); deferring\n",
-			 ghvm->vmid, label, ret);
+			 "VM %u: runtime share label %u not reclaimed (%d); deferring (count %u)\n",
+			 ghvm->vmid, label, ret, rp->defer_count);
 		goto unlock;
 	}
+	gunyah_runtime_clear_deferred(rp);
+	atomic64_inc(&gunyah_runtime_stats.unshare_ok);
 	gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false, 0);
 	list_del_init(&rp->list);
 	mutex_unlock(&ghvm->runtime_shares_lock);
@@ -648,27 +765,48 @@ int gunyah_vm_runtime_share(struct gunyah_vm *ghvm, struct gunyah_runtime_share 
 void gunyah_vm_reclaim_runtime_shares(struct gunyah_vm *ghvm)
 {
 	struct gunyah_runtime_parcel *rp, *tmp;
-	int ret;
+	int ret, tries;
 
 	mutex_lock(&ghvm->runtime_shares_lock);
 	list_for_each_entry_safe(rp, tmp, &ghvm->runtime_shares, list) {
-		ret = gunyah_rm_mem_reclaim(ghvm->rm, &rp->parcel);
+		for (tries = 0; tries < 3; tries++) {
+			ret = gunyah_rm_mem_reclaim(ghvm->rm, &rp->parcel);
+			if (!ret || ret == GUNYAH_RM_ERR_UNCERTAIN)
+				break;
+			if (tries < 2) {
+				atomic64_inc(&gunyah_runtime_stats.release_retried);
+				usleep_range(1000, 2000);
+			}
+		}
 		list_del(&rp->list);
 		if (ret) {
+			gunyah_runtime_clear_deferred(rp);
 			gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid,
 						      false, ret);
-			if (ret == GUNYAH_RM_ERR_UNCERTAIN)
+			if (ret == GUNYAH_RM_ERR_UNCERTAIN) {
+				atomic64_inc(&gunyah_runtime_stats.release_uncertain);
+				atomic64_inc(&gunyah_runtime_stats.uncertain_held);
+				atomic64_add(rp->npages,
+					     &gunyah_runtime_stats.uncertain_pages);
 				dev_err(ghvm->parent,
 					"VM %u: share %u uncertain (%d); keeping %lu pins\n",
 					ghvm->vmid, rp->parcel.mem_handle, ret,
 					rp->npages);
-			else
+			} else {
+				atomic64_inc(&gunyah_runtime_stats.release_fail);
 				dev_warn(ghvm->parent,
 					 "VM %u: share %u not reclaimed (%d); leaving %lu pins\n",
 					 ghvm->vmid, rp->parcel.mem_handle, ret,
 					 rp->npages);
+			}
 			continue;
 		}
+		if (rp->defer_count)
+			dev_info(ghvm->parent,
+				 "VM %u: runtime share label %u reclaimed at VM release after %u deferrals\n",
+				 ghvm->vmid, rp->label, rp->defer_count);
+		gunyah_runtime_clear_deferred(rp);
+		atomic64_inc(&gunyah_runtime_stats.release_ok);
 		gunyah_mem_pool_notify_parcel(&rp->parcel, ghvm->vmid, false, 0);
 		gunyah_runtime_parcel_free(rp);
 	}
@@ -778,6 +916,44 @@ static const struct file_operations gunyah_share_fops = {
 	.compat_ioctl = compat_ptr_ioctl,
 	.llseek = noop_llseek,
 };
+
+static int gunyah_runtime_stats_get(char *buffer,
+				    const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE,
+		"live_parcels=%lld live_pages=%lld\n"
+		"shares_ok=%lld shares_gup=%lld shares_dmabuf=%lld shares_fail=%lld shares_uncertain=%lld\n"
+		"unshare_ok=%lld unshare_deferred=%lld unshare_uncertain=%lld\n"
+		"release_ok=%lld release_retried=%lld release_fail=%lld release_uncertain=%lld\n"
+		"deferred_parcels=%lld uncertain_held=%lld uncertain_pages=%lld\n"
+		"fault_unshare_defer_remaining=%d fault_defer_injected=%lld\n",
+		(long long)atomic64_read(&gunyah_runtime_stats.live_parcels),
+		(long long)atomic64_read(&gunyah_runtime_stats.live_pages),
+		(long long)atomic64_read(&gunyah_runtime_stats.shares_ok),
+		(long long)atomic64_read(&gunyah_runtime_stats.shares_gup),
+		(long long)atomic64_read(&gunyah_runtime_stats.shares_dmabuf),
+		(long long)atomic64_read(&gunyah_runtime_stats.shares_fail),
+		(long long)atomic64_read(&gunyah_runtime_stats.shares_uncertain),
+		(long long)atomic64_read(&gunyah_runtime_stats.unshare_ok),
+		(long long)atomic64_read(&gunyah_runtime_stats.unshare_deferred),
+		(long long)atomic64_read(&gunyah_runtime_stats.unshare_uncertain),
+		(long long)atomic64_read(&gunyah_runtime_stats.release_ok),
+		(long long)atomic64_read(&gunyah_runtime_stats.release_retried),
+		(long long)atomic64_read(&gunyah_runtime_stats.release_fail),
+		(long long)atomic64_read(&gunyah_runtime_stats.release_uncertain),
+		(long long)atomic64_read(&gunyah_runtime_stats.deferred_parcels),
+		(long long)atomic64_read(&gunyah_runtime_stats.uncertain_held),
+		(long long)atomic64_read(&gunyah_runtime_stats.uncertain_pages),
+		READ_ONCE(gunyah_fault_unshare_defer),
+		(long long)atomic64_read(&gunyah_runtime_stats.fault_defer_injected));
+}
+
+static const struct kernel_param_ops gunyah_runtime_stats_ops = {
+	.get = gunyah_runtime_stats_get,
+};
+module_param_cb(runtime_stats, &gunyah_runtime_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(runtime_stats,
+		 "Runtime SHARE parcel/unshare/deferral counters and fault-injection state");
 
 int gunyah_vm_runtime_share_init(void)
 {
