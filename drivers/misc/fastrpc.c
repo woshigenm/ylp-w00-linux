@@ -2397,6 +2397,42 @@ err_invoke:
 	return err;
 }
 
+/*
+ * Vendor fastrpc libraries use a 56-byte control wrapper for extended
+ * invocations: req=2 carries a 72-byte invoke record whose first 16 bytes are
+ * the standard fastrpc_invoke (handle, sc, args).  Upstream only exposes the
+ * 32-byte SET_OPTION ABI for ioctl 12 (0xc020520c), so without this compat
+ * entry the vendor domain invoke path returns -ENOTTY and cdsprpcd restarts in
+ * a tight loop.  Translate the basic invoke record and ignore the extended
+ * priority/metadata tail.
+ */
+#define FASTRPC_IOCTL_VENDOR_INVOKE2	0xc038520c
+
+struct fastrpc_ioctl_vendor_invoke2 {
+	__u32 req;
+	__u32 reserved;
+	__u64 data;
+	__u32 len;
+	__u32 reserved2[9];
+};
+
+static int fastrpc_vendor_invoke2(struct fastrpc_user *fl, char __user *argp)
+{
+	struct fastrpc_ioctl_vendor_invoke2 ctrl;
+
+	if (copy_from_user(&ctrl, argp, sizeof(ctrl)))
+		return -EFAULT;
+
+	if (ctrl.req != 2)
+		return -ENOTTY;
+
+	if (!ctrl.data || ctrl.len < sizeof(struct fastrpc_invoke) ||
+	    ctrl.len > PAGE_SIZE)
+		return -EINVAL;
+
+	return fastrpc_invoke(fl, (char __user *)ctrl.data);
+}
+
 static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -2407,6 +2443,9 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 	switch (cmd) {
 	case FASTRPC_IOCTL_INVOKE:
 		err = fastrpc_invoke(fl, argp);
+		break;
+	case FASTRPC_IOCTL_VENDOR_INVOKE2:
+		err = fastrpc_vendor_invoke2(fl, argp);
 		break;
 	case FASTRPC_IOCTL_INIT_ATTACH:
 		err = fastrpc_init_attach(fl, ROOT_PD);
