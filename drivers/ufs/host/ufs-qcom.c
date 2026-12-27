@@ -924,27 +924,37 @@ static void ufs_qcom_restore_mcq(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
 
-	if (!hba->mcq_enabled || pm_op != UFS_SYSTEM_PM)
+	if (!hba->mcq_enabled)
 		return;
 
 	/*
-	 * Runtime suspend only parks the link in Hibern8 and keeps the MCQ
-	 * programming intact.  Reinitializing the queues there resets the
-	 * software ring indices while the controller still uses the previous
-	 * indices, which corrupts completion processing.  On system resume the
-	 * separate MCQ register bank is power-gated and comes back with
-	 * garbage queue state, including read-only SQ head/CQ tail pointers
-	 * that cannot be repaired in place.  Ask the generic resume path for a
-	 * full host reset and restore, which reinitializes the controller and
-	 * all MCQ queues through ufshcd_config_mcq().
+	 * Runtime suspend normally parks the link in Hibern8 and keeps the
+	 * MCQ programming intact.  Reinitializing valid queues there would
+	 * reset the software ring indices while the controller still uses
+	 * the previous indices, which corrupts completion processing.
+	 *
+	 * However, system suspend-to-idle powers down the separate MCQ
+	 * register bank even when the UFS device stays runtime suspended for
+	 * the whole sleep.  In that case the system PM callbacks are skipped
+	 * and the lost queue configuration is only noticed during the next
+	 * runtime resume.  Validate the queue state on every resume; if the
+	 * bank came back with garbage queue state, including read-only SQ
+	 * head/CQ tail pointers that cannot be repaired in place, ask the
+	 * generic resume path for a full host reset and restore, which
+	 * reinitializes the controller and all MCQ queues through
+	 * ufshcd_config_mcq().
 	 */
 	if (!ufs_qcom_mcq_state_valid(hba)) {
 		dev_info(hba->dev,
-			 "MCQ system resume: queue config lost, requesting host reset\n");
+			 "MCQ resume (pm_op=%d): queue config lost, requesting host reset\n",
+			 pm_op);
 		if (hba->pm_op_in_progress)
 			ufshcd_set_link_off(hba);
 		return;
 	}
+
+	if (pm_op != UFS_SYSTEM_PM)
+		return;
 
 	if (host->esi_enabled) {
 		err = ufs_qcom_config_esi(hba);
