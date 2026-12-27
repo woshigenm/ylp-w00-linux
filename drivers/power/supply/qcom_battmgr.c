@@ -81,6 +81,10 @@ static bool ylp_soccp_thermal_sync = true;
 module_param_named(soccp_thermal_sync, ylp_soccp_thermal_sync, bool, 0444);
 MODULE_PARM_DESC(soccp_thermal_sync, "Sync stock YLP-W00 SoCCP thermal configs 15/16/17 (default: on)");
 
+static bool ylp_soccp_batt_sync = true;
+module_param_named(soccp_batt_sync, ylp_soccp_batt_sync, bool, 0444);
+MODULE_PARM_DESC(soccp_batt_sync, "Sync stock YLP-W00 SoCCP battery UI capacity config 9 (default: on)");
+
 static bool ylp_thermal_guard = true;
 module_param_named(ylp_thermal_guard, ylp_thermal_guard, bool, 0444);
 MODULE_PARM_DESC(ylp_thermal_guard, "Limit YLP-W00 charging FCC when the battery or board thermistors run hot");
@@ -307,6 +311,56 @@ static const u8 ylp_charger_dts_config[184] = {
 };
 
 static_assert(sizeof(ylp_charger_dts_config) == 184);
+
+/*
+ * Stock adsp_battery.ko dts_glink_sync_work() sends OEM config 9 (1256 bytes)
+ * built by adsp_battery_probe() from the shipped YLP-W00 overlay-2
+ * battery_ui_capacity node (fragment@148) plus driver defaults.  SoCCP requires
+ * the exact 0x4e8 layout; keep the offsets documented in u32 word units.
+ */
+#define YLP_BATT_UI_CFG_WORDS (1256 / 4)
+static const u32 ylp_battery_ui_config[YLP_BATT_UI_CFG_WORDS] = {
+	/* soc_at_term, soc_coefficient, soc_coefficient2, soc_raw_threshold */
+	[0x000 / 4] = 100, [0x004 / 4] = 100, [0x008 / 4] = 100,
+	[0x00c / 4] = 10000,
+	/* vth_correct_en=0, super_power_saving_coefficient=0, super_volt_min=3450 */
+	[0x018 / 4] = 3450,
+	/* charging_interval_para: (0,5,1000ms),(5,10,2000ms),(10,100,5000ms) */
+	[0x030 / 4] = 500, [0x034 / 4] = 1000,
+	[0x038 / 4] = 500, [0x03c / 4] = 1000, [0x040 / 4] = 2000,
+	[0x044 / 4] = 1000, [0x048 / 4] = 10000, [0x04c / 4] = 5000,
+	/* discharging_interval_para: (0,10,3000ms),(10,95,6000ms),(95,100,15000ms) */
+	[0x090 / 4] = 1000, [0x094 / 4] = 3000,
+	[0x098 / 4] = 1000, [0x09c / 4] = 9500, [0x0a0 / 4] = 6000,
+	[0x0a4 / 4] = 9500, [0x0a8 / 4] = 10000, [0x0ac / 4] = 15000,
+	/* vbat_min_para[8], lt_en/lt params and low-temp cmdline fields stay 0 */
+	[0x1d0 / 4] = 1, /* soc_cv_en */
+	/* entry 0: dis_chg_ui_cfg (0,0),(9700,10000); chg_ui_cfg (0,0),(9600,10000),(9700,10000) */
+	[0x1dc / 4] = 9700, [0x1e0 / 4] = 10000,
+	[0x224 / 4] = 2,
+	[0x230 / 4] = 9600, [0x234 / 4] = 10000,
+	[0x238 / 4] = 9700, [0x23c / 4] = 10000,
+	[0x278 / 4] = 3, [0x27c / 4] = 1,
+	/* entry 1 (hota) absent in overlay: counts default 10, flag 0 */
+	[0x2d0 / 4] = 10, [0x324 / 4] = 10,
+	/* entry 2 custchg: dis/chg curve (500,0),(8500,8000),(9700,10000) */
+	[0x32c / 4] = 500, [0x334 / 4] = 8500, [0x338 / 4] = 8000,
+	[0x33c / 4] = 9700, [0x340 / 4] = 10000,
+	[0x37c / 4] = 3,
+	[0x380 / 4] = 500, [0x388 / 4] = 8500, [0x38c / 4] = 8000,
+	[0x390 / 4] = 9700, [0x394 / 4] = 10000,
+	[0x3d0 / 4] = 3, [0x3d4 / 4] = 1,
+	/* soc_curve_smooth: "0","10000","1000","300" -> stored {0,10000,300,1000} */
+	[0x3dc / 4] = 10000, [0x3e0 / 4] = 300, [0x3e4 / 4] = 1000,
+	[0x478 / 4] = 1,
+	/* custchg_soc_thd={7000,8000,9000}; custchg_soc_delta={1000,500,0} */
+	[0x47c / 4] = 7000, [0x480 / 4] = 8000, [0x484 / 4] = 9000,
+	[0x4a4 / 4] = 1000, [0x4a8 / 4] = 500,
+	[0x4cc / 4] = 3,
+	/* custchg_full_delta_thd=200, custchg_valid_delta_thd=1500 */
+	[0x4d0 / 4] = 200, [0x4d4 / 4] = 1500,
+};
+static_assert(sizeof(ylp_battery_ui_config) == 1256);
 
 /* YLP-W00 stock adsp_dts wireless/reverse-charge configs (Magic-Pencil TX). */
 
@@ -836,6 +890,12 @@ struct qcom_battmgr {
 	u32 oem_dc_configs_sent;
 	int oem_dts_sync_rc;
 	u32 oem_dts_configs_sent;
+	bool oem_batt_sync_enabled;
+	bool oem_batt_sent;
+	int oem_batt_sync_rc;
+	u32 oem_batt_configs_sent;
+	u32 oem_batt_retries;
+	struct delayed_work oem_batt_work;
 	struct delayed_work oem_dc_work;
 	int oem_thermal_sync_rc;
 	u32 oem_thermal_configs_sent;
@@ -4432,6 +4492,71 @@ static void qcom_battmgr_wls_start(struct qcom_battmgr *battmgr)
 				 msecs_to_jiffies(100));
 }
 
+static void qcom_battmgr_oem_batt_work(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr,
+						    oem_batt_work);
+	unsigned long flags;
+	u32 session, retries;
+	int ret;
+	bool submitted = false;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (!battmgr->oem_batt_sync_enabled || battmgr->oem_batt_sent ||
+	    !battmgr->oem_enabled || !battmgr->oem_up ||
+	    battmgr->oem_faulted || battmgr->oem_retired ||
+	    !battmgr->oem_ap_sent || !battmgr->oem_module_up_sent) {
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return;
+	}
+	retries = ++battmgr->oem_batt_retries;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	session = pmic_glink_session(battmgr->oem_client);
+	ret = qcom_battmgr_oem_update_config(battmgr, session, 9,
+					     ylp_battery_ui_config,
+					     sizeof(ylp_battery_ui_config),
+					     &submitted);
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_up) {
+		battmgr->oem_batt_sync_rc = ret;
+		if (!ret) {
+			battmgr->oem_batt_sent = true;
+			battmgr->oem_batt_configs_sent++;
+		}
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	if (ret) {
+		dev_warn_ratelimited(battmgr->dev,
+				     "YLP SoCCP battery UI config 9 sync failed: %d (submitted=%u try=%u)\n",
+				     ret, submitted, retries);
+		if (retries < 60)
+			mod_delayed_work(system_freezable_wq,
+					 &battmgr->oem_batt_work, HZ);
+	} else {
+		dev_info(battmgr->dev,
+			 "YLP SoCCP battery UI config 9 sent (1256 bytes)\n");
+	}
+}
+
+static void qcom_battmgr_oem_batt_start(struct qcom_battmgr *battmgr)
+{
+	unsigned long flags;
+	bool start = false;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_batt_sync_enabled && !battmgr->oem_batt_sent &&
+	    battmgr->oem_enabled && battmgr->oem_up &&
+	    !battmgr->oem_faulted && !battmgr->oem_retired &&
+	    battmgr->oem_module_up_sent)
+		start = true;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+	if (start)
+		mod_delayed_work(system_freezable_wq, &battmgr->oem_batt_work,
+				 msecs_to_jiffies(100));
+}
+
 static void qcom_battmgr_oem_announce_failed(struct qcom_battmgr *battmgr,
 					     int ret)
 {
@@ -4698,6 +4823,7 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 		if (ret)
 			qcom_battmgr_oem_announce_failed(battmgr, ret);
 	}
+	qcom_battmgr_oem_batt_start(battmgr);
 	qcom_battmgr_wls_start(battmgr);
 }
 
@@ -4833,6 +4959,8 @@ static void qcom_battmgr_oem_stop(void *data)
 	cancel_delayed_work_sync(&battmgr->oem_announce);
 	if (battmgr->oem_dc_auto_enabled)
 		cancel_delayed_work_sync(&battmgr->oem_dc_work);
+	if (battmgr->oem_batt_sync_enabled)
+		cancel_delayed_work_sync(&battmgr->oem_batt_work);
 	cancel_delayed_work_sync(&battmgr->wls_config_work);
 	cancel_work_sync(&battmgr->wls_acc_work);
 	qcom_battmgr_wls_cleanup(battmgr);
@@ -4868,6 +4996,10 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		battmgr->oem_dc_auto_sent = false;
 		battmgr->oem_dts_sync_rc = 0;
 		battmgr->oem_dts_configs_sent = 0;
+		battmgr->oem_batt_sent = false;
+		battmgr->oem_batt_sync_rc = 0;
+		battmgr->oem_batt_configs_sent = 0;
+		battmgr->oem_batt_retries = 0;
 		battmgr->oem_thermal_sync_rc = 0;
 		battmgr->oem_thermal_configs_sent = 0;
 		battmgr->oem_notify_raw_count = 0;
@@ -4923,6 +5055,8 @@ static ssize_t soccp_events_show(struct device *dev,
 	u32 config_id, config_size, dc_sent;
 	u32 thermal_sent, notify_raw, notify_bad;
 	u32 notify_last_type, notify_last_len;
+	u32 batt_sent, batt_retries;
+	int batt_sync_rc;
 	bool up, attempted, faulted, retired, dc_enabled, config_staged;
 	bool dc_guard_enabled, dc_guard_off, auto_enabled, auto_sent;
 	int ap_rc, sync_rc, module_up_rc, dc_sync_rc, dc_guard_temp;
@@ -4967,6 +5101,9 @@ static ssize_t soccp_events_show(struct device *dev,
 	dc_guard_temp = battmgr->oem_dc_guard_temp;
 	thermal_sync_rc = battmgr->oem_thermal_sync_rc;
 	thermal_sent = battmgr->oem_thermal_configs_sent;
+	batt_sync_rc = battmgr->oem_batt_sync_rc;
+	batt_sent = battmgr->oem_batt_configs_sent;
+	batt_retries = battmgr->oem_batt_retries;
 	notify_raw = battmgr->oem_notify_raw_count;
 	notify_bad = battmgr->oem_notify_bad_len;
 	notify_last_type = battmgr->oem_notify_last_type;
@@ -5001,6 +5138,9 @@ static ssize_t soccp_events_show(struct device *dev,
 	n += sysfs_emit_at(buf, n,
 			   "thermal_sync_rc=%d thermal_configs_sent=%u\n",
 			   thermal_sync_rc, thermal_sent);
+	n += sysfs_emit_at(buf, n,
+			   "batt_sync_rc=%d batt_configs_sent=%u batt_retries=%u\n",
+			   batt_sync_rc, batt_sent, batt_retries);
 	n += sysfs_emit_at(buf, n,
 			   "notify_raw=%u notify_bad_len=%u last_type=%u last_len=%u\n",
 			   notify_raw, notify_bad, notify_last_type,
@@ -5229,7 +5369,9 @@ static ssize_t soccp_config_store(struct device *dev,
 			return -EINVAL;
 		if ((id == 4 || id == 5) && size != YLP_OEM_DC_DTS_SIZE)
 			return -EINVAL;
-		if (id != 4 && id != 5 && id != 12 && id != 13)
+		if (id == 9 && size != sizeof(ylp_battery_ui_config))
+			return -EINVAL;
+		if (id != 4 && id != 5 && id != 9 && id != 12 && id != 13)
 			return -EINVAL;
 		mutex_lock(&battmgr->oem_config_lock);
 		battmgr->oem_config_id = id;
@@ -5288,6 +5430,9 @@ static ssize_t soccp_config_apply_store(struct device *dev,
 	} else if (id == 13) {
 		data = ylp_dc_hsc_sysfs_state;
 		size = sizeof(ylp_dc_hsc_sysfs_state);
+	} else if (id == 9) {
+		data = (const u8 *)ylp_battery_ui_config;
+		size = sizeof(ylp_battery_ui_config);
 	} else {
 		mutex_unlock(&battmgr->oem_config_lock);
 		return -ENOENT;
@@ -5587,6 +5732,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->oem_dc_sync_enabled = ylp_soccp_dc_sync;
 		battmgr->oem_dc_auto_enabled = ylp_soccp_dc_auto;
 		battmgr->oem_dc_guard_enabled = ylp_soccp_dc_guard;
+		battmgr->oem_batt_sync_enabled = ylp_soccp_batt_sync;
 		battmgr->oem_enabled = ylp_soccp_link_up;
 		if (ylp_soccp_dc_auto) {
 			ret = devm_delayed_work_autocancel(dev,
@@ -5607,6 +5753,13 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			battmgr->oem_enabled = false;
 		} else {
 			qcom_battmgr_wls_probe(battmgr);
+			if (battmgr->oem_batt_sync_enabled) {
+				ret = devm_delayed_work_autocancel(dev,
+							   &battmgr->oem_batt_work,
+							   qcom_battmgr_oem_batt_work);
+				if (ret)
+					return ret;
+			}
 			ret = devm_device_add_group(dev,
 						    &qcom_battmgr_oem_group);
 			if (ret)
