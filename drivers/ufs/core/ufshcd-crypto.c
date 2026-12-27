@@ -109,8 +109,14 @@ bool ufshcd_crypto_enable(struct ufs_hba *hba)
 	if (!(hba->caps & UFSHCD_CAP_CRYPTO))
 		return false;
 
-	/* Reset might clear all keys, so reprogram all the keys. */
-	blk_crypto_reprogram_all_keys(&hba->crypto_profile);
+	/*
+	 * Reset might clear all keys, so reprogram all the keys.  During a
+	 * PM resume the host controller and its crypto engine may not be
+	 * re-enabled yet, so defer key reprogramming until HCE setup has
+	 * completed (see ufshcd_hba_enable()).
+	 */
+	if (!hba->pm_op_in_progress)
+		blk_crypto_reprogram_all_keys(&hba->crypto_profile);
 
 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_CRYPTO_ENABLE)
 		return false;

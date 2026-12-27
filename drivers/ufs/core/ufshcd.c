@@ -5294,6 +5294,16 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 		ret = ufshcd_hba_execute_hce(hba);
 	}
 
+	/*
+	 * Key reprogramming was deferred from ufshcd_crypto_enable() during
+	 * PM resume.  Now that the host controller and its crypto engine have
+	 * been re-enabled by the HCE setup sequence, restore the keyslots
+	 * before any I/O is issued.
+	 */
+	if (!ret && hba->pm_op_in_progress &&
+	    (hba->caps & UFSHCD_CAP_CRYPTO))
+		blk_crypto_reprogram_all_keys(&hba->crypto_profile);
+
 	return ret;
 }
 EXPORT_SYMBOL_GPL(ufshcd_hba_enable);
