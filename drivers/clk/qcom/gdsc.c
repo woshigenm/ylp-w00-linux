@@ -398,15 +398,30 @@ static int gdsc_enable(struct generic_pm_domain *domain)
 	struct gdsc *sc = domain_to_gdsc(domain);
 	int ret;
 
-	if (sc->rpm_dev) {
+	/*
+	 * The controller runtime PM can be disabled during system-wide
+	 * transitions (direct_complete).  Skip the vote instead of failing
+	 * GDSC power-on: genpd_sync_power_on() ignores ->power_on() errors
+	 * and would otherwise leave the domain marked on without a reference.
+	 */
+	if (sc->rpm_dev && !sc->rpm_held && pm_runtime_enabled(sc->rpm_dev)) {
 		ret = pm_runtime_resume_and_get(sc->rpm_dev);
-		if (ret < 0)
+		if (ret == -EACCES || ret == -EBUSY) {
+			dev_dbg_ratelimited(sc->rpm_dev,
+					    "%s: runtime PM unavailable (%d), skip hold\n",
+					    sc->pd.name, ret);
+		} else if (ret < 0) {
 			return ret;
+		} else {
+			sc->rpm_held = true;
+		}
 	}
 
 	ret = gdsc_enable_hw(sc);
-	if (ret && sc->rpm_dev)
+	if (ret && sc->rpm_held) {
+		sc->rpm_held = false;
 		pm_runtime_put(sc->rpm_dev);
+	}
 
 	return ret;
 }
@@ -417,8 +432,10 @@ static int gdsc_disable(struct generic_pm_domain *domain)
 	int ret;
 
 	ret = gdsc_disable_hw(sc, domain);
-	if (!ret && sc->rpm_dev)
+	if (!ret && sc->rpm_held) {
+		sc->rpm_held = false;
 		pm_runtime_put(sc->rpm_dev);
+	}
 
 	return ret;
 }
@@ -686,8 +703,10 @@ int gdsc_register(struct gdsc_desc *desc,
 		    pm_runtime_enabled(dev)) {
 			scs[i]->rpm_dev = dev;
 			/* already on: its disable will drop this */
-			if (gdsc_check_status(scs[i], GDSC_ON) > 0)
+			if (gdsc_check_status(scs[i], GDSC_ON) > 0) {
 				pm_runtime_get_noresume(dev);
+				scs[i]->rpm_held = true;
+			}
 		}
 		data->domains[i] = &scs[i]->pd;
 	}
