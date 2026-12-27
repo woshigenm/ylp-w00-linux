@@ -118,6 +118,8 @@ static unsigned long ylp_stat_unreleased_owned;
 /* Kept in stats for sysfs ABI compatibility; held pages no longer free. */
 static unsigned long ylp_stat_error_hold_freed;
 static unsigned long ylp_stat_error_hold_held;
+static unsigned long ylp_stat_suspend_refused_vm;
+static unsigned long ylp_stat_suspend_refused_pool;
 
 static struct kobject *ylp_kobj;
 static struct shrinker *ylp_shrinker;
@@ -755,12 +757,16 @@ static int ylp_hp_pm_notify(struct notifier_block *nb, unsigned long action,
 	if (action != PM_SUSPEND_PREPARE)
 		return NOTIFY_DONE;
 
-	spin_lock_irq(&ylp_lock);
-	inflight = ylp_inflight;
-	spin_unlock_irq(&ylp_lock);
 #if IS_REACHABLE(CONFIG_GUNYAH)
 	vm_active = gunyah_vm_any_active();
 #endif
+	spin_lock_irq(&ylp_lock);
+	inflight = ylp_inflight;
+	if (vm_active)
+		ylp_stat_suspend_refused_vm++;
+	if (inflight)
+		ylp_stat_suspend_refused_pool++;
+	spin_unlock_irq(&ylp_lock);
 	busy = inflight || vm_active;
 	if (busy) {
 		pr_warn_ratelimited("refusing suspend: active_gunyah_vm=%d pool_inflight=%lu\n",
@@ -948,6 +954,7 @@ static ssize_t ylp_hp_stats_show(struct kobject *kobj,
 	unsigned long reserve_fail, prep_fail;
 	unsigned long owned, released, error_hold;
 	unsigned long unreleased_owned, error_hold_freed, error_hold_held;
+	unsigned long suspend_refused_vm, suspend_refused_pool;
 
 	spin_lock_irq(&ylp_lock);
 	total = ylp_total;
@@ -967,18 +974,21 @@ static ssize_t ylp_hp_stats_show(struct kobject *kobj,
 	unreleased_owned = ylp_stat_unreleased_owned;
 	error_hold_freed = ylp_stat_error_hold_freed;
 	error_hold_held = ylp_stat_error_hold_held;
+	suspend_refused_vm = ylp_stat_suspend_refused_vm;
+	suspend_refused_pool = ylp_stat_suspend_refused_pool;
 	spin_unlock_irq(&ylp_lock);
 
 	return sysfs_emit(buf,
 		"target=%u max_slots=%u total=%lu avail=%lu inflight=%lu\n"
 		"served=%lu reclaimed=%lu retired=%lu disowned_split=%lu\n"
 		"disowned_unexpected=%lu bad_state=%lu reserve_fail=%lu prep_fail=%lu\n"
-		"owned=%lu released=%lu error_hold=%lu unreleased_owned=%lu error_hold_freed=%lu error_hold_held=%lu\n",
+		"owned=%lu released=%lu error_hold=%lu unreleased_owned=%lu error_hold_freed=%lu error_hold_held=%lu\n"
+		"suspend_refused_vm=%lu suspend_refused_pool=%lu\n",
 		READ_ONCE(ylp_target_pages), READ_ONCE(ylp_max_slots),
 		total, avail, inflight, served, reclaimed, retired, split,
 		unexpected, bad, reserve_fail, prep_fail, owned, released,
 		error_hold, unreleased_owned, error_hold_freed,
-		error_hold_held);
+		error_hold_held, suspend_refused_vm, suspend_refused_pool);
 }
 static struct kobj_attribute ylp_hp_stats_attr =
 	__ATTR(stats, 0444, ylp_hp_stats_show, NULL);
