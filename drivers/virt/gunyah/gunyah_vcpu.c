@@ -423,17 +423,16 @@ static bool gunyah_vcpu_populate(struct gunyah_vm_resource_ticket *ticket,
 		goto out;
 	}
 
-	vcpu->rsc = ghrsc;
-
-	ret = request_irq(vcpu->rsc->irq, gunyah_vcpu_irq_handler,
+	ret = request_irq(ghrsc->irq, gunyah_vcpu_irq_handler,
 			  IRQF_TRIGGER_RISING, "gunyah_vcpu", vcpu);
 	if (ret) {
-		pr_warn("Failed to request vcpu irq %d: %d", vcpu->rsc->irq,
+		pr_warn("Failed to request vcpu irq %d: %d", ghrsc->irq,
 			ret);
 		goto out;
 	}
 
-	enable_irq_wake(vcpu->rsc->irq);
+	vcpu->rsc = ghrsc;
+	enable_irq_wake(ghrsc->irq);
 
 out:
 	mutex_unlock(&vcpu->run_lock);
@@ -449,8 +448,10 @@ static void gunyah_vcpu_unpopulate(struct gunyah_vm_resource_ticket *ticket,
 	vcpu->vcpu_run->immediate_exit = true;
 	complete_all(&vcpu->ready);
 	mutex_lock(&vcpu->run_lock);
-	free_irq(vcpu->rsc->irq, vcpu);
-	vcpu->rsc = NULL;
+	if (vcpu->rsc) {
+		free_irq(vcpu->rsc->irq, vcpu);
+		vcpu->rsc = NULL;
+	}
 	mutex_unlock(&vcpu->run_lock);
 }
 
