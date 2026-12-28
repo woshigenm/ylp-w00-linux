@@ -918,6 +918,10 @@ static long gunyah_share_ioctl(struct file *filp, unsigned int cmd,
 		ghvm = gunyah_vm_from_fd(unshare.vm_fd, &vm_file);
 		if (IS_ERR(ghvm))
 			return PTR_ERR(ghvm);
+		if (ghvm->mm_s != current->mm) {
+			fput(vm_file);
+			return -EPERM;
+		}
 		ret = gunyah_runtime_unshare(ghvm, unshare.label);
 		fput(vm_file);
 		return ret;
