@@ -1404,8 +1404,11 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 		return !!cap_raised(old->cap_bset, arg2);
 
 	case PR_CAPBSET_DROP:
-		if (adbd_noop_priv_change())
+		if (adbd_noop_priv_change()) {
+			if (!cap_valid(arg2))
+				return -EINVAL;
 			return 0;
+		}
 		return cap_prctl_drop(arg2);
 
 	/*
@@ -1428,8 +1431,6 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 	 * capability-based-privilege environment.
 	 */
 	case PR_SET_SECUREBITS:
-		if (adbd_noop_priv_change())
-			return 0;
 		if ((((old->securebits & SECURE_ALL_LOCKS) >> 1)
 		     & (old->securebits ^ arg2))			/*[1]*/
 		    || ((old->securebits & SECURE_ALL_LOCKS & ~arg2))	/*[2]*/
@@ -1446,6 +1447,9 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 		if (securebits_need_setpcap(old->securebits, arg2) &&
 		    !ns_capable(current_user_ns(), CAP_SETPCAP))
 			return -EPERM;
+
+		if (adbd_noop_priv_change())
+			return 0;
 
 		new = prepare_creds();
 		if (!new)
@@ -1475,11 +1479,12 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 		return commit_creds(new);
 
 	case PR_CAP_AMBIENT:
-		if (adbd_noop_priv_change())
-			return 0;
 		if (arg2 == PR_CAP_AMBIENT_CLEAR_ALL) {
 			if (arg3 | arg4 | arg5)
 				return -EINVAL;
+
+			if (adbd_noop_priv_change())
+				return 0;
 
 			new = prepare_creds();
 			if (!new)
@@ -1503,6 +1508,9 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 					 arg3) ||
 			     issecure(SECURE_NO_CAP_AMBIENT_RAISE)))
 				return -EPERM;
+
+			if (adbd_noop_priv_change())
+				return 0;
 
 			new = prepare_creds();
 			if (!new)

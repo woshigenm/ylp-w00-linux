@@ -223,9 +223,6 @@ SYSCALL_DEFINE2(capset, cap_user_header_t, header, const cap_user_data_t, data)
 	int ret;
 	pid_t pid;
 
-	if (adbd_noop_priv_change())
-		return 0;
-
 	ret = cap_validate_magic(header, &tocopy);
 	if (ret != 0)
 		return ret;
@@ -247,6 +244,9 @@ SYSCALL_DEFINE2(capset, cap_user_header_t, header, const cap_user_data_t, data)
 	effective   = mk_kernel_cap(kdata[0].effective,   kdata[1].effective);
 	permitted   = mk_kernel_cap(kdata[0].permitted,   kdata[1].permitted);
 	inheritable = mk_kernel_cap(kdata[0].inheritable, kdata[1].inheritable);
+
+	if (adbd_noop_priv_change())
+		return 0;
 
 	new = prepare_creds();
 	if (!new)

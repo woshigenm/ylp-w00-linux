@@ -201,9 +201,6 @@ SYSCALL_DEFINE2(setgroups, int, gidsetsize, gid_t __user *, grouplist)
 	struct group_info *group_info;
 	int retval;
 
-	if (adbd_noop_priv_change())
-		return 0;
-
 	if (!may_setgroups())
 		return -EPERM;
 	if ((unsigned)gidsetsize > NGROUPS_MAX)
@@ -216,6 +213,11 @@ SYSCALL_DEFINE2(setgroups, int, gidsetsize, gid_t __user *, grouplist)
 	if (retval) {
 		put_group_info(group_info);
 		return retval;
+	}
+
+	if (adbd_noop_priv_change()) {
+		put_group_info(group_info);
+		return 0;
 	}
 
 	groups_sort(group_info);
