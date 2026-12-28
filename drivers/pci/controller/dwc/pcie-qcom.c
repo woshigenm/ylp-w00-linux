@@ -1582,6 +1582,16 @@ static void qcom_pcie_host_post_init(struct dw_pcie_rp *pp)
 	 */
 	pp->bridge->broken_l1ss_resume = true;
 
+	/*
+	 * The WCN7861 endpoint used on Kaanapali does not enter L2 after the
+	 * PME_Turn_Off broadcast; LTSSM stays in L0 until the link is torn
+	 * down, which makes every system suspend poll for 10 ms and emit a
+	 * "Timeout waiting for L2 entry" warning.  The timeout is explicitly
+	 * non-fatal, so use the PCIe spec fixed wait instead of polling.
+	 */
+	if (of_device_is_compatible(pci->dev->of_node, "qcom,kaanapali-pcie"))
+		pp->skip_l23_ready = true;
+
 	if (pcie->cfg->ops->host_post_init)
 		pcie->cfg->ops->host_post_init(pcie);
 }
