@@ -956,7 +956,7 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
 		return 0;
 
 	if (of_machine_is_compatible("honor,ylp-w00") &&
-	    (dwc->softconnect || dwc->connected || dwc->pending_events))
+	    (dwc->connected || dwc->pending_events))
 		return -EBUSY;
 
 	ret = dwc3_runtime_suspend(&qcom->dwc);
