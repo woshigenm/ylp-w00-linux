@@ -197,6 +197,7 @@ struct dpu_crtc {
  * @property_state: Local storage for msm_prop properties
  * @property_values: Current crtc property values
  * @input_fence_timeout_ns : Cached input fence timeout, in ns
+ * @output_fence_offset : SDE compat output fence offset from userspace
  * @new_perf: new performance state being requested
  * @num_mixers    : Number of mixers in use
  * @mixers        : List of active mixers
@@ -213,6 +214,7 @@ struct dpu_crtc_state {
 	struct drm_rect lm_bounds[CRTC_DUAL_MIXERS];
 
 	uint64_t input_fence_timeout_ns;
+	u32 output_fence_offset;
 
 	struct dpu_core_perf_params new_perf;
 

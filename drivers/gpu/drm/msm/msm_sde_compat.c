@@ -17,6 +17,7 @@
 #include <linux/uaccess.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
@@ -27,14 +28,25 @@
 #include <drm/drm_print.h>
 #include <drm/drm_property.h>
 
+#include "disp/dpu1/dpu_crtc.h"
 #include "msm_drv.h"
 #include "msm_sde_compat.h"
+
+#define MSM_SDE_FENCE_OFFSET_MAX	1
 
 struct msm_sde_compat_conn {
 	struct drm_connector *connector;
 	struct drm_connector_funcs funcs;
 	struct list_head node;
 };
+
+struct msm_sde_compat_conn_state {
+	struct drm_connector_state base;
+	u32 retire_fence_offset;
+};
+
+#define to_msm_sde_compat_conn_state(ptr) \
+	container_of(ptr, struct msm_sde_compat_conn_state, base)
 
 struct msm_sde_compat {
 	struct drm_device *dev;
@@ -104,8 +116,6 @@ struct msm_sde_compat {
 	spinlock_t pending_lock;
 	u32 fence_commit_count;
 	u32 fence_done_count;
-	u32 output_fence_offset;
-	u32 retire_fence_offset;
 };
 
 struct msm_sde_soft_fence {
@@ -685,7 +695,8 @@ static int msm_sde_compat_ensure_props(struct drm_device *dev)
 			"security_level", security_level,
 			ARRAY_SIZE(security_level));
 	c->crtc_idle_time = sde_alloc_range(dev, "idle_time", 0, U32_MAX);
-	c->crtc_output_fence_offset = sde_alloc_range(dev, "output_fence_offset", 0, 1);
+	c->crtc_output_fence_offset = sde_alloc_range(dev, "output_fence_offset", 0,
+						      MSM_SDE_FENCE_OFFSET_MAX);
 	c->crtc_output_fence = sde_alloc_range(dev, "output_fence", 0, umax);
 	c->crtc_cache_state = drm_property_create_enum(dev, 0, "cache_state",
 			cache_state, ARRAY_SIZE(cache_state));
@@ -696,7 +707,8 @@ static int msm_sde_compat_ensure_props(struct drm_device *dev)
 	c->conn_lp = drm_property_create_enum(dev, 0, "LP", power_mode,
 			ARRAY_SIZE(power_mode));
 	c->conn_retire_fence = sde_alloc_range(dev, "RETIRE_FENCE", 0, umax);
-	c->conn_retire_fence_offset = sde_alloc_range(dev, "RETIRE_FENCE_OFFSET", 0, umax);
+	c->conn_retire_fence_offset = sde_alloc_range(dev, "RETIRE_FENCE_OFFSET", 0,
+						      MSM_SDE_FENCE_OFFSET_MAX);
 	c->conn_dst_x = sde_alloc_range(dev, "DST_X", 0, U32_MAX);
 	c->conn_dst_y = sde_alloc_range(dev, "DST_Y", 0, U32_MAX);
 	c->conn_dst_w = sde_alloc_range(dev, "DST_W", 0, U32_MAX);
@@ -854,6 +866,8 @@ static int msm_sde_compat_connector_set_prop(struct drm_connector *connector,
 					     struct drm_property *property,
 					     uint64_t val)
 {
+	struct msm_sde_compat_conn_state *cstate =
+		to_msm_sde_compat_conn_state(state);
 	struct drm_device *dev = connector->dev;
 	struct msm_sde_compat *c = msm_sde_compat_get(dev);
 
@@ -874,11 +888,13 @@ static int msm_sde_compat_connector_set_prop(struct drm_connector *connector,
 		 * account for the timeline increment during prepare_commit.
 		 */
 		return msm_sde_compat_install_fence(dev, val,
-						    c->retire_fence_offset + 1);
+						    cstate->retire_fence_offset + 1);
 	}
 
 	if (property == c->conn_retire_fence_offset) {
-		c->retire_fence_offset = val;
+		if (val > MSM_SDE_FENCE_OFFSET_MAX)
+			return -EINVAL;
+		cstate->retire_fence_offset = val;
 		return 0;
 	}
 
@@ -905,6 +921,8 @@ static int msm_sde_compat_connector_get_prop(struct drm_connector *connector,
 					     struct drm_property *property,
 					     uint64_t *val)
 {
+	const struct msm_sde_compat_conn_state *cstate =
+		to_msm_sde_compat_conn_state(state);
 	struct drm_device *dev = connector->dev;
 	struct msm_sde_compat *c = msm_sde_compat_get(dev);
 
@@ -914,7 +932,7 @@ static int msm_sde_compat_connector_get_prop(struct drm_connector *connector,
 	if (property == c->conn_retire_fence)
 		*val = ~0ULL;
 	else if (property == c->conn_retire_fence_offset)
-		*val = c->retire_fence_offset;
+		*val = cstate->retire_fence_offset;
 	else
 		*val = 0;
 
@@ -936,6 +954,48 @@ static int msm_sde_compat_connector_get_prop(struct drm_connector *connector,
 		return 0;
 
 	return -EINVAL;
+}
+
+static struct drm_connector_state *
+msm_sde_compat_connector_create_state(struct drm_connector *connector)
+{
+	struct msm_sde_compat_conn_state *state;
+
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return ERR_PTR(-ENOMEM);
+
+	__drm_atomic_helper_connector_state_init(&state->base, connector);
+
+	return &state->base;
+}
+
+static struct drm_connector_state *
+msm_sde_compat_connector_duplicate_state(struct drm_connector *connector)
+{
+	const struct msm_sde_compat_conn_state *old_state;
+	struct msm_sde_compat_conn_state *state;
+
+	if (WARN_ON(!connector->state))
+		return NULL;
+
+	old_state = to_msm_sde_compat_conn_state(connector->state);
+	state = kmalloc(sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return NULL;
+
+	__drm_atomic_helper_connector_duplicate_state(connector, &state->base);
+	state->retire_fence_offset = old_state->retire_fence_offset;
+
+	return &state->base;
+}
+
+static void
+msm_sde_compat_connector_destroy_state(struct drm_connector *connector,
+				       struct drm_connector_state *state)
+{
+	__drm_atomic_helper_connector_destroy_state(state);
+	kfree(to_msm_sde_compat_conn_state(state));
 }
 
 int msm_sde_compat_init_connector(struct drm_connector *connector)
@@ -964,6 +1024,26 @@ int msm_sde_compat_init_connector(struct drm_connector *connector)
 	cc->connector = connector;
 	if (connector->funcs)
 		cc->funcs = *connector->funcs;
+
+	if (connector->state) {
+		struct drm_connector_state *old_state = connector->state;
+		struct drm_connector_state *new_state;
+
+		new_state = msm_sde_compat_connector_create_state(connector);
+		if (IS_ERR(new_state))
+			return PTR_ERR(new_state);
+
+		__drm_atomic_helper_connector_duplicate_state(connector, new_state);
+		connector->state = new_state;
+		if (cc->funcs.atomic_destroy_state)
+			cc->funcs.atomic_destroy_state(connector, old_state);
+		else
+			kfree(old_state);
+	}
+
+	cc->funcs.atomic_create_state = msm_sde_compat_connector_create_state;
+	cc->funcs.atomic_duplicate_state = msm_sde_compat_connector_duplicate_state;
+	cc->funcs.atomic_destroy_state = msm_sde_compat_connector_destroy_state;
 	cc->funcs.atomic_set_property = msm_sde_compat_connector_set_prop;
 	cc->funcs.atomic_get_property = msm_sde_compat_connector_get_prop;
 	connector->funcs = &cc->funcs;
@@ -1113,6 +1193,7 @@ int msm_sde_compat_crtc_set_property(struct drm_crtc *crtc,
 				     struct drm_property *property,
 				     uint64_t val)
 {
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
 	struct drm_device *dev = crtc->dev;
 	struct msm_sde_compat *c = msm_sde_compat_get(dev);
 
@@ -1126,11 +1207,13 @@ int msm_sde_compat_crtc_set_property(struct drm_crtc *crtc,
 		 * for the timeline increment during prepare_commit.
 		 */
 		return msm_sde_compat_install_fence(dev, val,
-						    c->output_fence_offset + 2);
+						    cstate->output_fence_offset + 2);
 	}
 
 	if (property == c->crtc_output_fence_offset) {
-		c->output_fence_offset = val;
+		if (val > MSM_SDE_FENCE_OFFSET_MAX)
+			return -EINVAL;
+		cstate->output_fence_offset = val;
 		return 0;
 	}
 
@@ -1160,6 +1243,7 @@ int msm_sde_compat_crtc_get_property(struct drm_crtc *crtc,
 				     struct drm_property *property,
 				     uint64_t *val)
 {
+	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
 	struct drm_device *dev = crtc->dev;
 	struct msm_sde_compat *c = msm_sde_compat_get(dev);
 
@@ -1167,7 +1251,7 @@ int msm_sde_compat_crtc_get_property(struct drm_crtc *crtc,
 		return -EINVAL;
 
 	if (property == c->crtc_output_fence_offset) {
-		*val = c->output_fence_offset;
+		*val = cstate->output_fence_offset;
 		return 0;
 	}
 
