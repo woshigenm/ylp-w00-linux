@@ -1213,6 +1213,12 @@
 
 /* CanoeP exposes the ADSP PAS wrapper at 0x03000000. */
 &remoteproc_adsp {
+	/*
+	 * The shared Kaanapali node uses the reference 0x06800000 window.
+	 * Override only the register window to the CanoeP address.
+	 */
+	reg = <0x0 0x03000000 0x0 0x10000>;
+
 	firmware-name = "qcom/kaanapali/adsp.mdt",
 			"qcom/kaanapali/adsp_dtb.mdt";
 
@@ -1247,6 +1253,12 @@
 
 /* CanoeP exposes the CDSP PAS wrapper at 0x32300000. */
 &remoteproc_cdsp {
+	/*
+	 * The shared Kaanapali node uses the reference 0x26300000 window.
+	 * Override only the register window to the CanoeP address.
+	 */
+	reg = <0x0 0x32300000 0x0 0x10000>;
+
 	firmware-name = "qcom/kaanapali/cdsp.mdt",
 			"qcom/kaanapali/cdsp_dtb.mdt";
 
