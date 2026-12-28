@@ -2530,6 +2530,8 @@
 
 	bluetooth {
 		compatible = "qcom,wcn7861-bt";
+		/* Placeholder overwritten with the board MAC during image packaging. */
+		local-bd-address = [00 00 00 00 00 00];
 		max-speed = <8000000>;
 		/* DT order is NVM, rampatch; stock /vendor/bt_firmware/image names. */
 		firmware-name = "brhbtnv20.b34", "brhbtfw20.mbn";
@@ -2582,25 +2584,18 @@
 	};
 
 	ylp_uart18_default: uart18-default-state {
-		cts-rx-pins {
-			pins = "gpio24", "gpio27";
-			function = "qup3_se5";
-			drive-strength = <2>;
-			bias-disable;
-		};
-
-		rts-pins {
-			pins = "gpio25";
-			function = "qup3_se5";
-			drive-strength = <2>;
-			bias-pull-down;
-		};
-
-		tx-pins {
-			pins = "gpio26";
+		tx-rx-pins {
+			pins = "gpio26", "gpio27";
 			function = "qup3_se5";
 			drive-strength = <2>;
 			bias-pull-up;
+		};
+
+		cts-rts-pins {
+			pins = "gpio24", "gpio25";
+			function = "qup3_se5";
+			drive-strength = <2>;
+			bias-pull-down;
 		};
 	};
 };
