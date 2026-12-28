@@ -104,6 +104,11 @@ static struct device_node *
 
 static struct adreno_device device_3d0;
 static bool adreno_preemption_enable;
+/*
+ * soc_code is not populated in this mainline port, so these vendor SKU and
+ * speed-bin overrides are retained only for module parameter compatibility
+ * and have no effect until a soc_code/fuse reader is wired up.
+ */
 static u32 kgsl_gpu_sku_override = U32_MAX;
 static u32 kgsl_gpu_speed_bin_override = U32_MAX;
 u32 adreno_slice_mask_override = U32_MAX;
@@ -1374,7 +1379,11 @@ static int adreno_of_get_legacy_pwrlevels_bins(struct adreno_device *adreno_dev,
 			if (bin && !match)
 				continue;
 
-			/* Check if the soc_code matches any of the sku codes */
+			/*
+			 * Check if the soc_code matches any of the sku codes.
+			 * This mainline port does not populate device->soc_code, so
+			 * matching relies on a sku-code of 0 in the DTS table.
+			 */
 			match = false;
 			for (i = 0; i < num_codes; i++) {
 				if (!of_property_read_u32_index(child, "qcom,sku-codes",
@@ -5074,10 +5083,10 @@ module_param_named(preempt_enable, adreno_preemption_enable, bool, 0600);
 MODULE_PARM_DESC(preempt_enable, "Enable GPU HW Preemption");
 
 module_param_named(gpu_sku_override, kgsl_gpu_sku_override, uint, 0600);
-MODULE_PARM_DESC(gpu_sku_override, "Override SKU code identifier for GPU driver");
+MODULE_PARM_DESC(gpu_sku_override, "Override SKU code identifier (inactive: soc_code not populated)");
 
 module_param_named(gpu_speed_bin_override, kgsl_gpu_speed_bin_override, uint, 0600);
-MODULE_PARM_DESC(gpu_speed_bin_override, "Override GPU speed bin");
+MODULE_PARM_DESC(gpu_speed_bin_override, "Override GPU speed bin (inactive: soc_code not populated)");
 
 module_param_named(slice_mask_override, adreno_slice_mask_override, uint, 0600);
 MODULE_PARM_DESC(slice_mask_override, "Override GPU slice mask");

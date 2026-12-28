@@ -378,7 +378,10 @@ struct kgsl_device {
 	u32 speed_bin;
 	/** @debug_bus_bin: Debug bus bin for the GPU device if applicable */
 	u32 debug_bus_bin;
-	/** @soc_code: Identifier containing product and feature code */
+	/**
+	 * @soc_code: Identifier containing product and feature code.
+	 * Currently left at 0 because this port does not read the SKU fuse.
+	 */
 	u32 soc_code;
 	/** @gmu_fault: Set when a gmu or rgmu fault is encountered */
 	bool gmu_fault;
