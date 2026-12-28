@@ -196,7 +196,6 @@ void rt4539_reinit(void)
 		if (bl->enable_gpio) {
 			gpiod_set_value_cansleep(bl->enable_gpio, 1);
 			enabled = true;
-			break;
 		}
 	}
 	if (enabled)
