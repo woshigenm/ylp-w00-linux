@@ -79,6 +79,22 @@ properties:
       - const: charge_limit_end
       - const: charge_limit_delta
 
+  '#cooling-cells':
+    const: 2
+    description: Number of cells in a cooling device reference to this node.
+
+  qcom,thermal-mitigation:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Optional descending list of charge current limits in microamperes
+      used for thermal mitigation.
+
+  qcom,thermal-mitigation-step:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Charge current step in microamperes used to build the thermal
+      mitigation table when qcom,thermal-mitigation is not present.
+
 patternProperties:
   '^connector@\d$':
     $ref: /schemas/connector/usb-connector.yaml#
