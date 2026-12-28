@@ -1669,7 +1669,7 @@ static const enum power_supply_property sc8280xp_bat_props[] = {
 };
 
 static const struct power_supply_desc sc8280xp_bat_psy_desc = {
-	.name = "battery",
+	.name = "qcom-battmgr-bat",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = sc8280xp_bat_props,
 	.num_properties = ARRAY_SIZE(sc8280xp_bat_props),
@@ -1705,7 +1705,7 @@ static const enum power_supply_property x1e80100_bat_props[] = {
 };
 
 static const struct power_supply_desc x1e80100_bat_psy_desc = {
-	.name = "battery",
+	.name = "qcom-battmgr-bat",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = x1e80100_bat_props,
 	.num_properties = ARRAY_SIZE(x1e80100_bat_props),
@@ -1739,7 +1739,7 @@ static const enum power_supply_property sm8350_bat_props[] = {
 };
 
 static const struct power_supply_desc sm8350_bat_psy_desc = {
-	.name = "battery",
+	.name = "qcom-battmgr-bat",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = sm8350_bat_props,
 	.num_properties = ARRAY_SIZE(sm8350_bat_props),
@@ -1775,7 +1775,7 @@ static const enum power_supply_property sm8550_bat_props[] = {
 };
 
 static const struct power_supply_desc sm8550_bat_psy_desc = {
-	.name = "battery",
+	.name = "qcom-battmgr-bat",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = sm8550_bat_props,
 	.num_properties = ARRAY_SIZE(sm8550_bat_props),
@@ -1814,7 +1814,7 @@ static const enum power_supply_property sc8280xp_ac_props[] = {
 };
 
 static const struct power_supply_desc sc8280xp_ac_psy_desc = {
-	.name = "ac",
+	.name = "qcom-battmgr-ac",
 	.type = POWER_SUPPLY_TYPE_MAINS,
 	.properties = sc8280xp_ac_props,
 	.num_properties = ARRAY_SIZE(sc8280xp_ac_props),
@@ -1977,7 +1977,7 @@ static const enum power_supply_property sc8280xp_usb_props[] = {
 };
 
 static const struct power_supply_desc sc8280xp_usb_psy_desc = {
-	.name = "usb",
+	.name = "qcom-battmgr-usb",
 	.type = POWER_SUPPLY_TYPE_USB,
 	.properties = sc8280xp_usb_props,
 	.num_properties = ARRAY_SIZE(sc8280xp_usb_props),
@@ -2005,7 +2005,7 @@ static const enum power_supply_property sm8350_usb_props[] = {
 };
 
 static const struct power_supply_desc sm8350_usb_psy_desc = {
-	.name = "usb",
+	.name = "qcom-battmgr-usb",
 	.type = POWER_SUPPLY_TYPE_USB,
 	.properties = sm8350_usb_props,
 	.num_properties = ARRAY_SIZE(sm8350_usb_props),
@@ -2107,7 +2107,7 @@ static const enum power_supply_property sc8280xp_wls_props[] = {
 };
 
 static const struct power_supply_desc sc8280xp_wls_psy_desc = {
-	.name = "wireless",
+	.name = "qcom-battmgr-wls",
 	.type = POWER_SUPPLY_TYPE_WIRELESS,
 	.properties = sc8280xp_wls_props,
 	.num_properties = ARRAY_SIZE(sc8280xp_wls_props),
@@ -2123,7 +2123,7 @@ static const enum power_supply_property sm8350_wls_props[] = {
 };
 
 static const struct power_supply_desc sm8350_wls_psy_desc = {
-	.name = "wireless",
+	.name = "qcom-battmgr-wls",
 	.type = POWER_SUPPLY_TYPE_WIRELESS,
 	.properties = sm8350_wls_props,
 	.num_properties = ARRAY_SIZE(sm8350_wls_props),
@@ -5674,6 +5674,24 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
 
 static char *qcom_battmgr_battery[] = { "battery" };
 
+static const struct power_supply_desc *qcom_battmgr_prepare_desc(
+		struct device *dev, const struct power_supply_desc *src,
+		const char *ylp_name)
+{
+	struct power_supply_desc *desc;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return src;
+
+	desc = devm_kzalloc(dev, sizeof(*desc), GFP_KERNEL);
+	if (!desc)
+		return ERR_PTR(-ENOMEM);
+
+	*desc = *src;
+	desc->name = ylp_name;
+	return desc;
+}
+
 static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			      const struct auxiliary_device_id *id)
 {
@@ -5729,22 +5747,34 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		else
 			psy_desc = &sc8280xp_bat_psy_desc;
 
+		psy_desc = qcom_battmgr_prepare_desc(dev, psy_desc, "battery");
+		if (IS_ERR(psy_desc))
+			return PTR_ERR(psy_desc);
 		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
 		if (IS_ERR(battmgr->bat_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
 					     "failed to register battery power supply\n");
 
-		battmgr->ac_psy = devm_power_supply_register(dev, &sc8280xp_ac_psy_desc, &psy_cfg_supply);
+		psy_desc = qcom_battmgr_prepare_desc(dev, &sc8280xp_ac_psy_desc, "ac");
+		if (IS_ERR(psy_desc))
+			return PTR_ERR(psy_desc);
+		battmgr->ac_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->ac_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->ac_psy),
 					     "failed to register AC power supply\n");
 
-		battmgr->usb_psy = devm_power_supply_register(dev, &sc8280xp_usb_psy_desc, &psy_cfg_supply);
+		psy_desc = qcom_battmgr_prepare_desc(dev, &sc8280xp_usb_psy_desc, "usb");
+		if (IS_ERR(psy_desc))
+			return PTR_ERR(psy_desc);
+		battmgr->usb_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->usb_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
 					     "failed to register USB power supply\n");
 
-		battmgr->wls_psy = devm_power_supply_register(dev, &sc8280xp_wls_psy_desc, &psy_cfg_supply);
+		psy_desc = qcom_battmgr_prepare_desc(dev, &sc8280xp_wls_psy_desc, "wireless");
+		if (IS_ERR(psy_desc))
+			return PTR_ERR(psy_desc);
+		battmgr->wls_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->wls_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
@@ -5754,17 +5784,26 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		else
 			psy_desc = &sm8350_bat_psy_desc;
 
+		psy_desc = qcom_battmgr_prepare_desc(dev, psy_desc, "battery");
+		if (IS_ERR(psy_desc))
+			return PTR_ERR(psy_desc);
 		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
 		if (IS_ERR(battmgr->bat_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
 					     "failed to register battery power supply\n");
 
-		battmgr->usb_psy = devm_power_supply_register(dev, &sm8350_usb_psy_desc, &psy_cfg_supply);
+		psy_desc = qcom_battmgr_prepare_desc(dev, &sm8350_usb_psy_desc, "usb");
+		if (IS_ERR(psy_desc))
+			return PTR_ERR(psy_desc);
+		battmgr->usb_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->usb_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
 					     "failed to register USB power supply\n");
 
-		battmgr->wls_psy = devm_power_supply_register(dev, &sm8350_wls_psy_desc, &psy_cfg_supply);
+		psy_desc = qcom_battmgr_prepare_desc(dev, &sm8350_wls_psy_desc, "wireless");
+		if (IS_ERR(psy_desc))
+			return PTR_ERR(psy_desc);
+		battmgr->wls_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->wls_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
