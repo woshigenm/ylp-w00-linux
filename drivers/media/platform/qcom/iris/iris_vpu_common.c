@@ -245,8 +245,10 @@ void iris_vpu_power_off(struct iris_core *core)
 	 * hardware alone.
 	 */
 	core->hw_powered = false;
-	if (!iris_vpu_watchdog(core, core->intr_status))
+	if (core->irq_enabled) {
 		disable_irq_nosync(core->irq);
+		core->irq_enabled = false;
+	}
 }
 
 int iris_vpu_power_on_controller(struct iris_core *core)
@@ -530,9 +532,13 @@ int iris_vpu_power_on(struct iris_core *core)
 	core->iris_platform_data->vpu_ops->set_preset_registers(core);
 
 	core->iris_platform_data->vpu_ops->interrupt_init(core);
+	iris_vpu_clear_interrupt(core);
 	core->intr_status = 0;
 	core->hw_powered = true;
-	enable_irq(core->irq);
+	if (!core->irq_enabled) {
+		enable_irq(core->irq);
+		core->irq_enabled = true;
+	}
 
 	return 0;
 

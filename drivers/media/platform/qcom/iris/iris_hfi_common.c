@@ -92,8 +92,6 @@ int iris_hfi_core_init(struct iris_core *core)
 
 irqreturn_t iris_hfi_isr(int irq, void *data)
 {
-	disable_irq_nosync(irq);
-
 	return IRQ_WAKE_THREAD;
 }
 
@@ -106,9 +104,7 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
 
 	mutex_lock(&core->lock);
 	if (!core->hw_powered) {
-		/* powered off meanwhile: undo iris_hfi_isr()'s disable only */
 		mutex_unlock(&core->lock);
-		enable_irq(irq);
 		return IRQ_HANDLED;
 	}
 	pm_runtime_mark_last_busy(core->dev);
@@ -117,9 +113,6 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
 
 	if (core->hfi_sys_ops)
 		core->hfi_sys_ops->sys_hfi_response_handler(core);
-
-	if (!iris_vpu_watchdog(core, core->intr_status))
-		enable_irq(irq);
 
 	return IRQ_HANDLED;
 }

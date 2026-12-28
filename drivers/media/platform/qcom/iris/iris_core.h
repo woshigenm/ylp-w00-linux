@@ -44,6 +44,7 @@ struct qcom_ubwc_cfg_data;
  * @p_dev: reference to pixel device structure
  * @reg_base: IO memory base address
  * @irq: iris irq
+ * @irq_enabled: whether the iris irq is enabled
  * @v4l2_dev: a holder for v4l2 device structure
  * @vdev_dec: iris video device structure for decoder
  * @vdev_enc: iris video device structure for encoder
@@ -94,6 +95,7 @@ struct iris_core {
 	struct device				*p_dev;
 	void __iomem				*reg_base;
 	int					irq;
+	bool					irq_enabled;
 	bool					hw_powered;
 	struct v4l2_device			v4l2_dev;
 	struct video_device			*vdev_dec;
