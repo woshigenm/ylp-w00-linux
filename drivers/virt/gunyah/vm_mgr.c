@@ -11,6 +11,7 @@
 #include <linux/file.h>
 #include <linux/gunyah_mem_pool.h>
 #include <linux/miscdevice.h>
+#include <linux/overflow.h>
 #include <linux/module.h>
 #include <linux/xarray.h>
 
@@ -1017,12 +1018,13 @@ static long gunyah_vm_ioctl(struct file *filp, unsigned int cmd,
 	switch (cmd) {
 	case GUNYAH_VM_SET_DTB_CONFIG: {
 		struct gunyah_vm_dtb_config dtb_config;
+		u64 end;
 
 		if (copy_from_user(&dtb_config, argp, sizeof(dtb_config)))
 			return -EFAULT;
 
-		if (overflows_type(dtb_config.guest_phys_addr + dtb_config.size,
-				   u64))
+		if (check_add_overflow(dtb_config.guest_phys_addr,
+				       dtb_config.size, &end))
 			return -EOVERFLOW;
 
 		ghvm->dtb.config = dtb_config;
@@ -1032,12 +1034,13 @@ static long gunyah_vm_ioctl(struct file *filp, unsigned int cmd,
 	}
 	case GH_VM_ANDROID_SET_FW_CONFIG: {
 		struct gunyah_vm_firmware_config fw_config;
+		u64 end;
 
 		if (copy_from_user(&fw_config, argp, sizeof(fw_config)))
 			return -EFAULT;
 
-		if (overflows_type(fw_config.guest_phys_addr + fw_config.size,
-							u64))
+		if (check_add_overflow(fw_config.guest_phys_addr,
+				       fw_config.size, &end))
 			return -EOVERFLOW;
 
 		ghvm->fw.config = fw_config;

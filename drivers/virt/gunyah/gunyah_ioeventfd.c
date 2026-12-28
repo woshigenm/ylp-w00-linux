@@ -9,6 +9,7 @@
 #include <linux/fs.h>
 #include <linux/gunyah.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/printk.h>
 
 #include <uapi/linux/gunyah.h>
@@ -39,6 +40,7 @@ static long gunyah_ioeventfd_bind(struct gunyah_vm_function_instance *f)
 	const struct gunyah_fn_ioeventfd_arg *args = f->argp;
 	struct gunyah_ioeventfd *iofd;
 	struct eventfd_ctx *ctx;
+	u64 end;
 	int ret;
 
 	if (f->arg_size != sizeof(*args))
@@ -61,7 +63,7 @@ static long gunyah_ioeventfd_bind(struct gunyah_vm_function_instance *f)
 	}
 
 	/* check for range overflow */
-	if (overflows_type(args->addr + args->len, u64))
+	if (check_add_overflow(args->addr, (u64)args->len, &end))
 		return -EINVAL;
 
 	/* ioeventfd with no length can't be combined with DATAMATCH */

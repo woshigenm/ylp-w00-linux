@@ -8,6 +8,7 @@
 #include <asm/gunyah.h>
 #include <linux/gunyah_mem_pool.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/moduleparam.h>
 #include <linux/pagemap.h>
 #include <linux/rcupdate.h>
@@ -535,6 +536,7 @@ int gunyah_vm_binding_alloc(struct gunyah_vm *ghvm,
 			    bool lend)
 {
 	struct gunyah_vm_binding *binding;
+	u64 end;
 	int ret = 0;
 
 	if (!region->memory_size || !PAGE_ALIGNED(region->memory_size) ||
@@ -542,7 +544,8 @@ int gunyah_vm_binding_alloc(struct gunyah_vm *ghvm,
 		!PAGE_ALIGNED(region->guest_phys_addr))
 		return -EINVAL;
 
-	if (overflows_type(region->guest_phys_addr + region->memory_size, u64))
+	if (check_add_overflow(region->guest_phys_addr, region->memory_size,
+			       &end))
 		return -EOVERFLOW;
 
 	binding = kzalloc(sizeof(*binding), GFP_KERNEL_ACCOUNT);
@@ -566,7 +569,7 @@ int gunyah_vm_binding_alloc(struct gunyah_vm *ghvm,
 	down_write(&ghvm->bindings_lock);
 	ret = mtree_insert_range(&ghvm->bindings,
 				 gunyah_gpa_to_gfn(binding->guest_phys_addr),
-				 gunyah_gpa_to_gfn(binding->guest_phys_addr + region->memory_size - 1),
+				 gunyah_gpa_to_gfn(end - 1),
 				 binding, GFP_KERNEL);
 
 	if(ret != 0)

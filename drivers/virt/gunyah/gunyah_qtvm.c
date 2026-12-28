@@ -4,6 +4,7 @@
  */
 
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
 #include <linux/gunyah_qtvm.h>
 #include "vm_mgr.h"
 
@@ -176,6 +177,7 @@ static long gunyah_qtvm_attach(struct gunyah_vm *ghvm, struct gunyah_auth_desc *
 	struct gunyah_qtvm_auth_arg arg;
 	struct gunyah_qtvm *vm;
 	void __user *argp;
+	u64 end;
 
 	if (desc->arg_size > sizeof(struct gunyah_qtvm_auth_arg))
 		return -EINVAL;
@@ -184,8 +186,7 @@ static long gunyah_qtvm_attach(struct gunyah_vm *ghvm, struct gunyah_auth_desc *
 	if (copy_from_user(&arg, argp, desc->arg_size))
 		return -EFAULT;
 
-	if (overflows_type(arg.guest_phys_addr + arg.size,
-				   u64))
+	if (check_add_overflow(arg.guest_phys_addr, arg.size, &end))
 		return -EOVERFLOW;
 
 	mutex_lock(&gunyah_qtvm_lock);
