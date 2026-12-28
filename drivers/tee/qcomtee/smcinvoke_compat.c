@@ -1329,6 +1329,8 @@ static long smci_process_invoke_req(struct qcomtee_object *target,
 
 			if (!u[i].o) {
 				u_args[i].o.fd = SMCI_USERSPACE_OBJ_NULL;
+				u_args[i].o.cb_server_fd = 0;
+				u_args[i].o.reserved = 0;
 				continue;
 			}
 
@@ -1348,6 +1350,8 @@ static long smci_process_invoke_req(struct qcomtee_object *target,
 				}
 				goto out_free_oic;
 			}
+			u_args[i].o.cb_server_fd = 0;
+			u_args[i].o.reserved = 0;
 			u[i].o = NULL;
 		}
 
@@ -1526,6 +1530,13 @@ static long smci_root_ioctl(struct file *filp, unsigned int cmd,
 		return smci_process_server_req(cmd, arg);
 	case SMCINVOKE_IOCTL_LOG:
 		return smci_process_log(cmd, arg);
+	case SMCINVOKE_IOCTL_ACK_LOCAL_OBJ:
+		/*
+		 * Callback objects are tracked by the kernel without a separate
+		 * userspace acknowledgement; report the missing vendor feature
+		 * explicitly instead of treating it as a malformed ioctl.
+		 */
+		return -EOPNOTSUPP;
 	default:
 		if (smci_log())
 			pr_err("%s: root unhandled ioctl cmd=0x%x\n", current->comm, cmd);
