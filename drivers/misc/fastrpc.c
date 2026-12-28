@@ -2,6 +2,7 @@
 // Copyright (c) 2011-2018, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
 
+#include <linux/compat.h>
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
@@ -2456,18 +2457,34 @@ struct fastrpc_ioctl_vendor_invoke2 {
 static int fastrpc_vendor_invoke2(struct fastrpc_user *fl, char __user *argp)
 {
 	struct fastrpc_ioctl_vendor_invoke2 ctrl;
+	char __user *data;
+	int i;
 
 	if (copy_from_user(&ctrl, argp, sizeof(ctrl)))
 		return -EFAULT;
 
 	if (ctrl.req != 2)
 		return -ENOTTY;
+	if (ctrl.reserved)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(ctrl.reserved2); i++) {
+		if (ctrl.reserved2[i])
+			return -EINVAL;
+	}
 
-	if (!ctrl.data || ctrl.len < sizeof(struct fastrpc_invoke) ||
-	    ctrl.len > PAGE_SIZE)
+	if (ctrl.len < sizeof(struct fastrpc_invoke) ||
+	    ctrl.len > PAGE_SIZE || !ctrl.data)
 		return -EINVAL;
 
-	return fastrpc_invoke(fl, (char __user *)ctrl.data);
+	if (in_compat_syscall()) {
+		if (upper_32_bits(ctrl.data))
+			return -EINVAL;
+		data = compat_ptr((compat_uptr_t)ctrl.data);
+	} else {
+		data = u64_to_user_ptr(ctrl.data);
+	}
+
+	return fastrpc_invoke(fl, data);
 }
 
 static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
