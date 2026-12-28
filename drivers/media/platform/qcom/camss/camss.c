@@ -5856,35 +5856,50 @@ static const struct media_device_ops camss_media_ops = {
 static int camss_icc_set(struct camss *camss, bool on)
 {
 	const struct resources_icc *icc_res = camss->res->icc_res;
-	int i, ret;
+	int i, err = 0, ret;
 
 	for (i = 0; i < camss->res->icc_path_num; i++) {
 		ret = icc_set_bw(camss->icc_path[i],
 				 on ? icc_res[i].icc_bw_tbl.avg : 0,
 				 on ? icc_res[i].icc_bw_tbl.peak : 0);
-		if (ret)
+		if (!ret)
+			continue;
+
+		if (on) {
+			while (i-- > 0)
+				icc_set_bw(camss->icc_path[i], 0, 0);
 			return ret;
+		}
+
+		if (!err)
+			err = ret;
 	}
 
-	return 0;
+	return err;
 }
 
 /*
  * Hold the bandwidth vote for as long as TITAN_TOP is powered: on Kaanapali it
  * cannot be dropped and raised again while TITAN_TOP stays on. CCI and CSIPHY
  * also power TITAN_TOP, so the CAMSS runtime PM callbacks do not bracket it.
+ * Only platforms that need this behavior opt in through their resources.
  */
 static int camss_genpd_notify(struct notifier_block *nb, unsigned long action,
 			      void *data)
 {
 	struct camss *camss = container_of(nb, struct camss, genpd_nb);
+	int ret;
 
 	switch (action) {
 	case GENPD_NOTIFY_PRE_ON:
-		camss_icc_set(camss, true);
+		ret = camss_icc_set(camss, true);
+		if (ret)
+			return notifier_from_errno(ret);
 		break;
 	case GENPD_NOTIFY_OFF:
-		camss_icc_set(camss, false);
+		ret = camss_icc_set(camss, false);
+		if (ret)
+			return notifier_from_errno(ret);
 		break;
 	}
 
@@ -5954,20 +5969,53 @@ static int camss_configure_pd(struct camss *camss)
 	if (!camss->genpd)
 		return -ENODEV;
 
+	/*
+	 * Register the notifier before creating the runtime-PM link: adding a
+	 * link with DL_FLAG_RPM_ACTIVE powers the supplier on and the PRE_ON
+	 * notification must not be missed.
+	 */
+	if (res->hold_icc_on_top_gdsc) {
+		camss->genpd_nb.notifier_call = camss_genpd_notify;
+		ret = dev_pm_genpd_add_notifier(camss->genpd, &camss->genpd_nb);
+		if (ret) {
+			dev_err(dev, "Failed to add TITAN_TOP genpd notifier: %d\n", ret);
+			goto fail_pm;
+		}
+		camss->icc_on_top_gdsc = true;
+	}
+
 	camss->genpd_link = device_link_add(camss->dev, camss->genpd,
 					    DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
 					    DL_FLAG_RPM_ACTIVE);
 	if (!camss->genpd_link) {
 		ret = -EINVAL;
-		goto fail_pm;
+		goto fail_notifier;
 	}
 
-	camss->genpd_nb.notifier_call = camss_genpd_notify;
-	if (!dev_pm_genpd_add_notifier(camss->genpd, &camss->genpd_nb))
-		camss->icc_on_top_gdsc = true;
+	/*
+	 * If the domain was already powered on, PRE_ON was not observed by the
+	 * new notifier.  Apply the vote explicitly now that the link keeps the
+	 * supplier active.
+	 */
+	if (camss->icc_on_top_gdsc) {
+		ret = camss_icc_set(camss, true);
+		if (ret) {
+			dev_err(dev, "Failed to apply initial ICC vote: %d\n", ret);
+			goto fail_link;
+		}
+	}
 
 	return 0;
 
+fail_link:
+	device_link_del(camss->genpd_link);
+	camss->genpd_link = NULL;
+fail_notifier:
+	if (camss->icc_on_top_gdsc) {
+		camss_icc_set(camss, false);
+		dev_pm_genpd_remove_notifier(camss->genpd);
+		camss->icc_on_top_gdsc = false;
+	}
 fail_pm:
 	dev_pm_domain_detach(camss->genpd, true);
 
@@ -6006,11 +6054,21 @@ static void camss_genpd_cleanup(struct camss *camss)
 
 	camss_genpd_subdevice_cleanup(camss);
 
-	if (camss->icc_on_top_gdsc)
-		dev_pm_genpd_remove_notifier(camss->genpd);
-
-	if (camss->genpd_link)
+	/*
+	 * Drop the link while the notifier is still registered so a power-off
+	 * triggered by releasing the link clears the vote through the normal
+	 * path, then drop any remaining vote before removing the notifier.
+	 */
+	if (camss->genpd_link) {
 		device_link_del(camss->genpd_link);
+		camss->genpd_link = NULL;
+	}
+
+	if (camss->icc_on_top_gdsc) {
+		camss_icc_set(camss, false);
+		dev_pm_genpd_remove_notifier(camss->genpd);
+		camss->icc_on_top_gdsc = false;
+	}
 
 	dev_pm_domain_detach(camss->genpd, true);
 }
@@ -6238,6 +6296,7 @@ static const struct camss_resources glymur_resources = {
 static const struct camss_resources kaanapali_resources = {
 	.version = CAMSS_KAANAPALI,
 	.pd_name = "top",
+	.hold_icc_on_top_gdsc = true,
 	.pm_clks = { "cpas_fast_ahb", "cpas_ahb", "gcc_axi_hf" },
 	.csid_res = csid_res_kaanapali,
 	.vfe_res = vfe_res_kaanapali,
