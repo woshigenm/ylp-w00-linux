@@ -405,10 +405,13 @@ static int __init add_cma_heaps(void)
 		ret = __add_cma_heap(default_cma, DEFAULT_CMA_NAME);
 		if (ret)
 			return ret;
-		/* Vendor qseecomd allocates listener buffers from this heap name. */
-		ret = __add_cma_heap(default_cma, "qcom,qseecom");
-		if (ret)
-			return ret;
+
+		if (of_machine_is_compatible("honor,ylp-w00")) {
+			/* Vendor qseecomd allocates listener buffers from this name. */
+			ret = __add_cma_heap(default_cma, "qcom,qseecom");
+			if (ret)
+				pr_warn("Failed to add qcom,qseecom alias: %d\n", ret);
+		}
 	}
 
 	for (i = 0; (cma = dma_contiguous_get_area_by_idx(i)) != NULL; i++) {

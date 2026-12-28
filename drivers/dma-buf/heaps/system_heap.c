@@ -20,6 +20,7 @@
 #include <linux/mm.h>
 #include <linux/set_memory.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pgtable.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -527,23 +528,30 @@ static int __init system_heap_create(void)
 	if (IS_ERR(sys_heap))
 		return PTR_ERR(sys_heap);
 
-	/* Vendor SnapAlloc allocates graphics metadata and buffers from this name. */
-	exp_info.name = "qcom,system";
-	sys_heap = dma_heap_add(&exp_info);
-	if (IS_ERR(sys_heap))
-		return PTR_ERR(sys_heap);
+	if (of_machine_is_compatible("honor,ylp-w00")) {
+		/*
+		 * Vendor SnapAlloc allocates graphics metadata and buffers from
+		 * this name.
+		 */
+		exp_info.name = "qcom,system";
+		sys_heap = dma_heap_add(&exp_info);
+		if (IS_ERR(sys_heap))
+			pr_warn("dma_heap: failed to add qcom,system alias: %ld\n",
+				PTR_ERR(sys_heap));
 
-	/*
-	 * Camera-kernel looks up the vendor "qcom,display" heap unconditionally
-	 * during initialization.  The vendor heap is secure-display capable; on
-	 * mainline provide a non-secure system-heap alias so the non-secure
-	 * camera path can initialize.  Secure camera/display paths remain
-	 * unsupported and must not rely on this alias.
-	 */
-	exp_info.name = "qcom,display";
-	sys_heap = dma_heap_add(&exp_info);
-	if (IS_ERR(sys_heap))
-		return PTR_ERR(sys_heap);
+		/*
+		 * Camera-kernel looks up the vendor "qcom,display" heap
+		 * unconditionally during initialization.  The vendor heap is
+		 * secure-display capable; provide a non-secure system-heap alias
+		 * so the non-secure camera path can initialize.  Secure
+		 * camera/display paths remain unsupported.
+		 */
+		exp_info.name = "qcom,display";
+		sys_heap = dma_heap_add(&exp_info);
+		if (IS_ERR(sys_heap))
+			pr_warn("dma_heap: failed to add qcom,display alias: %ld\n",
+				PTR_ERR(sys_heap));
+	}
 
 	if (IS_ENABLED(CONFIG_HIGHMEM) ||
 	    !IS_ENABLED(CONFIG_DMABUF_HEAPS_SYSTEM_CC_SHARED) ||
