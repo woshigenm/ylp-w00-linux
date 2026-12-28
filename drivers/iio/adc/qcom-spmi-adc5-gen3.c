@@ -129,6 +129,7 @@ static int adc5_gen3_configure(struct adc5_chip *adc,
 			       struct adc5_channel_common_prop *prop)
 {
 	u8 buf[ADC5_GEN3_READ_CONFIG_REGS];
+	u32 sid_mask = adc->data->sid_mask ?: ADC5_GEN3_SID_MASK;
 	u8 conv_req = 0;
 	int ret;
 
@@ -138,7 +139,7 @@ static int adc5_gen3_configure(struct adc5_chip *adc,
 		return ret;
 
 	/* Write SID */
-	buf[0] = FIELD_PREP(ADC5_GEN3_SID_MASK, prop->sid);
+	buf[0] = FIELD_PREP(ADC5_GEN4_SID_MASK, prop->sid) & sid_mask;
 
 	/*
 	 * Use channel 0 by default for immediate conversion and to indicate
@@ -638,6 +639,7 @@ static const struct adc5_data adc5_gen3_data_pmic = {
 	.full_scale_code_volt = 0x70e4,
 	.full_scale_code_cur = 0x2ee0,
 	.ratio_max = RATIO_MAX_ADC7,
+	.sid_mask = ADC5_GEN3_SID_MASK,
 	.adc_chans = adc5_gen3_chans_pmic,
 	.info = &adc5_gen3_info,
 	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])
@@ -653,6 +655,7 @@ static const struct adc5_data adc5_gen4_data_pmic = {
 	.full_scale_code_volt = 0x70e4,
 	.full_scale_code_cur = 0x4e20,
 	.ratio_max = 0xffff,
+	.sid_mask = ADC5_GEN4_SID_MASK,
 	.adc_chans = adc5_gen4_chans_pmic,
 	.info = &adc5_gen3_info,
 	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])

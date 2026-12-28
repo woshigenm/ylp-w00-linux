@@ -140,6 +140,8 @@ struct adc5_data {
 	const u32	full_scale_code_cur;
 	/* Maximum ADC code used by the 100k pull-up thermistor scaling. */
 	const u32	ratio_max;
+	/* SID field width in the ADC SID register (Gen3 4-bit, Gen4 7-bit). */
+	const u32	sid_mask;
 	const struct adc5_channels *adc_chans;
 	const struct iio_info *info;
 	unsigned int	*decimation;

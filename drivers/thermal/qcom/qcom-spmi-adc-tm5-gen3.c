@@ -213,6 +213,7 @@ static int adc_tm5_gen3_configure(struct adc_tm5_gen3_channel_props *prop,
 				  int low_temp, int high_temp)
 {
 	struct adc_tm5_gen3_chip *adc_tm5 = prop->chip;
+	u32 sid_mask = adc_tm5->data->sid_mask ?: ADC5_GEN3_SID_MASK;
 	u8 buf[ADC_TM5_GEN3_CONFIG_REGS];
 	u8 conv_req;
 	u16 adc_code;
@@ -228,7 +229,7 @@ static int adc_tm5_gen3_configure(struct adc_tm5_gen3_channel_props *prop,
 		return ret;
 
 	/* Write SID */
-	buf[0] = FIELD_PREP(ADC5_GEN3_SID_MASK, prop->common_props.sid);
+	buf[0] = FIELD_PREP(ADC5_GEN4_SID_MASK, prop->common_props.sid) & sid_mask;
 
 	/* Select TM channel and indicate there is an actual conversion request */
 	buf[1] = ADC5_GEN3_CHAN_CONV_REQ | prop->tm_chan_index;
