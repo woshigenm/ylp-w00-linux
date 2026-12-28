@@ -1237,6 +1237,10 @@ static void _gunyah_vm_put(struct kref *kref)
 	gunyah_vm_reclaim_runtime_shares(ghvm);
 	gunyah_quarantine_paged_image_parcel(ghvm);
 	WARN_ON(gunyah_reclaim_parcels(ghvm, 0, ULONG_MAX));
+	if (ghvm->config_image_cma_file && mtree_empty(&ghvm->mm)) {
+		fput(ghvm->config_image_cma_file);
+		ghvm->config_image_cma_file = NULL;
+	}
 	down_write(&ghvm->bindings_lock);
 	mt_for_each(&ghvm->bindings, b, index, ULONG_MAX) {
 		mtree_erase(&ghvm->bindings, gunyah_gpa_to_gfn(b->guest_phys_addr));

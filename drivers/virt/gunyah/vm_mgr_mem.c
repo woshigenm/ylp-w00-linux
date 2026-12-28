@@ -164,45 +164,96 @@ int gunyah_vm_parcel_to_paged(struct gunyah_vm *ghvm,
 	down_write(&ghvm->bindings_lock);
 	b = mtree_load(&ghvm->bindings, gfn);
 	if (!b) {
-		WARN_ON("No backing binding for the parcel being paged");
+		dev_err_ratelimited(ghvm->parent,
+				    "No backing binding for paged parcel\n");
 		ret = -ENOENT;
 		goto unlock;
 	}
 
 	vm_parcel = b->vm_parcel;
 	if (!vm_parcel) {
-		WARN_ON("No parcel found");
+		dev_err_ratelimited(ghvm->parent,
+				    "No parcel found for paged binding\n");
 		ret = -ENOENT;
 		goto unlock;
 	}
 
+	if (!parcel->n_mem_entries || !parcel->mem_entries) {
+		ret = -EINVAL;
+		goto unlock;
+	}
 	if (parcel->n_acl_entries > 1)
 		tag |= SHARE_TAG;
-	if (parcel->acl_entries[0].perms & GUNYAH_RM_ACL_W)
+	if (parcel->acl_entries &&
+	    (parcel->acl_entries[0].perms & GUNYAH_RM_ACL_W))
 		tag |= WRITE_TAG;
 
 	for (i = 0; i < parcel->n_mem_entries; i++) {
+		phys_addr_t pa;
+		u64 start_gfn, end_gfn;
+
 		entry = &parcel->mem_entries[i];
-		size = entry->size;
-		folio = pfn_folio(PHYS_PFN(le64_to_cpu(entry->phys_addr)));
+		pa = le64_to_cpu(entry->phys_addr);
+		size = le64_to_cpu(entry->size);
+		if (!size || !IS_ALIGNED(size, PAGE_SIZE) ||
+		    !IS_ALIGNED(pa, PAGE_SIZE)) {
+			ret = -EINVAL;
+			goto err_erase;
+		}
+		folio = pfn_folio(PHYS_PFN(pa));
+		if (folio_pfn(folio) != PHYS_PFN(pa)) {
+			ret = -EINVAL;
+			goto err_erase;
+		}
 		while (size > 0) {
-			ret = mtree_insert_range(&ghvm->mm, gfn + off,
-						 gfn + off + folio_nr_pages(folio) - 1,
+			unsigned long fpages = folio_nr_pages(folio);
+			size_t fsize = folio_size(folio);
+
+			if (size < fsize || off > nr || fpages > nr - off ||
+			    check_add_overflow(gfn, (u64)off, &start_gfn) ||
+			    check_add_overflow(start_gfn, fpages - 1, &end_gfn)) {
+				ret = -EINVAL;
+				goto err_erase;
+			}
+			ret = mtree_insert_range(&ghvm->mm, start_gfn, end_gfn,
 						 xa_tag_pointer(folio, tag),
 						 GFP_KERNEL);
 			if (ret) {
-				WARN_ON(ret != -ENOMEM);
-				gunyah_vm_mm_erase_range(ghvm, gfn, off);
-				goto unlock;
+				if (ret != -ENOMEM)
+					dev_err_ratelimited(ghvm->parent,
+							    "Failed to insert paged folio: %d\n",
+							    ret);
+				goto err_erase;
 			}
-			off += folio_nr_pages(folio);
-			size -= folio_size(folio);
+			off += fpages;
+			size -= fsize;
 			folio = folio_next(folio);
 		}
 	}
-	BUG_ON(off != nr);
+	if (off != nr) {
+		ret = -EINVAL;
+		goto err_erase;
+	}
+	if (b->mem_type == VM_MEM_CMA) {
+		ghvm->config_image_paged_cma = true;
+		ghvm->config_image_cma_file = b->cma.file;
+		b->cma.file = NULL;
+	}
 	vm_parcel->start = 0;
+	vm_parcel->pages = 0;
 	b->vm_parcel = NULL;
+	kfree(parcel->acl_entries);
+	parcel->acl_entries = NULL;
+	parcel->n_acl_entries = 0;
+	kfree(parcel->mem_entries);
+	parcel->mem_entries = NULL;
+	parcel->n_mem_entries = 0;
+	parcel->mem_handle = GUNYAH_MEM_HANDLE_INVAL;
+	ret = 0;
+	goto unlock;
+
+err_erase:
+	gunyah_vm_mm_erase_range(ghvm, gfn, off);
 
 unlock:
 	up_write(&ghvm->bindings_lock);
@@ -479,8 +530,10 @@ static int __gunyah_vm_reclaim_folio_locked(struct gunyah_vm *ghvm, void *entry,
 	 */
 	gunyah_mem_pool_notify_released(folio, gunyah_gfn_to_gpa(gfn), share,
 					0);
-	unpin_user_page(folio_page(folio, 0));
-	account_locked_vm(current->mm, 1, false);
+	if (!ghvm->config_image_paged_cma) {
+		unpin_user_page(folio_page(folio, 0));
+		account_locked_vm(ghvm->mm_s, 1, false);
+	}
 	return 0;
 err:
 	gunyah_mem_pool_notify_released(folio, gunyah_gfn_to_gpa(gfn), share,
@@ -597,7 +650,7 @@ static int gunyah_gup_demand_page(struct gunyah_vm *ghvm, struct gunyah_vm_bindi
 
 	offset =  (gunyah_gfn_to_gpa(gfn) - b->guest_phys_addr);
 
-	ret = account_locked_vm(current->mm, 1, true);
+	ret = account_locked_vm(ghvm->mm_s, 1, true);
 	if (ret)
 		return ret;
 
@@ -644,7 +697,7 @@ static int gunyah_gup_demand_page(struct gunyah_vm *ghvm, struct gunyah_vm_bindi
 unpin_page:
 	unpin_user_page(page);
 unlock_page:
-	account_locked_vm(current->mm, 1, false);
+	account_locked_vm(ghvm->mm_s, 1, false);
 	return ret;
 }
 

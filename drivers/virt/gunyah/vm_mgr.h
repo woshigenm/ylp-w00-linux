@@ -157,6 +157,8 @@ struct gunyah_vm {
 	bool is_protected;
 	bool vmid_poisoned;
 	bool config_image_paged_at_rm;
+	bool config_image_paged_cma;
+	struct file *config_image_cma_file;
 	struct mutex runtime_shares_lock;
 	struct list_head runtime_shares;
 	enum gunyah_rm_vm_auth_mechanism auth;
