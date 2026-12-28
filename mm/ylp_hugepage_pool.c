@@ -78,6 +78,7 @@ struct ylp_hp_slot {
 	u8 gstate;
 	u16 vmid;
 	u64 gpa;
+	u32 owners;
 	bool shared;
 	u32 prev;
 	u32 next;
@@ -281,6 +282,7 @@ static void ylp_slot_unlink_hash_locked(u32 idx)
 	slot->gstate = GUNYAH_MEM_POOL_SYSTEM;
 	slot->vmid = 0;
 	slot->gpa = 0;
+	slot->owners = 0;
 	slot->shared = false;
 	ylp_total--;
 }
@@ -419,6 +421,7 @@ static int ylp_hp_set_target_locked(unsigned int target)
 		ylp_slots[idx].gstate = GUNYAH_MEM_POOL_FREE;
 		ylp_slots[idx].vmid = 0;
 		ylp_slots[idx].gpa = 0;
+		ylp_slots[idx].owners = 0;
 		ylp_slots[idx].shared = false;
 		ylp_slots[idx].prev = YLP_SLOT_NIL;
 		ylp_slots[idx].next = YLP_SLOT_NIL;
@@ -505,6 +508,7 @@ struct page *ylp_hp_alloc_frozen_page(gfp_t gfp, unsigned int order,
 		slot->gstate = GUNYAH_MEM_POOL_RESERVED;
 		slot->vmid = 0;
 		slot->gpa = 0;
+		slot->owners = 0;
 		slot->shared = false;
 		ylp_inflight++;
 		found = idx;
@@ -637,6 +641,7 @@ bool ylp_hp_reclaim_frozen_page(struct page *page, unsigned int order)
 	slot->gstate = GUNYAH_MEM_POOL_FREE;
 	slot->vmid = 0;
 	slot->gpa = 0;
+	slot->owners = 0;
 	slot->shared = false;
 	ylp_inflight--;
 	ylp_avail_push_locked(idx);
@@ -669,25 +674,34 @@ static void ylp_hp_folio_owned(struct folio *folio, u64 gpa, u16 vmid,
 
 	/*
 	 * A runtime SHARE parcel may contain several non-contiguous entries
-	 * that touch the same 2MiB folio, so gunyah_mem_pool_notify_parcel()
-	 * can report the same ownership more than once.  Treat an identical
-	 * repeat as idempotent instead of counting a spurious state error.
+	 * that touch the same 2MiB folio, and different parcels or VMs can
+	 * own the same pool folio concurrently.  Count every ownership
+	 * notification and require matching releases before entering
+	 * RETURNING instead of treating only the first owner as valid.
+	 * ERROR_HOLD is sticky and cannot gain new ownership.
 	 */
-	if ((slot->gstate == GUNYAH_MEM_POOL_LENT ||
-	     slot->gstate == GUNYAH_MEM_POOL_SHARED) &&
-	    slot->gpa == gpa && slot->vmid == vmid &&
-	    slot->shared == shared)
+	if (slot->gstate == GUNYAH_MEM_POOL_ERROR_HOLD)
 		goto out;
-
-	if (slot->gstate != GUNYAH_MEM_POOL_RESERVED) {
+	if (slot->gstate != GUNYAH_MEM_POOL_RESERVED &&
+	    slot->gstate != GUNYAH_MEM_POOL_LENT &&
+	    slot->gstate != GUNYAH_MEM_POOL_SHARED &&
+	    slot->gstate != GUNYAH_MEM_POOL_RETURNING) {
 		ylp_stat_bad_state++;
 		goto out;
 	}
 
-	slot->gstate = shared ? GUNYAH_MEM_POOL_SHARED : GUNYAH_MEM_POOL_LENT;
-	slot->gpa = gpa;
-	slot->vmid = vmid;
-	slot->shared = shared;
+	if (!slot->owners) {
+		slot->gpa = gpa;
+		slot->vmid = vmid;
+		slot->shared = shared;
+	} else {
+		slot->shared = slot->shared || shared;
+	}
+	slot->owners++;
+	if (slot->owners > 1)
+		slot->shared = true;
+	slot->gstate = slot->shared ? GUNYAH_MEM_POOL_SHARED :
+				      GUNYAH_MEM_POOL_LENT;
 	ylp_stat_owned++;
 out:
 	spin_unlock_irqrestore(&ylp_lock, flags);
@@ -722,14 +736,21 @@ static void ylp_hp_folio_released(struct folio *folio, u64 gpa, bool shared,
 		}
 		goto out;
 	}
+	if (slot->gstate == GUNYAH_MEM_POOL_ERROR_HOLD)
+		goto out;
+
+	if (slot->owners) {
+		slot->owners--;
+		if (slot->owners)
+			goto out;
+	}
 
 	if (slot->gstate == GUNYAH_MEM_POOL_LENT ||
 	    slot->gstate == GUNYAH_MEM_POOL_SHARED ||
 	    slot->gstate == GUNYAH_MEM_POOL_RESERVED) {
 		slot->gstate = GUNYAH_MEM_POOL_RETURNING;
 		ylp_stat_released++;
-	} else if (slot->gstate != GUNYAH_MEM_POOL_RETURNING &&
-		   slot->gstate != GUNYAH_MEM_POOL_ERROR_HOLD) {
+	} else if (slot->gstate != GUNYAH_MEM_POOL_RETURNING) {
 		ylp_stat_bad_state++;
 	}
 out:
