@@ -52,7 +52,9 @@ patternProperties:
   # Node name is limited in size due to Linux kernel requirements - 19
   # characters in total (see THERMAL_NAME_LENGTH, including terminating NUL
   # byte):
-  "^[a-zA-Z][a-zA-Z0-9\\-]{1,10}-thermal$":
+  # Legacy vendor thermal zone names are kept for existing board userspace
+  # ABI compatibility in addition to the standard 19-character form.
+  "^([a-zA-Z][a-zA-Z0-9\\-]{1,10}-thermal|charger|usb_port|hot_pock|wireless|dcxo_0|system_h|pa_2|rfboard|vbat|socd|pmih010x-(ibat|bcl)-lvl[0-9]|pmh0101-bcl-lvl[0-9])$":
     type: object
     description:
       Each thermal zone node contains information about how frequently it
