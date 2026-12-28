@@ -7,7 +7,9 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": smcinvoke: " fmt
 
 #include <linux/anon_inodes.h>
+#include <linux/capability.h>
 #include <linux/completion.h>
+#include <linux/cred.h>
 #include <linux/dma-buf.h>
 #include <linux/err.h>
 #include <linux/fdtable.h>
@@ -1435,8 +1437,39 @@ static long smci_process_log(unsigned int cmd, unsigned long arg)
 	return 0;
 }
 
+#ifdef CONFIG_YLP_W00_DEBUG
+/*
+ * Debug kernels force SELinux permissive.  Keep the vendor ABI usable for
+ * Android TEE userspace clients (root, AID_SYSTEM, CAP_SYS_ADMIN) without
+ * exposing it to arbitrary app UIDs while SELinux policy is not enforced.
+ * Stable kernels rely on the normal SELinux policy for this device node.
+ */
+static bool smci_access_allowed(void)
+{
+	if (uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
+	    uid_eq(current_euid(), KUIDT_INIT(1000)) ||
+	    in_group_p(KGIDT_INIT(1000)) ||
+	    capable(CAP_SYS_ADMIN))
+		return true;
+
+	pr_warn_ratelimited("%s: denied /dev/smcinvoke open under permissive SELinux (uid=%u)\n",
+			    current->comm,
+			    from_kuid_munged(current_user_ns(),
+					     current_euid()));
+	return false;
+}
+#else
+static inline bool smci_access_allowed(void)
+{
+	return true;
+}
+#endif
+
 static int smci_root_open(struct inode *inode, struct file *filp)
 {
+	if (!smci_access_allowed())
+		return -EACCES;
+
 	pr_debug_ratelimited("%s: open /dev/smcinvoke\n", current->comm);
 	filp->private_data = ROOT_QCOMTEE_OBJECT;
 
@@ -1467,6 +1500,10 @@ static const struct file_operations smci_root_fops = {
 	.compat_ioctl = smci_root_ioctl,
 };
 
+/*
+ * Keep mode 0666 for vendor userspace/SELinux compatibility; debug builds
+ * add the explicit open gate above because SELinux is permissive there.
+ */
 static struct miscdevice smci_miscdev = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = SMCI_DEVICE_NAME,
