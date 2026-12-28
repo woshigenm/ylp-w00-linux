@@ -2823,10 +2823,13 @@
 /*
  * Iris4 video codec: the OEM-signed VPU 4.0 firmware is shipped as
  * /vendor/firmware/vpu40_2v.mbn, which matches firmware_class.path.
+ * Keep the node disabled until the iris driver is built-in or
+ * auto-loaded; an enabled-but-unbound node holds its clock, interconnect
+ * and power-domain suppliers from sync_state.
  */
 &iris {
 	firmware-name = "vpu40_2v.mbn";
-	status = "okay";
+	status = "disabled";
 };
 
 /*
