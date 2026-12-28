@@ -192,6 +192,7 @@ allOf:
       required:
         - vdd-supply
         - vddio-supply
+        - vddio1p2-supply
         - vddaon-supply
         - vdddig-supply
         - vddrfa1p2-supply
