@@ -692,6 +692,9 @@ static void sc8280xp_card_fixup_controls(struct snd_soc_card *card)
 {
 	int ret;
 
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return;
+
 	/*
 	 * YLP-W00 speaker stream: cap MultiMedia3 playback volume at 0 dB
 	 * (8192, Q13) as a static safety net until active ADSP smartpa
@@ -753,7 +756,8 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 		return ret;
 
 	card->driver_name = data->priv->driver_name;
-	card->fixup_controls = sc8280xp_card_fixup_controls;
+	if (of_machine_is_compatible("honor,ylp-w00"))
+		card->fixup_controls = sc8280xp_card_fixup_controls;
 	sc8280xp_add_be_ops(card);
 	return devm_snd_soc_register_card(dev, card);
 }
