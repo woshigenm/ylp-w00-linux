@@ -386,13 +386,16 @@ static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	mutex_lock(&__pmic_glink_lock);
 	pg = __pmic_glink;
-	if (!pg || pg != dev_get_drvdata(&rpdev->dev))
-		goto out_unlock_pg;
+	if (!pg || pg != dev_get_drvdata(&rpdev->dev)) {
+		mutex_unlock(&__pmic_glink_lock);
+		return;
+	}
 
 	mutex_lock(&pg->state_lock);
 	if (pg->ept != rpdev->ept) {
 		mutex_unlock(&pg->state_lock);
-		goto out_unlock_pg;
+		mutex_unlock(&__pmic_glink_lock);
+		return;
 	}
 
 	WRITE_ONCE(pg->ept, NULL);
@@ -401,13 +404,9 @@ static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
 	pmic_glink_state_notify_clients(pg);
 	wait_idle = pg->send_inflight > 0;
 	mutex_unlock(&pg->state_lock);
-	mutex_unlock(&__pmic_glink_lock);
 
 	if (wait_idle)
 		wait_for_completion(&pg->send_idle);
-	return;
-
-out_unlock_pg:
 	mutex_unlock(&__pmic_glink_lock);
 }
 
