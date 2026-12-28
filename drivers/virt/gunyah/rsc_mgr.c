@@ -545,7 +545,7 @@ static int gunyah_rm_msgq_send(struct gunyah_rm *rm, size_t size, bool push)
 	const u64 tx_flags = push ? GUNYAH_HYPERCALL_MSGQ_TX_FLAGS_PUSH : 0;
 	enum gunyah_error gunyah_error;
 	void *data = &rm->send_msg[0];
-	bool ready;
+	bool ready = false;
 
 	lockdep_assert_held(&rm->send_lock);
 

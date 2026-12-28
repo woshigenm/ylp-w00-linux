@@ -161,6 +161,7 @@ enum gunyah_error gunyah_hypercall_msgq_send(u64 capid, size_t size, void *buff,
 {
 	struct arm_smccc_res res;
 
+	*ready = false;
 	arm_smccc_1_1_hvc(GUNYAH_HYPERCALL_MSGQ_SEND, capid, size,
 			  (uintptr_t)buff, tx_flags, 0, &res);
 
