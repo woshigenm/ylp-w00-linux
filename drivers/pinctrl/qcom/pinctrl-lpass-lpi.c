@@ -617,24 +617,24 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "failed to attach power domains\n");
 	}
 
-	if (IS_ENABLED(CONFIG_PM) && dev->driver->pm == &lpi_pinctrl_pm_ops) {
-		bool ylp = of_machine_is_compatible("honor,ylp-w00");
+	if (IS_ENABLED(CONFIG_PM) &&
+	    of_machine_is_compatible("honor,ylp-w00") &&
+	    dev->driver->pm == &lpi_pinctrl_pm_ops) {
 		int i;
 
 		ret = devm_clk_bulk_get_all(dev, &pctrl->clks);
 		if (ret < 0)
 			return ret;
 		pctrl->num_clks = ret;
-		if (ylp && !pctrl->num_clks)
+		if (!pctrl->num_clks)
 			return -EINVAL;
 		pctrl->use_bulk_clks = true;
 		for (i = 0; i < pctrl->num_clks; i++) {
 			struct device *supplier = clk_hw_get_dev(__clk_get_hw(pctrl->clks[i].clk));
 
-			if (ylp && !supplier)
+			if (!supplier)
 				return -EINVAL;
-			if (supplier &&
-			    !device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
+			if (!device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
 				return -EINVAL;
 		}
 	} else {
@@ -732,8 +732,20 @@ static int lpi_pinctrl_suspend(struct device *dev)
 
 	pm_runtime_disable(dev);
 	if (dev->power.runtime_error) {
-		pm_runtime_enable(dev);
-		return -EIO;
+		bool was_suspended = pm_runtime_status_suspended(dev);
+		int err;
+
+		dev_warn(dev, "runtime PM error before system suspend, retaining clocks\n");
+		err = pm_runtime_set_active(dev);
+		if (err) {
+			dev_warn(dev, "failed to clear runtime PM error: %d\n", err);
+		} else if (was_suspended) {
+			err = clk_bulk_prepare_enable(pctrl->num_clks, pctrl->clks);
+			if (err)
+				dev_warn(dev, "failed to enable LPI clocks: %d\n", err);
+		}
+		pctrl->retained = true;
+		return 0;
 	}
 	pctrl->retained = atomic_read(&dev->power.usage_count) > 1;
 	if (!pctrl->retained) {
