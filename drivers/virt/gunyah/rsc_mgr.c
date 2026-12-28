@@ -178,6 +178,7 @@ struct gunyah_rm {
 	struct fwnode_handle *parent_fwnode;
 
 	struct notifier_block pm_nb;
+	bool pm_nb_registered;
 };
 
 /**
@@ -918,8 +919,11 @@ static int gunyah_rm_probe_info_area(struct gunyah_rm *rm)
 	rm->rx_ghrsc.type = GUNYAH_RESOURCE_TYPE_MSGQ_RX;
 	rm->rx_ghrsc.capid = le64_to_cpu(info->rx_msgq_cap);
 	ret = gunyah_rm_alloc_irq(rm, le32_to_cpu(info->rx_msgq_irq));
-	if (ret <= 0)
-		return -EINVAL;
+	if (ret <= 0) {
+		irq_dispose_mapping(rm->tx_ghrsc.irq);
+		rm->tx_ghrsc.irq = 0;
+		return ret ?: -EINVAL;
+	}
 	rm->rx_ghrsc.irq = ret;
 
 	return 0;
@@ -1203,6 +1207,8 @@ static int __init gunyah_rm_init(void)
 		ret = register_pm_notifier(&rm->pm_nb);
 		if (ret)
 			pr_err("Failed to register pm notifier\n");
+		else
+			rm->pm_nb_registered = true;
 	}
 	if (ret)
 		return ret;
@@ -1212,7 +1218,7 @@ static int __init gunyah_rm_init(void)
 					 gunyah_rm_tx, IRQF_ONESHOT,
 					 "gunyah_rm_tx", rm);
 	if (ret)
-		return ret;
+		goto unregister_pm;
 	/* assume RM is ready to receive messages from us */
 	complete(&rm->send_ready);
 
@@ -1260,6 +1266,9 @@ free_rx_irq:
 	free_irq(rm->rx_ghrsc.irq, rm);
 free_tx_irq:
 	free_irq(rm->tx_ghrsc.irq, rm);
+unregister_pm:
+	if (rm->pm_nb_registered)
+		unregister_pm_notifier(&rm->pm_nb);
 	return ret;
 }
 module_init(gunyah_rm_init);
@@ -1280,6 +1289,8 @@ static void __exit gunyah_rm_exit(void)
 	misc_deregister(&rm->miscdev);
 	free_irq(rm->rx_ghrsc.irq, rm);
 	free_irq(rm->tx_ghrsc.irq, rm);
+	if (rm->pm_nb_registered)
+		unregister_pm_notifier(&rm->pm_nb);
 }
 module_exit(gunyah_rm_exit);
 
