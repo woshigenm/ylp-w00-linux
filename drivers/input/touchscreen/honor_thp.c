@@ -1174,7 +1174,21 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 static long thp_dev_compat_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
-	return thp_dev_ioctl(file, cmd, arg);
+	/*
+	 * These commands embed 64-bit user pointers whose layout differs in a
+	 * 32-bit process; they need explicit compat translation.
+	 */
+	switch (cmd) {
+	case THP_IOCTL_CMD_GET_FRAME:
+	case THP_IOCTL_CMD_SPI_SYNC:
+	case THP_IOCTL_CMD_SPI_SYNC_SSL_BL:
+	case THP_IOCTL_CMD_SPI_SYNC_NO_LOCK:
+	case THP_IOCTL_CMD_MULTI_SPI_XFER_SYNC:
+	case THP_IOCTL_CMD_MULTI_SPI_XFER_SYNC_NO_LOCK:
+		return -ENOTTY;
+	default:
+		return thp_dev_ioctl(file, cmd, arg);
+	}
 }
 
 static int thp_dev_open(struct inode *inode, struct file *file)
@@ -1669,7 +1683,14 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 static long thp_wrapper_compat_ioctl(struct file *file, unsigned int cmd,
 				     unsigned long arg)
 {
-	return thp_wrapper_ioctl(file, cmd, arg);
+	/* Structures with embedded user pointers need compat translation. */
+	switch (cmd) {
+	case THP_INPUT_MT_WRAPPER_IOCTL_SET_COORDINATE_V2:
+	case THP_INPUT_MT_WRAPPER_IOCTL_GET_APP_INFO:
+		return -ENOTTY;
+	default:
+		return thp_wrapper_ioctl(file, cmd, arg);
+	}
 }
 
 static int thp_wrapper_open(struct inode *inode, struct file *file)
