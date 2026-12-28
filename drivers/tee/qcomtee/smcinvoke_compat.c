@@ -19,6 +19,7 @@
 #include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/miscdevice.h>
+#include <linux/overflow.h>
 #include <linux/proc_fs.h>
 #include <linux/reboot.h>
 #include <linux/mutex.h>
@@ -576,10 +577,15 @@ static int smci_marshal_in_cb_req(struct smci_cb_txn *txn,
 	size_t slot = sizeof(union smcinvoke_arg);
 	u64 ubuf = accept->buf_addr;
 	u64 ulen = accept->buf_len;
-	u64 off = ALIGN((u64)txn->nargs * slot, 8);
+	u64 slots_len = ALIGN((u64)txn->nargs * slot, 8);
+	u64 off = slots_len;
+	u64 end;
 	u32 ib = 0, ob = 0, io = 0, oo = 0;
 	union smcinvoke_arg tmp;
 	int i;
+
+	if (check_add_overflow(ubuf, ulen, &end) || ulen < slots_len)
+		return -EINVAL;
 
 	for (i = 0; i < txn->nargs; i++) {
 		struct qcomtee_arg *a = &txn->args[i];
@@ -682,10 +688,16 @@ static int smci_marshal_out_cb_req(struct smci_cb_txn *txn,
 {
 	size_t slot = sizeof(union smcinvoke_arg);
 	u64 ubuf = accept->buf_addr;
+	u64 ulen = accept->buf_len;
+	u64 slots_len = ALIGN((u64)txn->nargs * slot, 8);
+	u64 end;
 	int i;
 
 	if (accept->result)
 		return 0;
+
+	if (check_add_overflow(ubuf, ulen, &end) || ulen < slots_len)
+		return -EINVAL;
 
 	for (i = 0; i < txn->nargs; i++) {
 		struct qcomtee_arg *a = &txn->args[i];
