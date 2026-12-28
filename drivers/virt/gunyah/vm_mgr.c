@@ -1401,7 +1401,11 @@ static long gunyah_dev_ioctl_create_vm(struct gunyah_rm *rm, unsigned long arg)
 err_put_fd:
 	put_unused_fd(fd);
 err_destroy_vm:
+	mtree_destroy(&ghvm->mm);
+	mtree_destroy(&ghvm->bindings);
+	xa_destroy(&ghvm->boot_context);
 	gunyah_rm_put(ghvm->rm);
+	mmdrop(ghvm->mm_s);
 	kfree(ghvm);
 	return err;
 }
