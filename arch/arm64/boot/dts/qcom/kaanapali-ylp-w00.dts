@@ -25,8 +25,8 @@
 #include "pmr735d-kaanapali.dtsi"    /* SPMI1: SID-10      */
 
 / {
-	model = "Qualcomm Technologies, Inc. CanoeP v2 SoC";
-	compatible = "qcom,canoep", "qcom,kaanapali", "honor,ylp-w00";
+	model = "Honor MagicPad3 Pro 13.3 (YLP-W00)";
+	compatible = "honor,ylp-w00", "qcom,kaanapali";
 	qcom,msm-id = <0x295 0x20000>;
 	qcom,board-id = <0x00 0x00>;
 	chassis-type = "tablet";
