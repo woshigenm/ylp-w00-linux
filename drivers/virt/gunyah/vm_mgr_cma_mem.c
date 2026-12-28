@@ -391,6 +391,8 @@ static int gunyah_cma_probe(struct platform_device *pdev)
 	struct reserved_mem *rmem;
 
 	mem_count = of_property_count_strings(node, "memory-region-names");
+	if (mem_count < 0)
+		return mem_count;
 	if (!mem_count)
 		return -EINVAL;
 
