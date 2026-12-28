@@ -1794,26 +1794,13 @@ static int rproc_boot_recovery(struct rproc *rproc)
 	ret = request_firmware(&firmware_p, rproc->firmware, dev);
 	if (ret < 0) {
 		dev_err(dev, "request_firmware failed: %d\n", ret);
-		goto reset_power;
+		return ret;
 	}
 
 	/* boot the remote processor up again */
 	ret = rproc_start(rproc, firmware_p);
 
 	release_firmware(firmware_p);
-	if (ret)
-		goto reset_power;
-
-	return 0;
-
-reset_power:
-	/*
-	 * rproc_stop() has already transitioned the remote processor to
-	 * RPROC_OFFLINE.  Drop the boot reference held since the original
-	 * boot so that a later rproc_boot()/sysfs start is not silently
-	 * turned into a no-op by the stale power refcount.
-	 */
-	atomic_set(&rproc->power, 0);
 	return ret;
 }
 
@@ -1942,19 +1929,19 @@ int rproc_boot(struct rproc *rproc)
 	}
 
 	/*
-	 * An offline remoteproc must not hold boot references.  Recover from
-	 * a stale refcount left behind by a failed recovery instead of
-	 * turning this boot request into a silent no-op.
+	 * A failed recovery leaves the rproc offline while existing boot
+	 * references are still held by its users.  Do not discard those
+	 * references: boot the hardware for the new caller as well and keep
+	 * counting them so an older user's later shutdown cannot stop the
+	 * remote processor while another user still needs it.
 	 */
 	if (rproc->state == RPROC_OFFLINE &&
 	    atomic_read(&rproc->power) > 0) {
-		dev_warn(dev, "resetting stale power refcount %d for offline %s\n",
-			 atomic_read(&rproc->power), rproc->name);
-		atomic_set(&rproc->power, 0);
-	}
-
-	/* skip the boot or attach process if rproc is already powered up */
-	if (atomic_inc_return(&rproc->power) > 1) {
+		dev_warn(dev, "booting offline %s with %d stale boot reference(s)\n",
+			 rproc->name, atomic_read(&rproc->power));
+		atomic_inc(&rproc->power);
+	} else if (atomic_inc_return(&rproc->power) > 1) {
+		/* skip the boot or attach process if rproc is already powered up */
 		ret = 0;
 		goto unlock_mutex;
 	}
@@ -1997,6 +1984,17 @@ static int __rproc_shutdown(struct rproc *rproc, bool force)
 	if (ret) {
 		dev_err(dev, "can't lock rproc %s: %d\n", rproc->name, ret);
 		return ret;
+	}
+
+	if (rproc->state == RPROC_OFFLINE && atomic_read(&rproc->power) > 0) {
+		/*
+		 * Failed recovery left boot references behind on an already
+		 * offline rproc.  Let holders drop their references without
+		 * running a stop sequence against an offline device.
+		 */
+		atomic_dec(&rproc->power);
+		ret = 0;
+		goto out;
 	}
 
 	if (rproc->state != RPROC_RUNNING &&
