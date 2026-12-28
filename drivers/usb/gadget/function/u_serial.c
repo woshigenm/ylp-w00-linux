@@ -119,6 +119,7 @@ struct gs_console {
 	spinlock_t		lock;
 	struct usb_request	*req;
 	struct kfifo		buf;
+	void			*buf_mem;
 	size_t			missed;
 };
 
@@ -1190,6 +1191,7 @@ static int gs_console_init(struct gs_port *port)
 		kfree(cons);
 		return err;
 	}
+	cons->buf_mem = buf;
 
 	port->console = cons;
 	register_console(&cons->console);
@@ -1217,7 +1219,7 @@ static void gs_console_exit(struct gs_port *port)
 	spin_unlock_irq(&port->port_lock);
 
 	cancel_work_sync(&cons->work);
-	kvfree(cons->buf.kfifo.data);
+	kvfree(cons->buf_mem);
 	kfree(cons);
 	port->console = NULL;
 }
