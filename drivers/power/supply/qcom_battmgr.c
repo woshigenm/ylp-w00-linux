@@ -824,6 +824,10 @@ struct qcom_battmgr {
 	struct delayed_work notify_retry_work;
 	u32 notify_retry_count;
 	u32 notify_retry_delay_ms;
+	bool enable_work_inited;
+	bool notify_retry_inited;
+	bool ylp_poll_inited;
+	bool thermal_work_inited;
 
 	struct thermal_cooling_device *cooling_dev;
 	u32 *thermal_levels;
@@ -851,6 +855,9 @@ struct qcom_battmgr {
 	spinlock_t oem_lock;
 	struct completion oem_ack;
 	struct delayed_work oem_announce;
+	bool oem_announce_inited;
+	bool oem_dc_work_inited;
+	bool oem_batt_work_inited;
 	bool oem_enabled;
 	bool oem_up;
 	bool oem_faulted;
@@ -940,6 +947,7 @@ struct qcom_battmgr {
 	struct device *wls_monitor_dev;
 	struct work_struct wls_acc_work;
 	struct delayed_work wls_config_work;
+	bool wls_works_inited;
 	bool wls_config_started;
 	bool wls_cfg_acked[37];
 	u32 wls_cfg_retry_count;
@@ -4409,6 +4417,7 @@ static int qcom_battmgr_wls_probe(struct qcom_battmgr *battmgr)
 	INIT_WORK(&battmgr->wls_acc_work, qcom_battmgr_wls_acc_work);
 	INIT_DELAYED_WORK(&battmgr->wls_config_work,
 			  qcom_battmgr_wls_config_work);
+	battmgr->wls_works_inited = true;
 
 	battmgr->wls_hw_power_class = class_create("hw_power");
 	if (IS_ERR(battmgr->wls_hw_power_class)) {
@@ -4948,7 +4957,7 @@ reschedule:
 				 msecs_to_jiffies(delay));
 }
 
-static void qcom_battmgr_oem_stop(void *data)
+static void qcom_battmgr_teardown(void *data)
 {
 	struct qcom_battmgr *battmgr = data;
 	unsigned long flags;
@@ -4956,13 +4965,35 @@ static void qcom_battmgr_oem_stop(void *data)
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
 	battmgr->oem_enabled = false;
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
-	cancel_delayed_work_sync(&battmgr->oem_announce);
-	if (battmgr->oem_dc_auto_enabled)
+
+	/*
+	 * Stop callbacks first so no work can be requeued after cancellation.
+	 * pmic_glink_client_unregister() serializes with the callback under
+	 * client_lock, so the work cancellation below is final.
+	 */
+	if (battmgr->client)
+		pmic_glink_client_unregister(battmgr->client);
+	if (battmgr->oem_client)
+		pmic_glink_client_unregister(battmgr->oem_client);
+
+	if (battmgr->enable_work_inited)
+		cancel_work_sync(&battmgr->enable_work);
+	if (battmgr->notify_retry_inited)
+		cancel_delayed_work_sync(&battmgr->notify_retry_work);
+	if (battmgr->ylp_poll_inited)
+		cancel_delayed_work_sync(&battmgr->ylp_poll_work);
+	if (battmgr->thermal_work_inited)
+		cancel_delayed_work_sync(&battmgr->thermal_work);
+	if (battmgr->oem_announce_inited)
+		cancel_delayed_work_sync(&battmgr->oem_announce);
+	if (battmgr->oem_dc_work_inited)
 		cancel_delayed_work_sync(&battmgr->oem_dc_work);
-	if (battmgr->oem_batt_sync_enabled)
+	if (battmgr->oem_batt_work_inited)
 		cancel_delayed_work_sync(&battmgr->oem_batt_work);
-	cancel_delayed_work_sync(&battmgr->wls_config_work);
-	cancel_work_sync(&battmgr->wls_acc_work);
+	if (battmgr->wls_works_inited) {
+		cancel_delayed_work_sync(&battmgr->wls_config_work);
+		cancel_work_sync(&battmgr->wls_acc_work);
+	}
 	qcom_battmgr_wls_cleanup(battmgr);
 }
 
@@ -5688,6 +5719,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 				   qcom_battmgr_enable_worker);
 	if (ret)
 		return ret;
+	battmgr->enable_work_inited = true;
 
 	if (ylp_notify_retry) {
 		ret = devm_delayed_work_autocancel(dev,
@@ -5695,6 +5727,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 						   qcom_battmgr_notify_retry_work);
 		if (ret)
 			return ret;
+		battmgr->notify_retry_inited = true;
 	}
 
 	if (of_machine_is_compatible("honor,ylp-w00")) {
@@ -5702,12 +5735,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 						   qcom_battmgr_ylp_poll_work);
 		if (ret)
 			return ret;
+		battmgr->ylp_poll_inited = true;
 		if (ylp_thermal_guard) {
 			ret = devm_delayed_work_autocancel(dev,
 							   &battmgr->thermal_work,
 							   qcom_battmgr_thermal_work);
 			if (ret)
 				return ret;
+			battmgr->thermal_work_inited = true;
 			battmgr->ylp_guard_enabled = true;
 		}
 	}
@@ -5719,15 +5754,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (IS_ERR(battmgr->client))
 		return PTR_ERR(battmgr->client);
 
-	pmic_glink_client_register(battmgr->client);
 	dev_set_drvdata(dev, battmgr);
-	if (of_machine_is_compatible("honor,ylp-w00"))
-		mod_delayed_work(system_freezable_wq, &battmgr->ylp_poll_work,
-				 msecs_to_jiffies(YLP_POLL_MS));
 
 	if (of_machine_is_compatible("honor,ylp-w00") && ylp_soccp_observe) {
 		INIT_DELAYED_WORK(&battmgr->oem_announce,
 				  qcom_battmgr_oem_announce);
+		battmgr->oem_announce_inited = true;
 		battmgr->oem_sync_enabled = ylp_soccp_charge_sync;
 		battmgr->oem_dc_sync_enabled = ylp_soccp_dc_sync;
 		battmgr->oem_dc_auto_enabled = ylp_soccp_dc_auto;
@@ -5740,6 +5772,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 							   qcom_battmgr_oem_dc_work);
 			if (ret)
 				return ret;
+			battmgr->oem_dc_work_inited = true;
 		}
 		battmgr->oem_client = devm_pmic_glink_client_alloc(dev,
 						YLP_OEM_OWNER,
@@ -5759,24 +5792,34 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 							   qcom_battmgr_oem_batt_work);
 				if (ret)
 					return ret;
+				battmgr->oem_batt_work_inited = true;
 			}
 			ret = devm_device_add_group(dev,
 						    &qcom_battmgr_oem_group);
 			if (ret)
 				dev_warn(dev, "failed to add SoCCP attributes: %d\n",
 					 ret);
-			ret = devm_add_action_or_reset(dev,
-						       qcom_battmgr_oem_stop,
-						       battmgr);
-			if (ret)
-				return ret;
-			pmic_glink_client_register(battmgr->oem_client);
-			if (ylp_soccp_dc_auto)
-				mod_delayed_work(system_freezable_wq,
-						 &battmgr->oem_dc_work,
-						 msecs_to_jiffies(YLP_DC_AUTO_POLL_MS));
 		}
 	}
+
+	/*
+	 * Registered last so this action is released before any of the clients,
+	 * work items, sysfs groups or power supplies above.
+	 */
+	ret = devm_add_action_or_reset(dev, qcom_battmgr_teardown, battmgr);
+	if (ret)
+		return ret;
+
+	pmic_glink_client_register(battmgr->client);
+	if (battmgr->oem_client)
+		pmic_glink_client_register(battmgr->oem_client);
+	if (battmgr->ylp_poll_inited)
+		mod_delayed_work(system_freezable_wq, &battmgr->ylp_poll_work,
+				 msecs_to_jiffies(YLP_POLL_MS));
+	if (battmgr->oem_client && battmgr->oem_dc_work_inited)
+		mod_delayed_work(system_freezable_wq,
+				 &battmgr->oem_dc_work,
+				 msecs_to_jiffies(YLP_DC_AUTO_POLL_MS));
 
 	return 0;
 }

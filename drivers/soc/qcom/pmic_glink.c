@@ -68,17 +68,12 @@ struct pmic_glink_client {
 	void (*cb)(const void *data, size_t len, void *priv);
 	void (*pdr_notify)(void *priv, int state);
 	void *priv;
+	bool registered;
 };
 
 static void _devm_pmic_glink_release_client(struct device *dev, void *res)
 {
-	struct pmic_glink_client *client = (struct pmic_glink_client *)res;
-	struct pmic_glink *pg = client->pg;
-	unsigned long flags;
-
-	spin_lock_irqsave(&pg->client_lock, flags);
-	list_del(&client->node);
-	spin_unlock_irqrestore(&pg->client_lock, flags);
+	pmic_glink_client_unregister(res);
 }
 
 struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
@@ -114,13 +109,36 @@ void pmic_glink_client_register(struct pmic_glink_client *client)
 
 	guard(mutex)(&pg->state_lock);
 	spin_lock_irqsave(&pg->client_lock, flags);
+	if (client->registered) {
+		spin_unlock_irqrestore(&pg->client_lock, flags);
+		return;
+	}
 
 	list_add(&client->node, &pg->clients);
+	client->registered = true;
 	client->pdr_notify(client->priv, pg->client_state);
 
 	spin_unlock_irqrestore(&pg->client_lock, flags);
 }
 EXPORT_SYMBOL_GPL(pmic_glink_client_register);
+
+void pmic_glink_client_unregister(struct pmic_glink_client *client)
+{
+	struct pmic_glink *pg;
+	unsigned long flags;
+
+	if (!client || !client->pg)
+		return;
+	pg = client->pg;
+
+	spin_lock_irqsave(&pg->client_lock, flags);
+	if (client->registered) {
+		list_del_init(&client->node);
+		client->registered = false;
+	}
+	spin_unlock_irqrestore(&pg->client_lock, flags);
+}
+EXPORT_SYMBOL_GPL(pmic_glink_client_unregister);
 
 int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
 {
