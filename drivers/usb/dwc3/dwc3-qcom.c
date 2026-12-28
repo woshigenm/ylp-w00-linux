@@ -792,7 +792,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		ret = dwc3_qcom_add_hold(dev, qcom);
 		if (ret) {
 			dev_err_probe(dev, ret, "failed to keep USB powered during s2idle\n");
-			goto remove_core;
+			goto interconnect_exit;
 		}
 	}
 
@@ -800,6 +800,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	return 0;
 
+interconnect_exit:
+	dwc3_qcom_interconnect_exit(qcom);
 remove_core:
 	dwc3_core_remove(&qcom->dwc);
 clk_disable:
