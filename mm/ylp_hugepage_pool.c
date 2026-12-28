@@ -1234,7 +1234,7 @@ static int __init ylp_hp_init(void)
 		ylp_slots = NULL;
 		ylp_hash = NULL;
 		pr_err("failed to allocate slot/hash tables\n");
-		return 0;
+		return -ENOMEM;
 	}
 	for (int i = max_slots - 1; i >= 0; i--) {
 		ylp_slots[i].node = NUMA_NO_NODE;
