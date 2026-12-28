@@ -149,12 +149,14 @@ static int pmic_glink_get_ept(struct pmic_glink *pg, u32 session,
 			      bool check_session, struct rpmsg_endpoint **ept)
 {
 	guard(mutex)(&pg->state_lock);
-	if (!pg->ept)
+	if (check_session) {
+		if (!pg->ept ||
+		    pg->client_state != SERVREG_SERVICE_STATE_UP ||
+		    pg->session != session)
+			return -ENOTCONN;
+	} else if (!pg->ept) {
 		return -ECONNRESET;
-	if (check_session &&
-	    (pg->client_state != SERVREG_SERVICE_STATE_UP ||
-	     pg->session != session))
-		return -ENOTCONN;
+	}
 
 	*ept = pg->ept;
 	if (pg->send_inflight == 0)
