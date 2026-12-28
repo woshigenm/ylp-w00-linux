@@ -558,15 +558,19 @@ int gunyah_vm_reclaim_folio(struct gunyah_vm *ghvm, u64 gfn, struct folio *folio
 int gunyah_vm_reclaim_range(struct gunyah_vm *ghvm, u64 gfn, u64 nr)
 {
 	unsigned long next = gfn, g;
+	u64 max_gfn;
 	struct folio *folio;
 	int ret, ret2 = 0;
 	void *entry;
 	bool sync;
 
-	mt_for_each(&ghvm->mm, entry, next, gfn + nr) {
+	if (check_add_overflow(gfn, nr, &max_gfn))
+		return -EOVERFLOW;
+
+	mt_for_each(&ghvm->mm, entry, next, max_gfn) {
 		folio = xa_untag_pointer(entry);
 		g = next;
-		sync = !mt_find_after(&ghvm->mm, &g, gfn + nr);
+		sync = !mt_find_after(&ghvm->mm, &g, max_gfn);
 
 		g = next - folio_nr_pages(folio);
 		folio_get(folio);

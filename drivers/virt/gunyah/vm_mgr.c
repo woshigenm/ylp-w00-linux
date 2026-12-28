@@ -1111,18 +1111,23 @@ static long gunyah_vm_ioctl(struct file *filp, unsigned int cmd,
 	}
 	case GH_VM_RECLAIM_REGION: {
 		struct gunyah_address_range range;
+		u64 end, pages;
 
 		/* only allow owner task to remove memory */
 		if (ghvm->mm_s != current->mm)
 			return -EPERM;
 		if (copy_from_user(&range, argp, sizeof(range)))
 			return -EFAULT;
-		if (!PAGE_ALIGNED(range.size) || !PAGE_ALIGNED(range.guest_phys_addr))
+		if (!range.size || !PAGE_ALIGNED(range.size) ||
+		    !PAGE_ALIGNED(range.guest_phys_addr))
 			return -EINVAL;
+		if (check_add_overflow(range.guest_phys_addr, range.size, &end))
+			return -EOVERFLOW;
+		pages = gunyah_gpa_to_gfn(range.size);
 
 		r = gunyah_vm_reclaim_range(ghvm,
 					    gunyah_gpa_to_gfn(range.guest_phys_addr),
-					    gunyah_gpa_to_gfn(range.size) - 1);
+					    pages - 1);
 		break;
 	}
 	case GH_VM_ANDROID_MAP_CMA_MEM: {
