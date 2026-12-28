@@ -1100,6 +1100,16 @@ static long smci_process_invoke_req(struct qcomtee_object *target,
 	if (u_req.argsize != sizeof(union smcinvoke_arg))
 		return -EINVAL;
 
+	/*
+	 * Match qcomtee_object_do_invoke() validation: transport uses the
+	 * upper 16 op bits and RELEASE/RETAIN are reserved for the kernel.
+	 */
+	if (u_req.op & ~QCOMTEE_MSG_OBJECT_OP_MASK)
+		return -EINVAL;
+	if (u_req.op == QCOMTEE_MSG_OBJECT_OP_RELEASE ||
+	    u_req.op == QCOMTEE_MSG_OBJECT_OP_RETAIN)
+		return -EINVAL;
+
 	pr_debug_ratelimited("%s: invoke %s op=%u counts=0x%x argsize=%u\n",
 			     current->comm,
 			     target == ROOT_QCOMTEE_OBJECT ? "root" :
