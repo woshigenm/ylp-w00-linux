@@ -9,6 +9,7 @@
 #include <linux/file.h>
 #include <linux/miscdevice.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/version.h>
 
@@ -152,7 +153,10 @@ int gunyah_cma_reclaim_parcel(struct gunyah_vm *ghvm, struct gunyah_vm_parcel *v
 	vm_parcel->start = 0;
 	vm_parcel->pages = 0;
 	b->vm_parcel = NULL;
-	fput(b->cma.file);
+	if (b->cma.file) {
+		fput(b->cma.file);
+		b->cma.file = NULL;
+	}
 	return ret;
 }
 
@@ -160,12 +164,21 @@ int gunyah_cma_share_parcel(struct gunyah_vm *ghvm, struct gunyah_vm_parcel *vm_
 				struct gunyah_vm_binding *b, u64 *gfn, u64 *nr)
 {
 	struct gunyah_rm_mem_parcel *parcel = &vm_parcel->parcel;
-	unsigned long offset;
+	u64 offset, gpa, length, file_offset, page_index;
 	struct gunyah_cma *cma;
 	struct file *file;
 	int ret;
 
-	if ((*nr << PAGE_SHIFT) > b->size)
+	if (!*nr || !IS_ALIGNED(b->cma.offset, PAGE_SIZE))
+		return -EINVAL;
+	if (check_mul_overflow((u64)*nr, (u64)PAGE_SIZE, &length))
+		return -EINVAL;
+
+	gpa = gunyah_gfn_to_gpa(*gfn);
+	if (gpa < b->guest_phys_addr)
+		return -EINVAL;
+	offset = gpa - b->guest_phys_addr;
+	if (offset >= b->size || length > b->size - offset)
 		return -EINVAL;
 
 	file = fget(b->cma.fd);
@@ -178,20 +191,29 @@ int gunyah_cma_share_parcel(struct gunyah_vm *ghvm, struct gunyah_vm_parcel *vm_
 	}
 
 	cma = file->private_data;
-	b->cma.file = file;
+	if (!cma->page || !cma->mapped_size ||
+	    check_add_overflow(b->cma.offset, offset, &file_offset) ||
+	    file_offset > cma->mapped_size ||
+	    length > cma->mapped_size - file_offset) {
+		fput(file);
+		return -EINVAL;
+	}
+	page_index = file_offset >> PAGE_SHIFT;
 
+	b->cma.file = file;
 	parcel->n_mem_entries = 1;
 	parcel->mem_entries = kcalloc(parcel->n_mem_entries, sizeof(parcel->mem_entries[0]),
 					GFP_KERNEL_ACCOUNT);
 	if (!parcel->mem_entries) {
+		b->cma.file = NULL;
 		fput(file);
 		return -ENOMEM;
 	}
 
-	offset = gunyah_gfn_to_gpa(*gfn) - b->guest_phys_addr;
-	parcel->mem_entries[0].size = cpu_to_le64(*nr << PAGE_SHIFT);
+	parcel->mem_type = GUNYAH_RM_MEM_TYPE_NORMAL;
+	parcel->mem_entries[0].size = cpu_to_le64(length);
 	parcel->mem_entries[0].phys_addr =
-		cpu_to_le64(page_to_phys(cma->page + b->cma.offset + offset));
+		cpu_to_le64(page_to_phys(cma->page + page_index));
 
 	ret = gunyah_rm_mem_share(ghvm->rm, parcel);
 	if (ret)
@@ -206,6 +228,7 @@ free_mem_entries:
 	kfree(parcel->mem_entries);
 	parcel->mem_entries = NULL;
 	parcel->n_mem_entries = 0;
+	b->cma.file = NULL;
 	fput(file);
 	return ret;
 }
@@ -216,21 +239,38 @@ int gunyah_vm_binding_cma_alloc(struct gunyah_vm *ghvm,
 	struct gunyah_vm_binding *binding;
 	struct file *file;
 	loff_t max_size;
+	u64 end;
 	int ret = 0;
 
 	if (!cma_map->size || !PAGE_ALIGNED(cma_map->size) ||
-		!PAGE_ALIGNED(cma_map->guest_addr))
+		!PAGE_ALIGNED(cma_map->guest_addr) ||
+		!PAGE_ALIGNED(cma_map->offset))
 		return -EINVAL;
 
-	if (overflows_type(cma_map->guest_addr + cma_map->size, u64))
+	if (cma_map->flags & ~(GUNYAH_MEM_ALLOW_RWX |
+			       GUNYAH_MEM_FORCE_LEND |
+			       GUNYAH_MEM_FORCE_SHARE))
+		return -EINVAL;
+
+	if (check_add_overflow(cma_map->guest_addr, cma_map->size,
+			       &end))
 		return -EOVERFLOW;
 
 	file = fget(cma_map->guest_mem_fd);
 	if (!file)
 		return -EBADF;
+	if (file->f_op != &gunyah_cma_fops) {
+		fput(file);
+		return -EINVAL;
+	}
 
 	max_size = i_size_read(file_inode(file));
-	if (cma_map->offset + cma_map->size > max_size) {
+	if (max_size < 0) {
+		fput(file);
+		return -EINVAL;
+	}
+	if (cma_map->offset > (u64)max_size ||
+	    cma_map->size > (u64)max_size - cma_map->offset) {
 		fput(file);
 		return -EOVERFLOW;
 	}
@@ -257,7 +297,7 @@ int gunyah_vm_binding_cma_alloc(struct gunyah_vm *ghvm,
 	down_write(&ghvm->bindings_lock);
 	ret = mtree_insert_range(&ghvm->bindings,
 				 gunyah_gpa_to_gfn(binding->guest_phys_addr),
-				 gunyah_gpa_to_gfn(binding->guest_phys_addr + cma_map->size - 1),
+				 gunyah_gpa_to_gfn(end - 1),
 				 binding, GFP_KERNEL);
 
 	if (ret != 0)
