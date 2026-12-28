@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/leds/backlight/honor,hw_rt4539.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Honor RT4539 LCD backlight controller
+
+maintainers:
+  - Woshigenm <208316922@qq.com>
+
+description:
+  The RT4539 is an I2C LCD backlight controller used on the YLP-W00 tablet.
+  Two instances may be present and share a single enable line.
+
+properties:
+  compatible:
+    enum:
+      - honor,hw_rt4539
+      - honor,hw_rt4539_2
+
+  reg:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+    description: Backlight controller enable GPIO.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        backlight@3c {
+            compatible = "honor,hw_rt4539";
+            reg = <0x3c>;
+            enable-gpios = <&tlmm 97 GPIO_ACTIVE_HIGH>;
+        };
+    };
+...

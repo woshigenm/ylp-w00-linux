@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/honor,dev_detect.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Honor device detection marker
+
+maintainers:
+  - Woshigenm <208316922@qq.com>
+
+description:
+  Marker node describing the Honor device detection interface.
+
+properties:
+  compatible:
+    const: honor,dev_detect
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    dev_detect {
+        compatible = "honor,dev_detect";
+    };
+...

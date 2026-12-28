@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/honor,ylp-w00-sd360tr.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Honor YLP-W00 SD360TR radio power sequencer
+
+maintainers:
+  - Woshigenm <208316922@qq.com>
+
+description:
+  The SD360TR I2C device controls the shared WCN7861 supplies and the
+  independent Bluetooth/WLAN power votes on the YLP-W00 tablet.
+
+properties:
+  compatible:
+    const: honor,ylp-w00-sd360tr
+
+  reg:
+    maxItems: 1
+
+  honor,dual-radio:
+    type: boolean
+    description: The sequencer controls both Bluetooth and WLAN targets.
+
+  bt-enable-gpios:
+    maxItems: 1
+    description: Bluetooth enable GPIO.
+
+  pinctrl-names:
+    items:
+      - const: default
+      - const: wlan-on
+      - const: wlan-off
+
+  pinctrl-0: true
+  pinctrl-1: true
+  pinctrl-2: true
+
+  vdd18-aon-supply:
+    description: 1.8 V always-on supply.
+
+  vdd12-io-supply:
+    description: 1.2 V I/O supply.
+
+  vdd-cx-supply:
+    description: CX supply.
+
+  vdd-dig-supply:
+    description: Digital supply.
+
+  vdd-rfa1p25-supply:
+    description: 1.25 V RF supply.
+
+  vdd-rfa1p8-supply:
+    description: 1.8 V RF supply.
+
+required:
+  - compatible
+  - reg
+  - vdd18-aon-supply
+  - vdd12-io-supply
+  - vdd-cx-supply
+  - vdd-dig-supply
+  - vdd-rfa1p25-supply
+  - vdd-rfa1p8-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        power-sequencer@75 {
+            compatible = "honor,ylp-w00-sd360tr";
+            reg = <0x75>;
+            honor,dual-radio;
+            bt-enable-gpios = <&pmh0104_j_e1_gpios 5 GPIO_ACTIVE_HIGH>;
+            vdd18-aon-supply = <&vreg_l2g_1p8>;
+            vdd12-io-supply = <&vreg_l3g_1p2>;
+            vdd-cx-supply = <&vreg_s1j_0p8>;
+            vdd-dig-supply = <&vreg_s2j_0p8>;
+            vdd-rfa1p25-supply = <&vreg_s7f_1p2>;
+            vdd-rfa1p8-supply = <&vreg_s8f_1p8>;
+        };
+    };
+...

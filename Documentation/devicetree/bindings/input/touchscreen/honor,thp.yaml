@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/touchscreen/honor,thp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Honor THP SPI touchscreen controller
+
+maintainers:
+  - Woshigenm <208316922@qq.com>
+
+description:
+  Honor THP touch and active-pen controller connected over SPI.
+
+allOf:
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: honor,thp
+
+  reg:
+    maxItems: 1
+
+  pinctrl-names:
+    items:
+      - const: default
+      - const: idle
+
+  pinctrl-0: true
+  pinctrl-1: true
+
+  reset-gpios:
+    maxItems: 1
+    description: Active-high touch controller reset GPIO.
+
+  irq-gpios:
+    maxItems: 1
+    description: Active-low touch controller interrupt GPIO.
+
+  project-id:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: Touch controller project identifier.
+
+  abs-max-x:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum X coordinate reported by the touch panel.
+
+  abs-max-y:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum Y coordinate reported by the touch panel.
+
+  support_dynamic_resolution:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Enable dynamic resolution scaling.
+
+  res_scale:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Finger resolution scale factor.
+
+  res_scale_pen:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Pen resolution scale factor.
+
+  pen_supported:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Whether active pen input is supported.
+
+  pen_mt_enable_flag:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Whether multi-touch pen reports are enabled.
+
+  support_pen_wakeup_gesture:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Whether pen wakeup gestures are supported.
+
+  thp_pen_input_dev:
+    type: object
+    $ref: /schemas/input/touchscreen/honor,thp_pen_input.yaml#
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+  - irq-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    spi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        touchscreen@0 {
+            compatible = "honor,thp";
+            reg = <0>;
+            spi-max-frequency = <20000000>;
+            reset-gpios = <&tlmm 13 GPIO_ACTIVE_HIGH>;
+            irq-gpios = <&tlmm 158 GPIO_ACTIVE_LOW>;
+            project-id = "T174BJ320";
+
+            thp_pen_input_dev {
+                compatible = "honor,thp_pen_input";
+                max_x = <2136>;
+                max_y = <3200>;
+                max_pressure = <4096>;
+            };
+        };
+    };
+...

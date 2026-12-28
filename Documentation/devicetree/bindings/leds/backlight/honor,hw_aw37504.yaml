@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/leds/backlight/honor,hw_aw37504.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Honor AW37504 display bias initializer
+
+maintainers:
+  - Woshigenm <208316922@qq.com>
+
+description:
+  The AW37504 is an I2C display bias regulator used by the YLP-W00 panel.
+  The driver initializes the bias outputs during probe.
+
+properties:
+  compatible:
+    const: honor,hw_aw37504
+
+  reg:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        bias@3e {
+            compatible = "honor,hw_aw37504";
+            reg = <0x3e>;
+        };
+    };
+...

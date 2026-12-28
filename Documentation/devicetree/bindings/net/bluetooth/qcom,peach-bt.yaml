@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/bluetooth/qcom,peach-bt.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm Peach Bluetooth power compatibility device
+
+maintainers:
+  - Woshigenm <208316922@qq.com>
+
+description:
+  Platform device implementing the vendor btpower power/reset/clock and
+  regulator sequencing for the Peach Bluetooth/WLAN combo.
+
+properties:
+  compatible:
+    const: qcom,peach-bt
+
+  honor,bt-chipset:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: Chipset identifier exposed to the vendor Bluetooth HAL.
+
+  pinctrl-names:
+    items:
+      - const: default
+
+  pinctrl-0: true
+
+  bt-reset-gpios:
+    maxItems: 1
+    description: Bluetooth reset GPIO.
+
+  wl-reset-gpios:
+    maxItems: 1
+    description: WLAN reset GPIO.
+
+  bt-sw-ctrl-gpios:
+    maxItems: 1
+    description: Bluetooth switch control GPIO.
+
+  bt-fmd-clk-gpios:
+    maxItems: 1
+    description: Optional FMD clock GPIO.
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    items:
+      - const: rf_clk1
+
+  bt-vdd-aon-supply:
+    description: Bluetooth always-on supply.
+
+  bt-vdd-wlan-aon-supply:
+    description: WLAN always-on supply.
+
+  bt-vdd18-aon-supply:
+    description: 1.8 V always-on supply.
+
+  bt-vdd12-io-supply:
+    description: 1.2 V I/O supply.
+
+  bt-vdd-rfa1p25-supply:
+    description: 1.25 V RF supply.
+
+  bt-vdd-rfa1p8-supply:
+    description: 1.8 V RF supply.
+
+  bt-pa-boostbypass-supply:
+    description: Optional PA boostbypass supply.
+
+required:
+  - compatible
+  - bt-reset-gpios
+  - wl-reset-gpios
+  - bt-sw-ctrl-gpios
+  - bt-vdd-aon-supply
+  - bt-vdd-wlan-aon-supply
+  - bt-vdd18-aon-supply
+  - bt-vdd12-io-supply
+  - bt-vdd-rfa1p25-supply
+  - bt-vdd-rfa1p8-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    btpower {
+        compatible = "qcom,peach-bt";
+        honor,bt-chipset = "peach";
+        bt-reset-gpios = <&pmh0104_j_e1_gpios 5 GPIO_ACTIVE_HIGH>;
+        wl-reset-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
+        bt-sw-ctrl-gpios = <&tlmm 18 GPIO_ACTIVE_HIGH>;
+        bt-vdd-aon-supply = <&vreg_s2j_0p8>;
+        bt-vdd-wlan-aon-supply = <&vreg_s1j_0p8>;
+        bt-vdd18-aon-supply = <&vreg_l2g_1p8>;
+        bt-vdd12-io-supply = <&vreg_l3g_1p2>;
+        bt-vdd-rfa1p25-supply = <&vreg_s7f_1p2>;
+        bt-vdd-rfa1p8-supply = <&vreg_s8f_1p8>;
+    };
+...

@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/gpu/qcom,gen8-gmu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm Gen8 Graphics Management Unit
+
+maintainers:
+  - Woshigenm <208316922@qq.com>
+
+description:
+  Gen8 GMU attached to the vendor KGSL Adreno GPU.
+
+properties:
+  compatible:
+    const: qcom,gen8-gmu
+
+  reg:
+    maxItems: 2
+
+  reg-names:
+    items:
+      - const: gmu
+      - const: gmu_ao_blk_dec0
+
+  interrupts:
+    maxItems: 2
+
+  interrupt-names:
+    items:
+      - const: hfi
+      - const: gmu
+
+  clocks:
+    maxItems: 5
+
+  clock-names:
+    items:
+      - const: gmu_clk
+      - const: cxo_clk
+      - const: memnoc_clk
+      - const: ahb_clk
+      - const: hub_clk
+
+  power-domains:
+    maxItems: 3
+
+  power-domain-names:
+    items:
+      - const: cx
+      - const: gmu_cx
+      - const: gx
+
+  iommus:
+    maxItems: 1
+
+  qcom,iommu-dma:
+    $ref: /schemas/types.yaml#/definitions/string
+
+  qcom,qmp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Reference to the AOSS side-channel message RAM.
+
+  qcom,gmu-perf-ddr-bw:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: GMU performance DDR bandwidth vote.
+
+  qcom,gmu-freq-table:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: GMU frequency and level table.
+
+  hub_opp_table:
+    type: object
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - power-domains
+  - power-domain-names
+
+additionalProperties: false
+
+examples:
+  - |
+    gmu@3d37000 {
+        compatible = "qcom,gen8-gmu";
+        reg = <0x3d37000 0x68000>, <0x3d40000 0x10000>;
+        reg-names = "gmu", "gmu_ao_blk_dec0";
+        interrupts = <0 304 4>, <0 305 4>;
+        interrupt-names = "hfi", "gmu";
+        clocks = <&gpucc 0>, <&gpucc 1>, <&gcc 2>, <&gpucc 3>,
+                 <&gpucc 4>;
+        clock-names = "gmu_clk", "cxo_clk", "memnoc_clk", "ahb_clk",
+                      "hub_clk";
+        power-domains = <&gpucc 0>, <&gpucc 0>, <&gxclkctl 0>;
+        power-domain-names = "cx", "gmu_cx", "gx";
+        qcom,qmp = <&aoss_qmp>;
+    };
+...

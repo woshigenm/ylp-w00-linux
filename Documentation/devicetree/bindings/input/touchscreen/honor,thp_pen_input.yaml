@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/touchscreen/honor,thp_pen_input.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Honor THP active-pen input child device
+
+maintainers:
+  - Woshigenm <208316922@qq.com>
+
+description:
+  Sub-node of the Honor THP touchscreen describing the active-pen input
+  device limits.
+
+properties:
+  compatible:
+    const: honor,thp_pen_input
+
+  max_x:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum pen X coordinate.
+
+  max_y:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum pen Y coordinate.
+
+  max_pressure:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum pen pressure value.
+
+  max_tilt_x:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum pen X tilt.
+
+  max_tilt_y:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum pen Y tilt.
+
+required:
+  - compatible
+  - max_x
+  - max_y
+  - max_pressure
+
+additionalProperties: false
+
+examples:
+  - |
+    thp_pen_input_dev {
+        compatible = "honor,thp_pen_input";
+        max_x = <2136>;
+        max_y = <3200>;
+        max_pressure = <4096>;
+    };
+...
