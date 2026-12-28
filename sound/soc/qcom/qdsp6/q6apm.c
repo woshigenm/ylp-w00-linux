@@ -828,34 +828,42 @@ static void q6apm_set_vol_ctrl_active(struct audioreach_graph_info *info,
 int q6apm_graph_start(struct q6apm_graph *graph)
 {
 	struct audioreach_graph *ar_graph = graph->ar_graph;
-	int ret;
+	int ret = 0;
 
+	mutex_lock(&ar_graph->apm->vol_lock);
 	if (ar_graph->start_count == 0) {
 		ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_START);
 		if (ret)
-			return ret;
+			goto out_unlock;
 		q6apm_set_vol_ctrl_active(ar_graph->info, true);
 	}
 
 	ar_graph->start_count++;
 
-	return 0;
+out_unlock:
+	mutex_unlock(&ar_graph->apm->vol_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6apm_graph_start);
 
 int q6apm_graph_stop(struct q6apm_graph *graph)
 {
 	struct audioreach_graph *ar_graph = graph->ar_graph;
+	int ret = 0;
 
+	mutex_lock(&ar_graph->apm->vol_lock);
 	if (ar_graph->start_count == 0)
-		return 0;
+		goto out_unlock;
 
 	if (--ar_graph->start_count > 0)
-		return 0;
+		goto out_unlock;
 
 	q6apm_set_vol_ctrl_active(ar_graph->info, false);
+	ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
 
-	return audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
+out_unlock:
+	mutex_unlock(&ar_graph->apm->vol_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6apm_graph_stop);
 
@@ -911,6 +919,7 @@ static int apm_probe(gpr_device_t *gdev)
 		return -ENOMEM;
 
 	mutex_init(&apm->lock);
+	mutex_init(&apm->vol_lock);
 	apm->dev = dev;
 	apm->gdev = gdev;
 	init_waitqueue_head(&apm->wait);

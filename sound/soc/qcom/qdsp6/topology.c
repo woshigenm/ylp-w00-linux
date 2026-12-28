@@ -1383,40 +1383,37 @@ static int audioreach_put_vol_ctrl_audio_mixer(struct snd_kcontrol *kcontrol,
 					       struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_dapm_widget *dw = snd_soc_dapm_kcontrol_to_widget(kcontrol);
+	struct snd_soc_component *c = snd_soc_dapm_to_component(dw->dapm);
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
 	struct audioreach_module *mod = dw->dobj.private;
+	struct q6apm *apm = c ? dev_get_drvdata(c->dev) : NULL;
 	long val = ucontrol->value.integer.value[0];
 	u16 old_gain;
-	int ret;
+	int ret = 0;
 
 	if (val < 0 || (mc->platform_max && val > mc->platform_max))
 		return -EINVAL;
+	if (!apm)
+		return -ENODEV;
 
+	mutex_lock(&apm->vol_lock);
 	old_gain = mod->gain;
 	mod->gain = val;
 
 	/* Apply the new gain immediately when the graph is powered. */
 	if (mod->active) {
-		struct snd_soc_component *c = snd_soc_dapm_to_component(dw->dapm);
-		struct q6apm *apm = c ? dev_get_drvdata(c->dev) : NULL;
-
-		if (!apm) {
-			mod->gain = old_gain;
-			return -ENODEV;
-		}
-
 		ret = audioreach_gain_set_vol_ctrl(apm, mod, val);
 		if (ret) {
 			dev_err_ratelimited(c->dev,
 					    "%s: set gain %ld failed: %d\n",
 					    dw->name, val, ret);
 			mod->gain = old_gain;
-			return ret;
 		}
 	}
+	mutex_unlock(&apm->vol_lock);
 
-	return 1;
+	return ret ? ret : 1;
 }
 
 static int audioreach_control_load_mix(struct snd_soc_component *scomp,
