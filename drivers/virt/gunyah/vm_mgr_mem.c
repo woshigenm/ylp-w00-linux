@@ -964,25 +964,6 @@ int gunyah_vm_set_protected(struct gunyah_vm *ghvm)
 	return 0;
 }
 
-/*
- * This function will provide the number of bindings from
- * start_addr to end_addr.
- * Use ULONG_MAX as the end_addr to get all the bindings of the VM.
- */
-static u32 gunyah_count_bindings(struct gunyah_vm *ghvm, u64 start_addr,
-						u64 end_addr)
-{
-	struct gunyah_vm_binding *b;
-	unsigned long addr = start_addr;
-	u32 count = 0;
-
-	down_read(&ghvm->bindings_lock);
-	mt_for_each(&ghvm->bindings, b, addr, end_addr)
-		count++;
-	up_read(&ghvm->bindings_lock);
-
-	return count;
-}
 
 static int gunyah_gup_reclaim_parcel(struct gunyah_vm *ghvm,
 		struct gunyah_vm_parcel *vm_parcel, struct gunyah_vm_binding *b)
@@ -1159,44 +1140,79 @@ EXPORT_SYMBOL_GPL(gunyah_reclaim_fw_parcel);
 int gunyah_share_range_as_parcels(struct gunyah_vm *ghvm, u64 start_gfn,
 				u64 end_gfn, struct gunyah_vm_parcel **parcels)
 {
-	struct gunyah_vm_binding *b;
-	unsigned long gfn = start_gfn;
-	u32 count = 0, n;
-	int ret, ret_err;
+	struct gunyah_vm_binding *b, **bindings;
+	unsigned long gfn;
+	u32 count = 0, n, i;
+	int ret = 0;
 
-	/* Find the number of parcels needed to be created within the requested range*/
-	n = gunyah_count_bindings(ghvm, start_gfn, end_gfn);
-
-	*parcels = kzalloc(sizeof(struct gunyah_vm_parcel) * n, GFP_KERNEL);
-	if (!*parcels)
+	/*
+	 * Snapshot the bindings under bindings_lock so a concurrent
+	 * GH_VM_SET_USER_MEM_REGION cannot invalidate the array size while
+	 * the parcels are created. Bindings are only freed on VM teardown,
+	 * which cannot race a caller holding a VM reference.
+	 */
+	down_read(&ghvm->bindings_lock);
+	n = 0;
+	gfn = start_gfn;
+	mt_for_each(&ghvm->bindings, b, gfn, end_gfn)
+		n++;
+	if (!n) {
+		up_read(&ghvm->bindings_lock);
+		*parcels = NULL;
+		return 0;
+	}
+	bindings = kcalloc(n, sizeof(*bindings), GFP_KERNEL);
+	if (!bindings) {
+		up_read(&ghvm->bindings_lock);
 		return -ENOMEM;
-
+	}
+	gfn = start_gfn;
 	mt_for_each(&ghvm->bindings, b, gfn, end_gfn) {
-		u64 parcel_start = b->guest_phys_addr >> PAGE_SHIFT;
-		u64 parcel_pages = b->size >> PAGE_SHIFT;
+		if (count == n)
+			break;
+		bindings[count++] = b;
+	}
+	up_read(&ghvm->bindings_lock);
 
-		ret = gunyah_share_parcel(ghvm, &(*parcels)[count++], &parcel_start, &parcel_pages);
+	if (!count) {
+		kfree(bindings);
+		*parcels = NULL;
+		return 0;
+	}
+
+	*parcels = kcalloc(count, sizeof(**parcels), GFP_KERNEL);
+	if (!*parcels) {
+		kfree(bindings);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < count; i++) {
+		u64 parcel_start = bindings[i]->guest_phys_addr >> PAGE_SHIFT;
+		u64 parcel_pages = bindings[i]->size >> PAGE_SHIFT;
+
+		ret = gunyah_share_parcel(ghvm, &(*parcels)[i],
+					  &parcel_start, &parcel_pages);
 		if (ret) {
 			dev_err(ghvm->parent, "Failed to share parcel of %llx: %d\n",
-								parcel_start, ret);
-			/* Let's roll back.*/
-			while (count--) {
-				if ((*parcels)[count].parcel.mem_handle !=
-					GUNYAH_MEM_HANDLE_INVAL) {
-					ret_err = gunyah_reclaim_parcel(ghvm, &(*parcels)[count]);
-					if (ret_err)
-						dev_err(ghvm->parent, "Failed to reclaim parcel: %d, memory will leak\n",
-										ret_err);
-				}
+				parcel_start, ret);
+			while (i--) {
+				int ret_err;
+
+				if ((*parcels)[i].parcel.mem_handle ==
+				    GUNYAH_MEM_HANDLE_INVAL)
+					continue;
+				ret_err = gunyah_reclaim_parcel(ghvm, &(*parcels)[i]);
+				if (ret_err)
+					dev_err(ghvm->parent,
+						"Failed to reclaim parcel: %d, memory will leak\n",
+						ret_err);
 			}
-			goto err;
+			kfree(*parcels);
+			*parcels = NULL;
+			break;
 		}
 	}
-	return ret;
-
-err:
-	kfree(*parcels);
-	*parcels = NULL;
+	kfree(bindings);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(gunyah_share_range_as_parcels);
