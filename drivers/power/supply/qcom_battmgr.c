@@ -851,6 +851,7 @@ struct qcom_battmgr {
 
 	/* YLP-W00 SoCCP OEM GLINK handshake; inactive on other boards. */
 	struct pmic_glink_client *oem_client;
+	struct mutex oem_policy_lock;
 	struct mutex oem_transaction;
 	spinlock_t oem_lock;
 	struct completion oem_ack;
@@ -3730,6 +3731,7 @@ static void qcom_battmgr_ylp_dc_guard_update(struct qcom_battmgr *battmgr,
 	size_t i;
 	int ret = 0;
 
+	guard(mutex)(&battmgr->oem_policy_lock);
 	if (!battmgr->oem_dc_guard_enabled || !battmgr->oem_client ||
 	    !battmgr->oem_sync_enabled)
 		return;
@@ -4653,6 +4655,9 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 	size_t sync_start, i;
 	int ret, rc12, rc13, dc_rc, temp_rc;
 
+	/* Serialize charge-sync writes with the runtime DC guard. */
+	guard(mutex)(&battmgr->oem_policy_lock);
+
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
 	if (!battmgr->oem_enabled || !battmgr->oem_up ||
 	    battmgr->oem_attempted || battmgr->oem_faulted ||
@@ -4901,6 +4906,8 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 
 	if (!battmgr->oem_enabled || !battmgr->oem_dc_auto_enabled)
 		return;
+
+	guard(mutex)(&battmgr->oem_policy_lock);
 	if (!battmgr->service_up)
 		goto reschedule;
 
@@ -5693,6 +5700,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	mutex_init(&battmgr->thermal_lock);
 	mutex_init(&battmgr->lock);
 	init_completion(&battmgr->ack);
+	mutex_init(&battmgr->oem_policy_lock);
 	mutex_init(&battmgr->oem_transaction);
 	mutex_init(&battmgr->oem_config_lock);
 	spin_lock_init(&battmgr->oem_lock);
