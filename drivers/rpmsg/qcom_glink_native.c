@@ -1285,8 +1285,21 @@ static struct glink_channel *qcom_glink_create_local(struct qcom_glink *glink,
 
 	ret = qcom_glink_send_open_ack(glink, channel);
 	if (ret) {
-		/* Both IDs are live. Drop them on CLOSE or transport removal. */
+		/*
+		 * Both IDs are live, but no endpoint was published.  Remove
+		 * them before sending CLOSE so a late reply cannot race with
+		 * the reference drops, then release both channel references.
+		 */
+		spin_lock_irqsave(&glink->idr_lock, flags);
+		idr_remove(&glink->lcids, channel->lcid);
+		idr_remove(&glink->rcids, channel->rcid);
+		spin_unlock_irqrestore(&glink->idr_lock, flags);
+
 		qcom_glink_send_close_req(glink, channel);
+
+		/* Release send_open_req() and alloc_channel() references. */
+		kref_put(&channel->refcount, qcom_glink_channel_release);
+		kref_put(&channel->refcount, qcom_glink_channel_release);
 		return ERR_PTR(ret);
 	}
 
@@ -1839,7 +1852,9 @@ static void qcom_glink_rx_close_ack(struct qcom_glink *glink, unsigned int lcid)
 
 	trace_qcom_glink_cmd_close_ack_rx(glink->label, channel ? channel->name : NULL,
 					  lcid, channel ? channel->rcid : 0);
-	if (WARN(!channel, "close ack on unknown channel\n")) {
+	if (!channel) {
+		/* Expected for a CLOSE sent after an aborted local open. */
+		dev_dbg(glink->dev, "close ack on unknown channel %u\n", lcid);
 		spin_unlock_irqrestore(&glink->idr_lock, flags);
 		return;
 	}
