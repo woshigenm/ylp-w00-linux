@@ -766,7 +766,7 @@ struct qcom_battmgr_status {
 	int power_now;
 	unsigned int voltage_now;
 	unsigned int voltage_ocv;
-	unsigned int temperature;
+	int temperature;
 	unsigned int resistance;
 	unsigned int soh_percent;
 
@@ -2201,9 +2201,9 @@ static unsigned int qcom_battmgr_sc8280xp_parse_technology(const char *chemistry
 	return POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
 }
 
-static unsigned int qcom_battmgr_sc8280xp_convert_temp(unsigned int temperature)
+static int qcom_battmgr_sc8280xp_convert_temp(unsigned int temperature)
 {
-	return DIV_ROUND_CLOSEST(temperature, 10);
+	return DIV_ROUND_CLOSEST((s32)temperature, 10);
 }
 
 /*
@@ -2349,7 +2349,6 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 	unsigned int property;
 	unsigned int opcode = le32_to_cpu(resp->hdr.opcode);
 	size_t payload_len = len - sizeof(struct pmic_glink_hdr);
-	unsigned int val;
 
 	if (payload_len < sizeof(__le32)) {
 		dev_warn(battmgr->dev, "invalid payload length for %#x: %zd\n",
@@ -2414,8 +2413,9 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->status.current_now = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_TEMP:
-			val = le32_to_cpu(resp->intval.value);
-			battmgr->status.temperature = DIV_ROUND_CLOSEST(val, 10);
+			battmgr->status.temperature =
+				DIV_ROUND_CLOSEST((s32)le32_to_cpu(resp->intval.value),
+						  10);
 			break;
 		case BATT_TECHNOLOGY:
 			battmgr->info.technology = le32_to_cpu(resp->intval.value);
@@ -2790,7 +2790,7 @@ static bool qcom_battmgr_ylp_dc_temp_disable(int temp)
 }
 
 static int qcom_battmgr_ylp_read_batt_temp(struct qcom_battmgr *battmgr,
-					   unsigned int *temp)
+					   int *temp)
 {
 	int ret;
 
@@ -2890,7 +2890,7 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
 						    struct qcom_battmgr,
 						    thermal_work);
-	unsigned int temp, voltage_uv = 0;
+	int temp, voltage_uv = 0;
 	int ret, ret_v, ret_c;
 	int target, max, ext_target;
 	int current_ma = 0;
@@ -4661,7 +4661,7 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 	unsigned long flags;
 	bool do_sync, dc_allowed = true, submitted;
 	u32 session;
-	unsigned int batt_temp = 0;
+	int batt_temp = 0;
 	size_t sync_start, i;
 	int ret, rc12, rc13, dc_rc, temp_rc;
 
