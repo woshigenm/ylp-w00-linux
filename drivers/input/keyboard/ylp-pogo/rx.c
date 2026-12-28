@@ -27,7 +27,7 @@ struct reply {
 
 struct pogo_rx {
 	struct pogo_port *port;
-	struct work_struct tx;
+	struct delayed_work tx;
 	struct delayed_work fallback;
 	struct reply jobs[32];
 	unsigned int first, pending;
@@ -280,15 +280,24 @@ static bool complete_setup(struct pogo_rx *r)
 
 static void transmit(struct work_struct *work)
 {
-	struct pogo_rx *r = container_of(work, struct pogo_rx, tx);
+	struct pogo_rx *r = container_of(to_delayed_work(work), struct pogo_rx, tx);
 
 	for (;;) {
 		struct reply job;
-		int ret;
+		int ret, level;
 
 		guard(mutex)(&r->lock);
-		if (!r->ready || !r->pending || r->port->level(r->port))
+		if (!r->ready || !r->pending)
 			return;
+		level = r->port->level(r->port);
+		if (level < 0) {
+			link_error(r, level);
+			return;
+		}
+		if (level) {
+			mod_delayed_work(system_wq, &r->tx, msecs_to_jiffies(20));
+			return;
+		}
 		job = r->jobs[r->first++];
 		r->first %= ARRAY_SIZE(r->jobs);
 		r->pending--;
@@ -322,7 +331,7 @@ static void enqueue(struct pogo_rx *r, enum kind kind, u16 echo)
 	}
 	index = (r->first + r->pending++) % ARRAY_SIZE(r->jobs);
 	r->jobs[index] = (struct reply){ kind, echo };
-	schedule_work(&r->tx);
+	schedule_delayed_work(&r->tx, 0);
 }
 
 static void fallback(struct work_struct *work)
@@ -489,7 +498,7 @@ static void pogo_state(struct pogo_rx *r, bool attached, bool ready)
 	if (p && p->power) {
 		if (attached && r->attached) {
 			if (r->pending)
-				schedule_work(&r->tx);
+				schedule_delayed_work(&r->tx, 0);
 			return;
 		}
 		if (!attached && r->attached) {
@@ -627,7 +636,7 @@ static void settle(struct work_struct *work)
 void pogo_port_init(struct pogo_port *p)
 {
 	p->rx->port = p;
-	INIT_WORK(&p->rx->tx, transmit);
+	INIT_DELAYED_WORK(&p->rx->tx, transmit);
 	INIT_DELAYED_WORK(&p->rx->fallback, fallback);
 	INIT_DELAYED_WORK(&p->settle, settle);
 }
@@ -657,7 +666,7 @@ void pogo_port_stop(struct pogo_port *p)
 	cancel_delayed_work_sync(&p->settle);
 	pogo_state(p->rx, false, false);
 	cancel_delayed_work_sync(&p->rx->fallback);
-	cancel_work_sync(&p->rx->tx);
+	cancel_delayed_work_sync(&p->rx->tx);
 }
 
 static size_t receive(struct serdev_device *serdev, const u8 *bytes, size_t len)
