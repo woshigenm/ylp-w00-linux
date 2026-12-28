@@ -1417,13 +1417,13 @@ config TOUCHSCREEN_HIMAX_HX83112B
 
 config TOUCHSCREEN_HONOR_THP
 	tristate "Honor THP hostprocessing touchscreen compatibility driver"
-	depends on SPI && OF && INPUT
+	depends on SPI && OF && INPUT && DRM_PANEL_YLP_W00
 	help
 	  Compatibility driver for the Honor THP hostprocessing touchscreen
 	  stack (ILITEK AFE raw SPI transport plus vendor userspace coordinate
 	  processing). It exposes the vendor /dev/thp and
 	  /dev/input_mt_wrapper ABI and /sys/touchscreen attributes, and
-	  reports the computed points as a standard Type-B multitouch input
+	  reports the computed points as a standard Type-A multitouch input
 	  device.
 
 	  Say Y here to build support into the kernel, or M to build it as a
