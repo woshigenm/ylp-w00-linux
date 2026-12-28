@@ -4654,7 +4654,8 @@ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
 	stage_aux = download_aux && ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
 		    of_machine_is_compatible("honor,ylp-w00");
 
-	if (!stage_aux && ab->qmi.ext_fw_bin_download_support) {
+	if (ab->hw_rev != ATH12K_HW_WCN7861_HW20 &&
+	    !stage_aux && ab->qmi.ext_fw_bin_download_support) {
 		ret = ath12k_qmi_wlanfw_ext_fw_bin_mem_info_send(ab);
 		if (ret < 0) {
 			ath12k_warn(ab, "qmi failed to send firmware bin info req:%d\n",
@@ -4996,12 +4997,10 @@ int ath12k_qmi_init_service(struct ath12k_base *ab)
 
 static void ath12k_qmi_free_fw_bin_mem(struct ath12k_base *ab)
 {
-	if (ab->qmi.ext_fw_bin_download_support) {
-		ath12k_qmi_ext_fw_bin_free_all(ab);
-	} else {
-		ath12k_qmi_aux_uc_free(ab);
-		ath12k_qmi_m3_free(ab);
-	}
+	/* All region frees are idempotent; release every possible staging path. */
+	ath12k_qmi_ext_fw_bin_free_all(ab);
+	ath12k_qmi_aux_uc_free(ab);
+	ath12k_qmi_m3_free(ab);
 }
 
 void ath12k_qmi_deinit_service(struct ath12k_base *ab)
