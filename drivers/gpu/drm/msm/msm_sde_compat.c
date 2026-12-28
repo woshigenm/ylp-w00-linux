@@ -1016,10 +1016,21 @@ int msm_sde_compat_init_connector(struct drm_connector *connector)
 	if (ret)
 		return ret;
 	c = msm_sde_compat_get(dev);
+	if (!c)
+		return -ENOMEM;
+
+	ret = sde_build_connector_capabilities(dev, &caps_blob);
+	if (ret)
+		return ret;
+	ret = sde_build_mode_properties(dev, &mode_blob);
+	if (ret)
+		goto err_put_caps;
 
 	cc = devm_kzalloc(dev->dev, sizeof(*cc), GFP_KERNEL);
-	if (!cc)
-		return -ENOMEM;
+	if (!cc) {
+		ret = -ENOMEM;
+		goto err_put_mode;
+	}
 
 	cc->connector = connector;
 	if (connector->funcs)
@@ -1030,8 +1041,10 @@ int msm_sde_compat_init_connector(struct drm_connector *connector)
 		struct drm_connector_state *new_state;
 
 		new_state = msm_sde_compat_connector_create_state(connector);
-		if (IS_ERR(new_state))
-			return PTR_ERR(new_state);
+		if (IS_ERR(new_state)) {
+			ret = PTR_ERR(new_state);
+			goto err_put_mode;
+		}
 
 		__drm_atomic_helper_connector_duplicate_state(connector, new_state);
 		connector->state = new_state;
@@ -1048,13 +1061,6 @@ int msm_sde_compat_init_connector(struct drm_connector *connector)
 	cc->funcs.atomic_get_property = msm_sde_compat_connector_get_prop;
 	connector->funcs = &cc->funcs;
 	list_add_tail(&cc->node, &c->conns);
-
-	ret = sde_build_connector_capabilities(dev, &caps_blob);
-	if (ret)
-		return ret;
-	ret = sde_build_mode_properties(dev, &mode_blob);
-	if (ret)
-		return ret;
 
 	drm_object_attach_property(&connector->base, c->conn_capabilities,
 				   caps_blob->base.id);
@@ -1090,6 +1096,12 @@ int msm_sde_compat_init_connector(struct drm_connector *connector)
 	DRM_DEBUG_KMS("sde-compat: connector %s type=%d\n",
 		 connector->name, connector->connector_type);
 	return 0;
+
+err_put_mode:
+	drm_property_blob_put(mode_blob);
+err_put_caps:
+	drm_property_blob_put(caps_blob);
+	return ret;
 }
 
 int msm_sde_compat_plane_set_property(struct drm_plane *plane,

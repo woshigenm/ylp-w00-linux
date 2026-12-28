@@ -45,14 +45,6 @@ int msm_sde_compat_crtc_get_property(struct drm_crtc *crtc,
 				     const struct drm_crtc_state *state,
 				     struct drm_property *property,
 				     uint64_t *val);
-int msm_sde_compat_connector_set_property(struct drm_connector *connector,
-					  struct drm_connector_state *state,
-					  struct drm_property *property,
-					  uint64_t val);
-int msm_sde_compat_connector_get_property(struct drm_connector *connector,
-					  const struct drm_connector_state *state,
-					  struct drm_property *property,
-					  uint64_t *val);
 void msm_sde_compat_prepare_fence(struct drm_device *dev);
 void msm_sde_compat_abort_fence(struct drm_device *dev);
 void msm_sde_compat_signal_fences(struct drm_device *dev);
