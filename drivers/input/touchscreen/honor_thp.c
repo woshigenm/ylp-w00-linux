@@ -645,7 +645,7 @@ static irqreturn_t thp_irq_thread_fn(int irq, void *data)
 	if (!READ_ONCE(st->irq_enabled) || READ_ONCE(st->suspended))
 		return IRQ_HANDLED;
 
-	len = st->frame_size;
+	len = READ_ONCE(st->frame_size);
 	if (len > THP_MAX_FRAME_SIZE)
 		len = THP_MAX_FRAME_SIZE;
 	if (len < 2)
@@ -825,7 +825,7 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 	size = data->size;
 	if (size > THP_QUEUE_BUF_LEN)
 		size = THP_QUEUE_BUF_LEN;
-	st->frame_size = size;
+	WRITE_ONCE(st->frame_size, size);
 	thp_set_irq(st, true);
 
 	if (st->block) {
@@ -850,8 +850,6 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 			return -ETIMEDOUT;
 		if (waited < 0)
 			return waited;
-	} else if (list_empty(&st->frame_list)) {
-		return -ENODATA;
 	}
 
 	mutex_lock(&st->frame_lock);
@@ -859,15 +857,16 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 					struct thp_frame_node, list);
 	if (!node) {
 		mutex_unlock(&st->frame_lock);
-		return st->block ? -ENODATA : -ENODATA;
+		return -ENODATA;
 	}
+	list_del_init(&node->list);
+	st->frame_count--;
+	mutex_unlock(&st->frame_lock);
+
 	if (copy_to_user(data->buf, node->data, size) ||
 	    copy_to_user(data->tv, &node->tv, sizeof(node->tv)))
 		ret = -EFAULT;
-	list_del_init(&node->list);
-	st->frame_count--;
 	kfree(node);
-	mutex_unlock(&st->frame_lock);
 	return ret ? ret : (long)size;
 }
 
