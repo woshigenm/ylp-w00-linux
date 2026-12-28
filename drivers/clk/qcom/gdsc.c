@@ -645,6 +645,29 @@ static void gdsc_pm_subdomain_remove(struct gdsc_desc *desc, size_t num)
 	}
 }
 
+static void gdsc_pm_put_held(struct gdsc_desc *desc, int num)
+{
+	int i;
+
+	for (i = 0; i < num; i++) {
+		if (!desc->scs[i] || !desc->scs[i]->rpm_held)
+			continue;
+		desc->scs[i]->rpm_held = false;
+		pm_runtime_put_noidle(desc->scs[i]->rpm_dev);
+	}
+}
+
+static void gdsc_genpd_remove_initialized(struct gdsc_desc *desc, int num)
+{
+	int i;
+
+	for (i = num - 1; i >= 0; i--) {
+		if (!desc->scs[i])
+			continue;
+		pm_genpd_remove(&desc->scs[i]->pd);
+	}
+}
+
 int gdsc_register(struct gdsc_desc *desc,
 		  struct reset_controller_dev *rcdev, struct regmap *regmap)
 {
@@ -697,8 +720,11 @@ int gdsc_register(struct gdsc_desc *desc,
 		scs[i]->regmap = regmap;
 		scs[i]->rcdev = rcdev;
 		ret = gdsc_init(scs[i]);
-		if (ret)
+		if (ret) {
+			gdsc_pm_put_held(desc, i);
+			gdsc_genpd_remove_initialized(desc, i);
 			return ret;
+		}
 		if (desc->pd_list && scs[i]->pwrsts != PWRSTS_ON &&
 		    pm_runtime_enabled(dev)) {
 			scs[i]->rpm_dev = dev;
@@ -726,10 +752,22 @@ int gdsc_register(struct gdsc_desc *desc,
 			goto err_pm_subdomain_remove;
 	}
 
-	return of_genpd_add_provider_onecell(dev->of_node, data);
+	ret = of_genpd_add_provider_onecell(dev->of_node, data);
+	if (ret)
+		goto err_pm_subdomain_remove_all;
+
+	return 0;
+
+err_pm_subdomain_remove_all:
+	gdsc_pm_subdomain_remove(desc, num);
+	gdsc_genpd_remove_initialized(desc, num);
+	gdsc_pm_put_held(desc, num);
+	return ret;
 
 err_pm_subdomain_remove:
 	gdsc_pm_subdomain_remove(desc, i);
+	gdsc_genpd_remove_initialized(desc, num);
+	gdsc_pm_put_held(desc, num);
 
 	return ret;
 }
@@ -749,6 +787,7 @@ void gdsc_unregister(struct gdsc_desc *desc)
 			continue;
 		pm_genpd_remove(&scs[i]->pd);
 	}
+	gdsc_pm_put_held(desc, num);
 }
 
 /*
