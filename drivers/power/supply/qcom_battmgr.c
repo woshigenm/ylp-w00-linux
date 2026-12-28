@@ -5454,28 +5454,42 @@ static ssize_t soccp_config_store(struct device *dev,
 	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
 	__le32 hdr[2];
 	u32 id, size;
+	bool staging;
 
 	if (!battmgr)
 		return -ENODEV;
+	if (!count)
+		return -EINVAL;
 
 	/*
-	 * Sysfs limits one write to PAGE_SIZE, so a 5676-byte DTS blob is
-	 * staged as an 8-byte little-endian header { id, size } followed by
-	 * one or more data chunks.
+	 * Sysfs limits one write to PAGE_SIZE, so a larger config is staged
+	 * as an 8-byte little-endian header { id, size } followed by one or
+	 * more data chunks.  While a staging transfer is in progress an
+	 * 8-byte write is consumed as data instead of being interpreted as a
+	 * new header.
 	 */
-	if (count == sizeof(hdr)) {
+	mutex_lock(&battmgr->oem_config_lock);
+	staging = battmgr->oem_config_size && !battmgr->oem_config_staged;
+	if (!staging && count == sizeof(hdr)) {
 		memcpy(hdr, buf, sizeof(hdr));
 		id = le32_to_cpu(hdr[0]);
 		size = le32_to_cpu(hdr[1]);
-		if ((id == 12 || id == 13) && size != YLP_OEM_DC_STATE_SIZE)
+		if ((id == 12 || id == 13) && size != YLP_OEM_DC_STATE_SIZE) {
+			mutex_unlock(&battmgr->oem_config_lock);
 			return -EINVAL;
-		if ((id == 4 || id == 5) && size != YLP_OEM_DC_DTS_SIZE)
+		}
+		if ((id == 4 || id == 5) && size != YLP_OEM_DC_DTS_SIZE) {
+			mutex_unlock(&battmgr->oem_config_lock);
 			return -EINVAL;
-		if (id == 9 && size != sizeof(ylp_battery_ui_config))
+		}
+		if (id == 9 && size != sizeof(ylp_battery_ui_config)) {
+			mutex_unlock(&battmgr->oem_config_lock);
 			return -EINVAL;
-		if (id != 4 && id != 5 && id != 9 && id != 12 && id != 13)
+		}
+		if (id != 4 && id != 5 && id != 9 && id != 12 && id != 13) {
+			mutex_unlock(&battmgr->oem_config_lock);
 			return -EINVAL;
-		mutex_lock(&battmgr->oem_config_lock);
+		}
 		battmgr->oem_config_id = id;
 		battmgr->oem_config_size = size;
 		battmgr->oem_config_offset = 0;
@@ -5486,10 +5500,7 @@ static ssize_t soccp_config_store(struct device *dev,
 		return count;
 	}
 
-	if (!count)
-		return -EINVAL;
-	mutex_lock(&battmgr->oem_config_lock);
-	if (!battmgr->oem_config_size || battmgr->oem_config_staged ||
+	if (!staging ||
 	    count > battmgr->oem_config_size - battmgr->oem_config_offset) {
 		mutex_unlock(&battmgr->oem_config_lock);
 		return -EINVAL;
