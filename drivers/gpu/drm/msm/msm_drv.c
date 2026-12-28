@@ -15,10 +15,9 @@
 
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_of.h>
-
-#include "../drm_crtc_internal.h"
 
 #include "msm_drv.h"
 #include "msm_debugfs.h"
@@ -886,17 +885,48 @@ static int msm_ioctl_sde_noop(struct drm_device *dev, void *data,
 	return 0;
 }
 
+static int msm_mode_closefb(struct drm_framebuffer *fb,
+			    struct drm_file *file)
+{
+	struct drm_framebuffer *iter;
+	bool found = false;
+
+	mutex_lock(&file->fbs_lock);
+	list_for_each_entry(iter, &file->fbs, filp_head) {
+		if (iter == fb) {
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		mutex_unlock(&file->fbs_lock);
+		return -ENOENT;
+	}
+
+	list_del_init(&fb->filp_head);
+	mutex_unlock(&file->fbs_lock);
+
+	/* Drop the reference held by the file's fbs list. */
+	drm_framebuffer_put(fb);
+
+	return 0;
+}
+
 static int msm_ioctl_rmfb2(struct drm_device *dev, void *data,
 			   struct drm_file *file)
 {
-	struct drm_mode_closefb req = { };
+	struct drm_framebuffer *fb;
 	u32 fb_id;
+	int ret;
 
 	if (!data)
 		return -EINVAL;
 	fb_id = *(u32 *)data;
 	if (!fb_id)
 		return -EINVAL;
+
+	if (!drm_core_check_feature(dev, DRIVER_MODESET))
+		return -EOPNOTSUPP;
 
 	/*
 	 * SDM releases framebuffers as soon as they are superseded, while the
@@ -905,8 +935,14 @@ static int msm_ioctl_rmfb2(struct drm_device *dev, void *data,
 	 * an atomic removal here disables active planes and makes concurrent
 	 * commits fail with -EINVAL.
 	 */
-	req.fb_id = fb_id;
-	return drm_mode_closefb_ioctl(dev, &req, file);
+	fb = drm_framebuffer_lookup(dev, file, fb_id);
+	if (!fb)
+		return -ENOENT;
+
+	ret = msm_mode_closefb(fb, file);
+	drm_framebuffer_put(fb);
+
+	return ret;
 }
 
 static int msm_ioctl_get_pid(struct drm_device *dev, void *data,
