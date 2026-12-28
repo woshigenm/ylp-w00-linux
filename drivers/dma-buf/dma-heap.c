@@ -319,6 +319,9 @@ struct dma_heap *dma_heap_find(const char *name)
 {
 	struct dma_heap *heap;
 
+	if (!name)
+		return ERR_PTR(-EINVAL);
+
 	mutex_lock(&heap_list_lock);
 	list_for_each_entry(heap, &heap_list, list) {
 		if (!strcmp(heap->name, name)) {
@@ -335,7 +338,13 @@ EXPORT_SYMBOL_NS_GPL(dma_heap_find, "DMA_BUF_HEAP");
 struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
 				      u32 fd_flags, u64 heap_flags)
 {
+	if (IS_ERR(heap))
+		return ERR_CAST(heap);
 	if (!heap || !heap->ops || !heap->ops->allocate)
+		return ERR_PTR(-EINVAL);
+	if (fd_flags & ~DMA_HEAP_VALID_FD_FLAGS)
+		return ERR_PTR(-EINVAL);
+	if (heap_flags & ~DMA_HEAP_VALID_HEAP_FLAGS)
 		return ERR_PTR(-EINVAL);
 
 	len = PAGE_ALIGN(len);
