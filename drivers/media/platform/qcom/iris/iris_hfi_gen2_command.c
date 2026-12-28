@@ -1355,7 +1355,7 @@ static void iris_hfi_gen2_get_buffer(struct iris_inst *inst, struct iris_buffer 
 		buf->flags |= HFI_BUF_HOST_FLAG_RELEASE;
 
 	/* Queue and release must identify the same address space as the DMA mapping. */
-	if (core->iris_platform_data->has_pixel_cb_flag && core->p_dev &&
+	if (core->iris_platform_data->has_pixel_cb_flag &&
 	    iris_get_cb_dev(inst, buffer->type) == core->p_dev)
 		buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE_PIXEL;
 	else

@@ -217,7 +217,7 @@ static struct device *iris_create_cb_dev(struct iris_core *core, const char *nam
 
 	child_of_node = of_get_child_by_name(core->dev->of_node, name);
 	if (!child_of_node)
-		return NULL;
+		return ERR_PTR(-ENODEV);
 
 	plat_dev_info.dma_mask = core->iris_platform_data->dma_mask;
 	plat_dev_info.fwnode = &child_of_node->fwnode;
@@ -243,28 +243,38 @@ static struct device *iris_create_cb_dev(struct iris_core *core, const char *nam
 
 static int iris_init_cb_devs(struct iris_core *core)
 {
-	struct device *dev;
+	struct device *np_dev, *p_dev;
+	bool required = core->iris_platform_data->has_pixel_cb_flag;
+	int ret;
 
-	dev = iris_create_cb_dev(core, "non-pixel");
-	if (IS_ERR(dev))
-		return PTR_ERR(dev);
+	np_dev = iris_create_cb_dev(core, "non-pixel");
+	p_dev = iris_create_cb_dev(core, "pixel");
 
-	core->np_dev = dev;
+	if (IS_ERR(np_dev) && IS_ERR(p_dev) &&
+	    PTR_ERR(np_dev) == -ENODEV && PTR_ERR(p_dev) == -ENODEV) {
+		if (required) {
+			dev_err(core->dev,
+				"required pixel/non-pixel child devices are missing\n");
+			return -ENODEV;
+		}
+		dev_warn(core->dev,
+			 "pixel/non-pixel child devices not found, using main DMA device\n");
+		return 0;
+	}
 
-	dev = iris_create_cb_dev(core, "pixel");
-	if (IS_ERR(dev))
-		goto unreg_np_dev;
+	if (IS_ERR(np_dev) || IS_ERR(p_dev)) {
+		ret = IS_ERR(np_dev) ? PTR_ERR(np_dev) : PTR_ERR(p_dev);
+		if (!IS_ERR_OR_NULL(np_dev))
+			platform_device_unregister(to_platform_device(np_dev));
+		if (!IS_ERR_OR_NULL(p_dev))
+			platform_device_unregister(to_platform_device(p_dev));
+		return ret;
+	}
 
-	core->p_dev = dev;
+	core->np_dev = np_dev;
+	core->p_dev = p_dev;
 
 	return 0;
-
-unreg_np_dev:
-	if (core->np_dev)
-		platform_device_unregister(to_platform_device(core->np_dev));
-	core->np_dev = NULL;
-
-	return PTR_ERR(dev);
 }
 
 static void iris_deinit_cb_devs(struct iris_core *core)
