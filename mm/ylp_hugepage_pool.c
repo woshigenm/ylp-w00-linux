@@ -103,6 +103,7 @@ static unsigned long ylp_avail;
 static unsigned long ylp_inflight;
 static u32 ylp_avail_head = YLP_SLOT_NIL;
 static u32 ylp_avail_tail = YLP_SLOT_NIL;
+static u32 ylp_free_head = YLP_SLOT_NIL;
 
 static unsigned long ylp_stat_served;
 static unsigned long ylp_stat_reclaimed;
@@ -269,6 +270,25 @@ static bool ylp_prepared_page_ok(struct page *page)
 	return true;
 }
 
+static u32 ylp_free_slot_pop_locked(void)
+{
+	u32 idx = ylp_free_head;
+
+	if (idx == YLP_SLOT_NIL)
+		return idx;
+	ylp_free_head = ylp_slots[idx].next;
+	ylp_slots[idx].prev = YLP_SLOT_NIL;
+	ylp_slots[idx].next = YLP_SLOT_NIL;
+	return idx;
+}
+
+static void ylp_free_slot_push_locked(u32 idx)
+{
+	ylp_slots[idx].prev = YLP_SLOT_NIL;
+	ylp_slots[idx].next = ylp_free_head;
+	ylp_free_head = idx;
+}
+
 static void ylp_slot_unlink_hash_locked(u32 idx)
 {
 	struct ylp_hp_slot *slot = &ylp_slots[idx];
@@ -284,6 +304,7 @@ static void ylp_slot_unlink_hash_locked(u32 idx)
 	slot->gpa = 0;
 	slot->owners = 0;
 	slot->shared = false;
+	ylp_free_slot_push_locked(idx);
 	ylp_total--;
 }
 
@@ -403,13 +424,7 @@ static int ylp_hp_set_target_locked(unsigned int target)
 			ylp_hp_free_prepared_page(page, YLP_HP_ORDER);
 			break;
 		}
-		idx = YLP_SLOT_NIL;
-		for (u32 i = 0; i < READ_ONCE(ylp_max_slots); i++) {
-			if (ylp_slots[i].state == YLP_SLOT_FREE) {
-				idx = i;
-				break;
-			}
-		}
+		idx = ylp_free_slot_pop_locked();
 		if (idx == YLP_SLOT_NIL) {
 			spin_unlock_irqrestore(&ylp_lock, flags);
 			ylp_hp_free_prepared_page(page, YLP_HP_ORDER);
@@ -1220,6 +1235,13 @@ static int __init ylp_hp_init(void)
 		ylp_hash = NULL;
 		pr_err("failed to allocate slot/hash tables\n");
 		return 0;
+	}
+	for (int i = max_slots - 1; i >= 0; i--) {
+		ylp_slots[i].node = NUMA_NO_NODE;
+		ylp_slots[i].state = YLP_SLOT_FREE;
+		ylp_slots[i].gstate = GUNYAH_MEM_POOL_SYSTEM;
+		ylp_slots[i].next = ylp_free_head;
+		ylp_free_head = i;
 	}
 	WRITE_ONCE(ylp_ready, true);
 
