@@ -348,7 +348,8 @@ static int bcl_ibat_read_zone(struct bcl_pmic5_zone *zone, int *temp)
 	denom = chip->use_qg_adc_5a ? 2000 : 10000;
 
 	if (chip->rev > 4) {
-		value = div_s64((s64)raw * 61037, 1000000);
+		value = div_s64((s64)raw * chip->ibat_scale * 61037,
+				1000000);
 	} else {
 		int factor = chip->rev == 4 ? 93753 : 78127;
 
