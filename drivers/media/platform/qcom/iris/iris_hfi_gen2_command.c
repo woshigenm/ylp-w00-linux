@@ -1130,6 +1130,36 @@ static int iris_hfi_gen2_session_start(struct iris_inst *inst, u32 plane)
 					inst_hfi_gen2->packet->size);
 }
 
+static int iris_hfi_gen2_wait_for_src_change_pair(struct iris_inst *inst)
+{
+	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
+	int ret;
+
+	if (!(inst->sub_state & (IRIS_INST_SUB_DRC | IRIS_INST_SUB_FIRST_IPSC)) ||
+	    !inst_hfi_gen2->bitstream_change_pending)
+		return 0;
+
+	/*
+	 * The firmware emits paired SETTINGS_CHANGE events for the bitstream and
+	 * raw ports on a resolution change.  Sending capture STOP before the raw
+	 * event makes the following start fail with a fatal session error.  Wait
+	 * outside inst->lock so the shared HFI IRQ thread can process the raw
+	 * event and complete the wait.
+	 */
+	mutex_unlock(&inst->lock);
+	ret = wait_for_completion_timeout(&inst_hfi_gen2->src_change_done,
+					  msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
+	mutex_lock(&inst->lock);
+
+	if (!ret) {
+		inst_hfi_gen2->bitstream_change_pending = false;
+		iris_inst_change_state(inst, IRIS_INST_ERROR);
+		return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
 static int iris_hfi_gen2_session_stop(struct iris_inst *inst, u32 plane)
 {
 	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
@@ -1137,6 +1167,12 @@ static int iris_hfi_gen2_session_stop(struct iris_inst *inst, u32 plane)
 
 	if (!inst_hfi_gen2->packet)
 		return -EINVAL;
+
+	if (plane == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		ret = iris_hfi_gen2_wait_for_src_change_pair(inst);
+		if (ret)
+			return ret;
+	}
 
 	reinit_completion(&inst->completion);
 
@@ -1404,6 +1440,7 @@ static struct iris_inst *iris_hfi_gen2_get_instance(void)
 	if (!out)
 		return NULL;
 
+	init_completion(&out->src_change_done);
 	out->inst.hfi_session_ops = &iris_hfi_gen2_session_ops;
 
 	return &out->inst;

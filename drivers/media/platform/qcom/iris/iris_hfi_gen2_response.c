@@ -706,7 +706,18 @@ static void iris_hfi_gen2_read_input_subcr_params(struct iris_inst *inst)
 static int iris_hfi_gen2_handle_src_change(struct iris_inst *inst,
 					   struct iris_hfi_packet *pkt)
 {
+	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
 	int ret;
+
+	if (pkt->port == HFI_PORT_RAW) {
+		if (inst_hfi_gen2->bitstream_change_pending) {
+			inst_hfi_gen2->bitstream_change_pending = false;
+			complete(&inst_hfi_gen2->src_change_done);
+		} else {
+			inst_hfi_gen2->raw_change_pending = true;
+		}
+		return 0;
+	}
 
 	if (pkt->port != HFI_PORT_BITSTREAM)
 		return 0;
@@ -714,6 +725,14 @@ static int iris_hfi_gen2_handle_src_change(struct iris_inst *inst,
 	ret = iris_inst_sub_state_change_drc(inst);
 	if (ret)
 		return ret;
+
+	if (inst_hfi_gen2->raw_change_pending) {
+		inst_hfi_gen2->raw_change_pending = false;
+		complete(&inst_hfi_gen2->src_change_done);
+	} else {
+		reinit_completion(&inst_hfi_gen2->src_change_done);
+		inst_hfi_gen2->bitstream_change_pending = true;
+	}
 
 	iris_hfi_gen2_read_input_subcr_params(inst);
 	iris_vdec_src_change(inst);
