@@ -472,8 +472,23 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 	return ret;
 }
 
+static bool fastrpc_buf_device_alive(struct fastrpc_buf *buf)
+{
+	struct fastrpc_channel_ctx *cctx = buf->fl->cctx;
+	unsigned long flags;
+	bool rpdev_alive;
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	rpdev_alive = cctx->rpdev != NULL;
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	return rpdev_alive && device_is_bound(buf->dev);
+}
+
 static void fastrpc_buf_free(struct fastrpc_buf *buf)
 {
+	bool leaked = false;
+
 	if (!buf)
 		return;
 
@@ -483,12 +498,19 @@ static void fastrpc_buf_free(struct fastrpc_buf *buf)
 	 * Freeing the IOVA through the unbound device turns it into a direct
 	 * physical address (bad page / reserved-memory corruption).  Leak the
 	 * coherent allocation in that rare teardown case instead of corrupting
-	 * memory; normal close paths still free immediately.
+	 * memory; normal close paths still free immediately.  Hold device_lock
+	 * across the bound check and free so driver unbind cannot race the
+	 * dma_ops lookup.
 	 */
-	if (READ_ONCE(buf->fl->cctx->rpdev) && device_is_bound(buf->dev))
+	device_lock(buf->dev);
+	if (fastrpc_buf_device_alive(buf))
 		dma_free_coherent(buf->dev, buf->size, buf->virt,
 				  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
 	else
+		leaked = true;
+	device_unlock(buf->dev);
+
+	if (leaked)
 		dev_warn_ratelimited(buf->dev,
 				     "device removed; leaking %llu-byte DMA buffer\n",
 				     buf->size);
