@@ -2796,7 +2796,17 @@
  */
 &iris {
 	firmware-name = "vpu40_2v.mbn";
-	status = "disabled";
+	status = "okay";
+
+	non-pixel {
+		iommus = <&apps_smmu 0x1940 0x0>,
+			 <&apps_smmu 0x1944 0x0>,
+			 <&apps_smmu 0x1a20 0x0>;
+	};
+
+	pixel {
+		iommus = <&apps_smmu 0x1943 0x0>;
+	};
 };
 
 /*
