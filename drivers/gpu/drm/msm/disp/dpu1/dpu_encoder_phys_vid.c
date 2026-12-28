@@ -2,6 +2,8 @@
 /* Copyright (c) 2015-2018, 2020-2021 The Linux Foundation. All rights reserved.
  */
 
+#include <linux/of.h>
+
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include "dpu_encoder_phys.h"
 #include "dpu_hw_interrupts.h"
@@ -646,12 +648,13 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	}
 
 	/*
-	 * In bonded split-DSI mode the slave phys shares the CTL with the
+	 * On YLP-W00 bonded split-DSI the slave phys shares the CTL with the
 	 * master. Leave the shared CTL/DSC cleanup to the master after its
 	 * timing engine has stopped so the still-running master scanout is
-	 * not reset underneath.
+	 * not reset underneath.  Keep the generic behaviour elsewhere.
 	 */
-	if (dpu_encoder_phys_vid_is_master(phys_enc))
+	if (dpu_encoder_phys_vid_is_master(phys_enc) ||
+	    !of_machine_is_compatible("honor,ylp-w00"))
 		dpu_encoder_helper_phys_cleanup(phys_enc);
 	phys_enc->enable_state = DPU_ENC_DISABLED;
 }
