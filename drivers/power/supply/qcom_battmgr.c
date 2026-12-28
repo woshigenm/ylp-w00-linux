@@ -3842,7 +3842,12 @@ static int qcom_battmgr_oem_sync_thermal(struct qcom_battmgr *battmgr,
 		u16 has_mpc = get_unaligned_le16(rec + 0x16);
 		u32 ch32 = (u32)(s32)ch;
 
-		if (ch || state >= 13) {
+		if (ch || state > 10) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		/* MPC tables only have room for states 0..9 in the 13064 B block. */
+		if (has_mpc && state > 9) {
 			ret = -EINVAL;
 			goto out_free;
 		}
@@ -3855,10 +3860,10 @@ static int qcom_battmgr_oem_sync_thermal(struct qcom_battmgr *battmgr,
 		memcpy(chan + 0x0a + state * 16, rec + 4, 16);
 		chan[0xea + state] = (u8)has_temp;
 		chan[0xf8 + state] = (u8)has_mpc;
-		if (has_temp && state <= 10)
+		if (has_temp)
 			memcpy(chan + 0x106 + state * 0x2c0, rec + 0x18,
 			       0x2c0);
-		if (has_mpc && state <= 10)
+		if (has_mpc)
 			memcpy(chan + 0x1c88 + state * 0x240, rec + 0x2d8,
 			       0x240);
 	}
