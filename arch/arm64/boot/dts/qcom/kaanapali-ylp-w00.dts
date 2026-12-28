@@ -53,7 +53,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		splash_region: splash_region {
+		splash_region: splash_region@fc800000 {
 			label = "cont_splash_region";
 			reg = <0x0 0xfc800000 0x0 0x2b00000>;
 		};
@@ -334,23 +334,7 @@
 	};
 };
 
-&soc {
-	disp_rdump_region {
-		label = "disp_rdump_region";
-	};
-
-	dsi_pll_codes {
-		label = "dsi_pll_codes";
-		#size-cells = <0>;
-		#address-cells = <0>;
-	};
-
-	qcom,dsi-display-primary {
-	};
-
-	qcom,dsi-display-secondary {
-	};
-
+/ {
 	bt_peach: bt-peach {
 		compatible = "qcom,peach-bt";
 		honor,bt-chipset = "peach";
