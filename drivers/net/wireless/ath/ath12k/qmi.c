@@ -4691,7 +4691,13 @@ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
 	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
 	    of_machine_is_compatible("honor,ylp-w00")) {
 		ret = ath12k_qmi_peach_qdss_config(ab);
-		ath12k_info(ab, "Peach QDSS config complete rc=%d\n", ret);
+		if (ret) {
+			ath12k_warn(ab, "Peach QDSS config failed: %d (continuing)\n",
+				    ret);
+			ret = 0;
+		} else {
+			ath12k_info(ab, "Peach QDSS config complete\n");
+		}
 	}
 
 	return ret;
