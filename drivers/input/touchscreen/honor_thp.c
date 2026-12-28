@@ -27,6 +27,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/poll.h>
+#include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/spi/spi.h>
@@ -331,6 +332,8 @@ struct thp_file {
 };
 
 struct thp_state {
+	refcount_t refs;
+	bool removed;
 	struct device *dev;
 	struct spi_device *spi;
 	struct gpio_desc *rst_gpio;
@@ -411,6 +414,52 @@ struct thp_state {
 };
 
 static struct thp_state *g_thp;
+static DEFINE_MUTEX(g_thp_lock);
+
+static void thp_state_release(struct thp_state *st)
+{
+	if (refcount_dec_and_test(&st->refs))
+		kfree(st);
+}
+
+static void thp_state_get(struct thp_state *st)
+{
+	refcount_inc(&st->refs);
+}
+
+static void thp_state_devm_action(void *data)
+{
+	thp_state_release(data);
+}
+
+static struct thp_state *thp_get_open_state(void)
+{
+	struct thp_state *st;
+
+	mutex_lock(&g_thp_lock);
+	st = g_thp;
+	if (st && !READ_ONCE(st->removed))
+		thp_state_get(st);
+	else
+		st = NULL;
+	mutex_unlock(&g_thp_lock);
+	return st;
+}
+
+static void thp_publish_state(struct thp_state *st)
+{
+	mutex_lock(&g_thp_lock);
+	g_thp = st;
+	mutex_unlock(&g_thp_lock);
+}
+
+static void thp_unpublish_state(struct thp_state *st)
+{
+	mutex_lock(&g_thp_lock);
+	if (g_thp == st)
+		g_thp = NULL;
+	mutex_unlock(&g_thp_lock);
+}
 
 static bool thp_status_test(struct thp_state *st, int type)
 {
@@ -769,6 +818,8 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 	if (!data->buf || !data->tv || !data->size ||
 	    data->size > THP_MAX_FRAME_SIZE)
 		return -EINVAL;
+	if (READ_ONCE(st->removed))
+		return -ENODEV;
 	if (READ_ONCE(st->suspended))
 		return -ESHUTDOWN;
 	size = data->size;
@@ -783,12 +834,16 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 		if (st->timeout_ms)
 			waited = wait_event_interruptible_timeout(st->frame_wq,
 					!list_empty(&st->frame_list) ||
-						READ_ONCE(st->suspended),
+						READ_ONCE(st->suspended) ||
+						READ_ONCE(st->removed),
 					msecs_to_jiffies(st->timeout_ms));
 		else
 			waited = wait_event_interruptible(st->frame_wq,
 					!list_empty(&st->frame_list) ||
-						READ_ONCE(st->suspended));
+						READ_ONCE(st->suspended) ||
+						READ_ONCE(st->removed));
+		if (READ_ONCE(st->removed))
+			return -ENODEV;
 		if (READ_ONCE(st->suspended))
 			return -ESHUTDOWN;
 		if (waited == 0)
@@ -950,7 +1005,7 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 	void __user *uarg = (void __user *)arg;
 	long ret = 0;
 
-	if (!st)
+	if (!st || READ_ONCE(st->removed))
 		return -ENODEV;
 
 	switch (cmd) {
@@ -1124,14 +1179,17 @@ static long thp_dev_compat_ioctl(struct file *file, unsigned int cmd,
 
 static int thp_dev_open(struct inode *inode, struct file *file)
 {
+	struct thp_state *st = thp_get_open_state();
 	struct thp_file *tf;
 
-	if (!g_thp)
+	if (!st)
 		return -ENODEV;
 	tf = kzalloc_obj(*tf);
-	if (!tf)
+	if (!tf) {
+		thp_state_release(st);
 		return -ENOMEM;
-	tf->st = g_thp;
+	}
+	tf->st = st;
 	file->private_data = tf;
 	return 0;
 }
@@ -1154,6 +1212,8 @@ static int thp_dev_release(struct inode *inode, struct file *file)
 	}
 	kfree(tf);
 	file->private_data = NULL;
+	if (st)
+		thp_state_release(st);
 	return 0;
 }
 
@@ -1227,11 +1287,12 @@ static void thp_report_pen(struct thp_state *st,
 static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 			      unsigned long arg)
 {
-	struct thp_state *st = g_thp;
+	struct thp_file *tf = file->private_data;
+	struct thp_state *st = tf && tf->st ? tf->st : g_thp;
 	void __user *uarg = (void __user *)arg;
 	long ret = 0;
 
-	if (!st)
+	if (!st || READ_ONCE(st->removed))
 		return -ENODEV;
 
 	switch (cmd) {
@@ -1307,8 +1368,11 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 		 */
 		for (;;) {
 			if (wait_event_interruptible(st->wrapper_wq,
-						    READ_ONCE(st->event_flag)))
+						    READ_ONCE(st->event_flag) ||
+						    READ_ONCE(st->removed)))
 				return -ERESTARTSYS;
+			if (READ_ONCE(st->removed))
+				return -ENODEV;
 			mutex_lock(&st->event_lock);
 			if (st->event_flag) {
 				val = st->event;
@@ -1417,8 +1481,11 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 		 */
 		for (;;) {
 			if (wait_event_interruptible(st->wrapper_wq,
-						     READ_ONCE(st->cb_pending)))
+						     READ_ONCE(st->cb_pending) ||
+						     READ_ONCE(st->removed)))
 				return -ERESTARTSYS;
+			if (READ_ONCE(st->removed))
+				return -ENODEV;
 			mutex_lock(&st->cb_lock);
 			if (st->cb_pending) {
 				ev = st->cb_event;
@@ -1557,6 +1624,8 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 		err = wait_for_completion_interruptible(&st->grip_ready);
 		if (err)
 			return err;
+		if (READ_ONCE(st->removed))
+			return -ENODEV;
 		mutex_lock(&st->grip_lock);
 		memcpy(grip, st->grip_data, sizeof(grip));
 		mutex_unlock(&st->grip_lock);
@@ -1605,24 +1674,41 @@ static long thp_wrapper_compat_ioctl(struct file *file, unsigned int cmd,
 
 static int thp_wrapper_open(struct inode *inode, struct file *file)
 {
-	if (!g_thp)
+	struct thp_state *st = thp_get_open_state();
+	struct thp_file *tf;
+
+	if (!st)
 		return -ENODEV;
-	file->private_data = g_thp;
+	tf = kzalloc_obj(*tf);
+	if (!tf) {
+		thp_state_release(st);
+		return -ENOMEM;
+	}
+	tf->st = st;
+	file->private_data = tf;
 	return 0;
 }
 
 static int thp_wrapper_release(struct inode *inode, struct file *file)
 {
+	struct thp_file *tf = file->private_data;
+
+	if (tf) {
+		thp_state_release(tf->st);
+		kfree(tf);
+	}
+	file->private_data = NULL;
 	return 0;
 }
 
 static unsigned int thp_wrapper_poll(struct file *file, poll_table *wait)
 {
-	struct thp_state *st = g_thp;
+	struct thp_file *tf = file->private_data;
+	struct thp_state *st = tf ? tf->st : NULL;
 	unsigned int mask = 0;
 
-	if (!st)
-		return POLLERR;
+	if (!st || READ_ONCE(st->removed))
+		return POLLERR | POLLHUP;
 	poll_wait(file, &st->wrapper_wq, wait);
 	if (READ_ONCE(st->status_updated))
 		mask |= POLLIN | POLLRDNORM;
@@ -2299,12 +2385,20 @@ static int thp_probe(struct spi_device *spi)
 	u32 v;
 	int ret;
 
-	if (g_thp)
+	mutex_lock(&g_thp_lock);
+	if (g_thp) {
+		mutex_unlock(&g_thp_lock);
 		return -EBUSY;
+	}
+	mutex_unlock(&g_thp_lock);
 
-	st = devm_kzalloc(dev, sizeof(*st), GFP_KERNEL);
+	st = kzalloc_obj(*st);
 	if (!st)
 		return -ENOMEM;
+	refcount_set(&st->refs, 1);
+	ret = devm_add_action_or_reset(dev, thp_state_devm_action, st);
+	if (ret)
+		return ret;
 	st->dev = dev;
 	st->spi = spi;
 	mutex_init(&st->spi_lock);
@@ -2439,12 +2533,12 @@ static int thp_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 
-	g_thp = st;
+	thp_publish_state(st);
 	spi_set_drvdata(spi, st);
 
 	ret = thp_input_register(st);
 	if (ret) {
-		g_thp = NULL;
+		thp_unpublish_state(st);
 		return ret;
 	}
 	if (st->pen_supported && pen_node_found) {
@@ -2457,7 +2551,7 @@ static int thp_probe(struct spi_device *spi)
 
 	ret = thp_init_sysfs(st);
 	if (ret) {
-		g_thp = NULL;
+		thp_unpublish_state(st);
 		return ret;
 	}
 
@@ -2493,7 +2587,7 @@ err_thp_misc:
 	misc_deregister(&st->thp_misc);
 err_sysfs:
 	thp_exit_sysfs(st);
-	g_thp = NULL;
+	thp_unpublish_state(st);
 	return ret;
 }
 
@@ -2503,14 +2597,20 @@ static void thp_remove(struct spi_device *spi)
 
 	if (!st)
 		return;
+	WRITE_ONCE(st->removed, true);
+	thp_unpublish_state(st);
+	wake_up_interruptible_all(&st->frame_wq);
+	wake_up_interruptible_all(&st->wrapper_wq);
+	complete_all(&st->grip_ready);
 	ylp_panel_unregister_power_notifier(&st->panel_nb);
 	misc_deregister(&st->wrapper_misc);
 	misc_deregister(&st->thp_misc);
 	thp_exit_sysfs(st);
+	thp_set_power(st, false);
+	mutex_lock(&st->power_lock);
+	st->irq_enabled = false;
+	mutex_unlock(&st->power_lock);
 	thp_clear_frames(st);
-	if (st->irq_enabled)
-		disable_irq(st->irq);
-	g_thp = NULL;
 }
 
 static int thp_suspend(struct device *dev)
