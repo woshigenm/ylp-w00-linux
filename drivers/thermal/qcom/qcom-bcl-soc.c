@@ -23,9 +23,9 @@ struct bcl_soc_peripheral {
 	struct work_struct work;
 	struct mutex lock;
 	struct thermal_zone_device *tzd;
-	int threshold;
+	int low_trip;
+	int high_trip;
 	int last_temp;
-	bool active;
 };
 
 static bool low_battery;
@@ -59,21 +59,29 @@ static int bcl_soc_read_soc(struct bcl_soc_peripheral *perph, int *temp)
 		if (low_battery) {
 			dev_warn(perph->dev, "booting with low battery\n");
 			*temp = 100;
-			perph->last_temp = *temp;
 			return 0;
 		}
 		return ret;
 	}
 
 	*temp = 100 - val.intval;
-	perph->last_temp = *temp;
 
 	return 0;
 }
 
 static int bcl_soc_get_temp(struct thermal_zone_device *tz, int *temp)
 {
-	return bcl_soc_read_soc(thermal_zone_device_priv(tz), temp);
+	struct bcl_soc_peripheral *perph = thermal_zone_device_priv(tz);
+	int ret;
+
+	ret = bcl_soc_read_soc(perph, temp);
+	if (!ret) {
+		mutex_lock(&perph->lock);
+		perph->last_temp = *temp;
+		mutex_unlock(&perph->lock);
+	}
+
+	return ret;
 }
 
 static int bcl_soc_set_trips(struct thermal_zone_device *tz, int low, int high)
@@ -81,18 +89,14 @@ static int bcl_soc_set_trips(struct thermal_zone_device *tz, int low, int high)
 	struct bcl_soc_peripheral *perph = thermal_zone_device_priv(tz);
 
 	mutex_lock(&perph->lock);
-	if (perph->threshold == high) {
+	if (perph->low_trip == low && perph->high_trip == high) {
 		mutex_unlock(&perph->lock);
 		return 0;
 	}
 
-	perph->threshold = high;
-	if (high == INT_MAX) {
-		perph->active = false;
-	} else {
-		perph->active = true;
-		queue_work(system_wq, &perph->work);
-	}
+	perph->low_trip = low;
+	perph->high_trip = high;
+	queue_work(system_wq, &perph->work);
 	mutex_unlock(&perph->lock);
 
 	return 0;
@@ -103,7 +107,7 @@ static int bcl_soc_get_trend(struct thermal_zone_device *tz,
 			     enum thermal_trend *trend)
 {
 	struct bcl_soc_peripheral *perph = thermal_zone_device_priv(tz);
-	int temp = perph->last_temp;
+	int temp = READ_ONCE(perph->last_temp);
 
 	if (temp >= trip->temperature)
 		*trend = THERMAL_TREND_RAISING;
@@ -128,8 +132,8 @@ static void bcl_evaluate_soc(struct work_struct *work)
 	struct bcl_soc_peripheral *perph = container_of(work,
 							struct bcl_soc_peripheral,
 							work);
-	bool updated = false;
-	int temp;
+	int low, high, temp;
+	bool updated;
 	int ret;
 
 	if (!perph->tzd)
@@ -140,10 +144,10 @@ static void bcl_evaluate_soc(struct work_struct *work)
 		return;
 
 	mutex_lock(&perph->lock);
-	if (perph->active && perph->threshold <= temp) {
-		perph->last_temp = temp;
-		updated = true;
-	}
+	perph->last_temp = temp;
+	low = perph->low_trip;
+	high = perph->high_trip;
+	updated = temp <= low || temp >= high;
 	mutex_unlock(&perph->lock);
 
 	if (updated)
@@ -176,6 +180,8 @@ static int bcl_soc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	perph->dev = dev;
+	perph->low_trip = -INT_MAX;
+	perph->high_trip = INT_MAX;
 	mutex_init(&perph->lock);
 	INIT_WORK(&perph->work, bcl_evaluate_soc);
 	perph->nb.notifier_call = battery_supply_callback;
