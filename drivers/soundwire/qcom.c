@@ -2061,8 +2061,29 @@ static int swrm_suspend(struct device *dev)
 
 	pm_runtime_disable(dev);
 	if (dev->power.runtime_error) {
-		pm_runtime_enable(dev);
-		return -EIO;
+		bool was_suspended = pm_runtime_status_suspended(dev);
+		int err;
+
+		dev_warn(dev, "runtime PM error before system suspend, retaining\n");
+		err = pm_runtime_set_active(dev);
+		if (err) {
+			dev_warn(dev, "failed to clear runtime PM error: %d\n", err);
+		} else if (was_suspended) {
+			if (!ctrl->hclk_enabled) {
+				err = clk_prepare_enable(ctrl->hclk);
+				if (err)
+					dev_warn(dev, "failed to enable interface clock: %d\n", err);
+				else
+					ctrl->hclk_enabled = true;
+			}
+			if (irqd_irq_disabled(irq_get_irq_data(ctrl->irq)))
+				enable_irq(ctrl->irq);
+			if (ctrl->wake_irq > 0 &&
+			    !irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+				disable_irq_nosync(ctrl->wake_irq);
+		}
+		ctrl->retained = true;
+		return 0;
 	}
 	/* DPM owns one reference. Do not stop a live WCD child. */
 	ctrl->retained = atomic_read(&dev->power.usage_count) > 1 ||
