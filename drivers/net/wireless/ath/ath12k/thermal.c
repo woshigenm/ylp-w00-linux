@@ -229,9 +229,16 @@ static int ath12k_thermal_setup_radio(struct ath12k_base *ab, int i)
 		goto unregister_cdev;
 	}
 
+	/*
+	 * Register the hwmon device under the resumed bus device rather than
+	 * the wiphy.  On system resume ath12k_core_resume() runs before
+	 * mac80211 resumes the wiphy, so registering a child of the still
+	 * suspended wiphy triggers the PM core "parent phy should not be
+	 * sleeping" warning.  The cooling-device symlink below remains under
+	 * the wiphy for userspace compatibility.
+	 */
 	ar->thermal.hwmon_dev =
-		hwmon_device_register_with_groups(&ar->ah->hw->wiphy->dev,
-						  "ath12k_hwmon", ar,
+		hwmon_device_register_with_groups(ab->dev, "ath12k_hwmon", ar,
 						  ath12k_hwmon_groups);
 	if (IS_ERR(ar->thermal.hwmon_dev)) {
 		ret = PTR_ERR(ar->thermal.hwmon_dev);
