@@ -828,15 +828,15 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 	WRITE_ONCE(st->frame_size, size);
 	thp_set_irq(st, true);
 
-	if (st->block) {
+	if (READ_ONCE(st->block)) {
 		long waited;
 
-		if (st->timeout_ms)
+		if (READ_ONCE(st->timeout_ms))
 			waited = wait_event_interruptible_timeout(st->frame_wq,
 					!list_empty(&st->frame_list) ||
 						READ_ONCE(st->suspended) ||
 						READ_ONCE(st->removed),
-					msecs_to_jiffies(st->timeout_ms));
+					msecs_to_jiffies(READ_ONCE(st->timeout_ms)));
 		else
 			waited = wait_event_interruptible(st->frame_wq,
 					!list_empty(&st->frame_list) ||
@@ -1023,7 +1023,7 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 		return 0;
 	}
 	case THP_IOCTL_CMD_SET_TIMEOUT:
-		st->timeout_ms = min_t(unsigned int, arg, THP_WAIT_MAX_TIME);
+		WRITE_ONCE(st->timeout_ms, min_t(unsigned int, arg, THP_WAIT_MAX_TIME));
 		wake_up_interruptible(&st->frame_wq);
 		return 0;
 	case THP_IOCTL_CMD_SPI_SYNC:
@@ -1047,18 +1047,23 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 	case THP_IOCTL_CMD_FINISH_NOTIFY:
 		return 0;
 	case THP_IOCTL_CMD_SET_BLOCK:
-		st->block = !!arg;
+		WRITE_ONCE(st->block, !!arg);
 		wake_up_interruptible(&st->frame_wq);
 		return 0;
 	case THP_IOCTL_CMD_SET_IRQ:
 		if (READ_ONCE(st->suspended))
 			return -EINVAL;
 		return thp_set_irq(st, !!arg);
-	case THP_IOCTL_CMD_GET_FRAME_COUNT:
+	case THP_IOCTL_CMD_GET_FRAME_COUNT: {
+		unsigned int count;
+
 		if (!uarg)
 			return -EINVAL;
-		return copy_to_user(uarg, &st->frame_count,
-				    sizeof(st->frame_count)) ? -EFAULT : 0;
+		mutex_lock(&st->frame_lock);
+		count = st->frame_count;
+		mutex_unlock(&st->frame_lock);
+		return copy_to_user(uarg, &count, sizeof(count)) ? -EFAULT : 0;
+	}
 	case THP_IOCTL_CMD_CLEAR_FRAME_BUFFER:
 		thp_clear_frames(st);
 		return 0;
@@ -1541,7 +1546,7 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 		return 0;
 	}
 	case THP_INPUT_MT_WRAPPER_IOCTL_GET_SCREEN_STATUS: {
-		u32 v = st->screen_status;
+		u32 v = READ_ONCE(st->screen_status);
 
 		if (uarg && copy_to_user(uarg, &v, sizeof(v)))
 			return -EFAULT;
@@ -2182,7 +2187,7 @@ static ssize_t thp_screen_status_switch_show(struct device *dev,
 
 	if (!st)
 		return -ENODEV;
-	return sysfs_emit(buf, "%u\n", st->screen_status);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(st->screen_status));
 }
 
 static ssize_t thp_screen_status_switch_store(struct device *dev,
