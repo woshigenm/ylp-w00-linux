@@ -842,8 +842,12 @@ static int ylp_pa_dai_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	guard(mutex)(&pa->lock);
 	if (pa->muted)
 		return 0;
-	if (mute && pa->powered)
-		__ylp_pa_power_off(pa);
+	if (mute) {
+		if (pa->powered)
+			__ylp_pa_power_off(pa);
+	} else if (!pa->powered) {
+		return __ylp_pa_power_on(pa);
+	}
 	return 0;
 }
 
