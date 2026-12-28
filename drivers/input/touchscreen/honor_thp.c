@@ -343,6 +343,7 @@ struct thp_state {
 	struct mutex frame_lock;
 	struct mutex event_lock;
 	struct mutex cb_lock;
+	struct mutex power_lock;
 	spinlock_t status_lock;
 	struct mutex hw_owner_lock;
 	struct thp_file *hw_lock_owner;
@@ -592,7 +593,7 @@ static irqreturn_t thp_irq_thread_fn(int irq, void *data)
 	int ret;
 	struct timespec64 ts;
 
-	if (!st->irq_enabled || st->suspended)
+	if (!READ_ONCE(st->irq_enabled) || READ_ONCE(st->suspended))
 		return IRQ_HANDLED;
 
 	len = st->frame_size;
@@ -647,22 +648,24 @@ static irqreturn_t thp_irq_handler(int irq, void *data)
 {
 	struct thp_state *st = data;
 
-	if (!st->irq_enabled || st->suspended)
+	if (!READ_ONCE(st->irq_enabled) || READ_ONCE(st->suspended))
 		return IRQ_NONE;
 	return IRQ_WAKE_THREAD;
 }
 
 static int thp_set_irq(struct thp_state *st, bool enable)
 {
-	if (enable == st->irq_enabled)
-		return 0;
-	if (enable) {
-		enable_irq(st->irq);
-		st->irq_enabled = true;
-	} else {
-		disable_irq(st->irq);
-		st->irq_enabled = false;
+	mutex_lock(&st->power_lock);
+	if (enable != st->irq_enabled) {
+		if (enable) {
+			enable_irq(st->irq);
+			st->irq_enabled = true;
+		} else {
+			disable_irq(st->irq);
+			st->irq_enabled = false;
+		}
 	}
+	mutex_unlock(&st->power_lock);
 	return 0;
 }
 
@@ -690,11 +693,11 @@ static int thp_select_pinctrl(struct thp_state *st, bool active)
 }
 
 /* Idempotent power transition shared by system PM and panel notifications. */
-static void thp_set_power(struct thp_state *st, bool on)
+static void __thp_set_power(struct thp_state *st, bool on)
 {
 	int ret;
 
-	if (!st || st->suspended == !on)
+	if (st->suspended == !on)
 		return;
 
 	if (on) {
@@ -722,6 +725,23 @@ static void thp_set_power(struct thp_state *st, bool on)
 	wake_up_interruptible(&st->frame_wq);
 }
 
+static void thp_set_power(struct thp_state *st, bool on)
+{
+	if (!st)
+		return;
+	mutex_lock(&st->power_lock);
+	__thp_set_power(st, on);
+	mutex_unlock(&st->power_lock);
+}
+
+static void thp_set_panel_power(struct thp_state *st, bool on)
+{
+	mutex_lock(&st->power_lock);
+	st->panel_on = on;
+	__thp_set_power(st, on);
+	mutex_unlock(&st->power_lock);
+}
+
 static int thp_panel_power_notify(struct notifier_block *nb,
 				  unsigned long event, void *data)
 {
@@ -730,11 +750,9 @@ static int thp_panel_power_notify(struct notifier_block *nb,
 	if (!st)
 		return NOTIFY_DONE;
 	if (event == YLP_PANEL_POWER_ON) {
-		st->panel_on = true;
-		thp_set_power(st, true);
+		thp_set_panel_power(st, true);
 	} else if (event == YLP_PANEL_POWER_OFF) {
-		st->panel_on = false;
-		thp_set_power(st, false);
+		thp_set_panel_power(st, false);
 	} else {
 		return NOTIFY_DONE;
 	}
@@ -751,7 +769,7 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 	if (!data->buf || !data->tv || !data->size ||
 	    data->size > THP_MAX_FRAME_SIZE)
 		return -EINVAL;
-	if (st->suspended)
+	if (READ_ONCE(st->suspended))
 		return -ESHUTDOWN;
 	size = data->size;
 	if (size > THP_QUEUE_BUF_LEN)
@@ -765,13 +783,13 @@ static long thp_ioctl_get_frame(struct thp_state *st,
 		if (st->timeout_ms)
 			waited = wait_event_interruptible_timeout(st->frame_wq,
 					!list_empty(&st->frame_list) ||
-						st->suspended,
+						READ_ONCE(st->suspended),
 					msecs_to_jiffies(st->timeout_ms));
 		else
 			waited = wait_event_interruptible(st->frame_wq,
 					!list_empty(&st->frame_list) ||
-						st->suspended);
-		if (st->suspended)
+						READ_ONCE(st->suspended));
+		if (READ_ONCE(st->suspended))
 			return -ESHUTDOWN;
 		if (waited == 0)
 			return -ETIMEDOUT;
@@ -979,7 +997,7 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 		wake_up_interruptible(&st->frame_wq);
 		return 0;
 	case THP_IOCTL_CMD_SET_IRQ:
-		if (st->suspended)
+		if (READ_ONCE(st->suspended))
 			return -EINVAL;
 		return thp_set_irq(st, !!arg);
 	case THP_IOCTL_CMD_GET_FRAME_COUNT:
@@ -1070,7 +1088,7 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 		}
 		return 0;
 	case THP_IOCTL_CMD_GET_WORK_STATUS: {
-		u32 status = st->suspended ? 1 : 2;
+		u32 status = READ_ONCE(st->suspended) ? 1 : 2;
 
 		if (!uarg)
 			return -EINVAL;
@@ -1079,8 +1097,7 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 	}
 	case THP_IOCTL_CMD_SET_RESUME_STATUS:
 		if (arg == 3) {
-			st->panel_on = true;
-			thp_set_power(st, true);
+			thp_set_panel_power(st, true);
 			wake_up_interruptible(&st->wrapper_wq);
 		}
 		return 0;
@@ -2073,8 +2090,7 @@ static ssize_t thp_screen_status_switch_store(struct device *dev,
 		return -ENODEV;
 	if (kstrtoint(buf, 0, &val) || (val != 0 && val != 1))
 		return -EINVAL;
-	st->panel_on = val != 0;
-	thp_set_power(st, st->panel_on);
+	thp_set_panel_power(st, val != 0);
 	return count;
 }
 static DEVICE_ATTR(screen_status_switch, 0644,
@@ -2292,6 +2308,7 @@ static int thp_probe(struct spi_device *spi)
 	st->dev = dev;
 	st->spi = spi;
 	mutex_init(&st->spi_lock);
+	mutex_init(&st->power_lock);
 	spin_lock_init(&st->status_lock);
 	mutex_init(&st->hw_owner_lock);
 	mutex_init(&st->frame_lock);
@@ -2508,7 +2525,7 @@ static int thp_resume(struct device *dev)
 {
 	struct thp_state *st = dev_get_drvdata(dev);
 
-	thp_set_power(st, st->panel_on);
+	thp_set_power(st, READ_ONCE(st->panel_on));
 	return 0;
 }
 
