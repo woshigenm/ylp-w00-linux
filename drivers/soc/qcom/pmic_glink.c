@@ -4,6 +4,7 @@
  * Copyright (c) 2022, Linaro Ltd
  */
 #include <linux/auxiliary_bus.h>
+#include <linux/completion.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -50,6 +51,10 @@ struct pmic_glink {
 	unsigned int pdr_state;
 	bool pdr_available;
 	bool ylp_w00;
+
+	/* in-flight sends keep ept alive while state_lock is not held */
+	unsigned int send_inflight;
+	struct completion send_idle;
 
 	/* serializing clients list updates */
 	spinlock_t client_lock;
@@ -140,21 +145,47 @@ void pmic_glink_client_unregister(struct pmic_glink_client *client)
 }
 EXPORT_SYMBOL_GPL(pmic_glink_client_unregister);
 
+static int pmic_glink_get_ept(struct pmic_glink *pg, u32 session,
+			      bool check_session, struct rpmsg_endpoint **ept)
+{
+	guard(mutex)(&pg->state_lock);
+	if (!pg->ept)
+		return -ECONNRESET;
+	if (check_session &&
+	    (pg->client_state != SERVREG_SERVICE_STATE_UP ||
+	     pg->session != session))
+		return -ENOTCONN;
+
+	*ept = pg->ept;
+	if (pg->send_inflight == 0)
+		reinit_completion(&pg->send_idle);
+	pg->send_inflight++;
+	return 0;
+}
+
+static void pmic_glink_put_ept(struct pmic_glink *pg)
+{
+	mutex_lock(&pg->state_lock);
+	if (--pg->send_inflight == 0)
+		complete_all(&pg->send_idle);
+	mutex_unlock(&pg->state_lock);
+}
+
 int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
 {
 	struct pmic_glink *pg = client->pg;
+	struct rpmsg_endpoint *ept;
 	bool timeout_reached = false;
 	unsigned long start;
 	int ret;
 
-	guard(mutex)(&pg->state_lock);
-	if (!pg->ept) {
-		return -ECONNRESET;
-	}
+	ret = pmic_glink_get_ept(pg, 0, false, &ept);
+	if (ret)
+		return ret;
 
 	start = jiffies;
 	for (;;) {
-		ret = rpmsg_send(pg->ept, data, len);
+		ret = rpmsg_send(ept, data, len);
 		if (ret != -EAGAIN)
 			break;
 
@@ -167,6 +198,7 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
 		timeout_reached = time_after(jiffies, start + PMIC_GLINK_SEND_TIMEOUT);
 	}
 
+	pmic_glink_put_ept(pg);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(pmic_glink_send);
@@ -182,13 +214,16 @@ int pmic_glink_send_session(struct pmic_glink_client *client, u32 session,
 			    const void *data, size_t len)
 {
 	struct pmic_glink *pg = client->pg;
+	struct rpmsg_endpoint *ept;
+	int ret;
 
-	guard(mutex)(&pg->state_lock);
-	if (!pg->ept || pg->client_state != SERVREG_SERVICE_STATE_UP ||
-	    pg->session != session)
-		return -ENOTCONN;
+	ret = pmic_glink_get_ept(pg, session, true, &ept);
+	if (ret)
+		return ret;
 
-	return qcom_glink_send_once(pg->ept, data, len);
+	ret = qcom_glink_send_once(ept, data, len);
+	pmic_glink_put_ept(pg);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(pmic_glink_send_session);
 
@@ -337,20 +372,33 @@ static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
 static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct pmic_glink *pg;
+	bool wait_idle = false;
 
-	guard(mutex)(&__pmic_glink_lock);
+	mutex_lock(&__pmic_glink_lock);
 	pg = __pmic_glink;
 	if (!pg || pg != dev_get_drvdata(&rpdev->dev))
-		return;
+		goto out_unlock_pg;
 
-	guard(mutex)(&pg->state_lock);
-	if (pg->ept != rpdev->ept)
-		return;
+	mutex_lock(&pg->state_lock);
+	if (pg->ept != rpdev->ept) {
+		mutex_unlock(&pg->state_lock);
+		goto out_unlock_pg;
+	}
 
 	WRITE_ONCE(pg->ept, NULL);
 	if (!pg->pdr_available)
 		pg->pdr_state = SERVREG_SERVICE_STATE_DOWN;
 	pmic_glink_state_notify_clients(pg);
+	wait_idle = pg->send_inflight > 0;
+	mutex_unlock(&pg->state_lock);
+	mutex_unlock(&__pmic_glink_lock);
+
+	if (wait_idle)
+		wait_for_completion(&pg->send_idle);
+	return;
+
+out_unlock_pg:
+	mutex_unlock(&__pmic_glink_lock);
 }
 
 static const struct rpmsg_device_id pmic_glink_rpmsg_id_match[] = {
@@ -387,6 +435,7 @@ static int pmic_glink_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&pg->clients);
 	spin_lock_init(&pg->client_lock);
 	mutex_init(&pg->state_lock);
+	init_completion(&pg->send_idle);
 
 	pg->data = of_device_get_match_data(&pdev->dev);
 	if (!pg->data)
