@@ -1112,7 +1112,7 @@ static long ylp_gh_pinprobe_ioctl(struct file *file, unsigned int cmd,
 	r.first_bad_offset = ~0ULL;
 	r.sample_bytes = GHP_SAMPLE_BYTES;
 
-	for (off = 0; off < r.len; off += GHP_SAMPLE_BYTES) {
+	for (off = 0; off < r.len; ) {
 		unsigned long va = (unsigned long)(r.addr + off);
 		struct page *page = NULL;
 		int got;
@@ -1125,14 +1125,16 @@ static long ylp_gh_pinprobe_ioctl(struct file *file, unsigned int cmd,
 			pr_warn_once("pinprobe: kernel rejected FOLL_NOFAULT; every sample reads absent\n");
 		if (got != 1) {
 			r.samples_absent++;
-			r.samples++;
-			continue;
+		} else {
+			if (ylp_gh_pinprobe_classify(page, &r) &&
+			    r.first_bad_offset == ~0ULL)
+				r.first_bad_offset = off;
+			put_page(page);
 		}
 		r.samples++;
-		if (ylp_gh_pinprobe_classify(page, &r) &&
-		    r.first_bad_offset == ~0ULL)
-			r.first_bad_offset = off;
-		put_page(page);
+		if (r.len - off <= GHP_SAMPLE_BYTES)
+			break;
+		off += GHP_SAMPLE_BYTES;
 		cond_resched();
 	}
 
@@ -1144,7 +1146,7 @@ static long ylp_gh_pinprobe_ioctl(struct file *file, unsigned int cmd,
 static const struct file_operations ylp_gh_pinprobe_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = ylp_gh_pinprobe_ioctl,
-	.compat_ioctl = ylp_gh_pinprobe_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 	.llseek = noop_llseek,
 };
 
@@ -1152,7 +1154,7 @@ static struct miscdevice ylp_gh_pinprobe_dev = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "gh_pinprobe",
 	.fops = &ylp_gh_pinprobe_fops,
-	.mode = 0444,
+	.mode = 0400,
 };
 
 static struct attribute *ylp_hp_attrs[] = {
