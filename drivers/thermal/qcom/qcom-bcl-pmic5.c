@@ -71,6 +71,7 @@ struct bcl_pmic5_zone {
 	int cached;
 	int min_vbat;
 	int threshold;
+	bool cached_valid;
 	int irq;
 	unsigned int bit;
 	bool irq_enabled;
@@ -235,10 +236,13 @@ static int bcl_vbat_read_zone(struct bcl_pmic5_zone *zone, int *temp)
 		}
 
 		raw = buf[0] | (buf[1] << 8);
-		if (raw == BCL_VBAT_ADC_SENTINEL_16)
+		if (raw == BCL_VBAT_ADC_SENTINEL_16) {
+			if (!zone->cached_valid)
+				return -ENODATA;
 			value = zone->cached;
-		else
+		} else {
 			value = div_u64((u64)raw * 194637ULL, 1000000ULL);
+		}
 	} else {
 		ret = regmap_read(chip->map,
 				  chip->base + BCL_REG_VBAT_ADC, &raw);
@@ -248,13 +252,24 @@ static int bcl_vbat_read_zone(struct bcl_pmic5_zone *zone, int *temp)
 			return ret;
 		}
 
-		if (raw == BCL_VBAT_ADC_SENTINEL_8)
+		if (raw == BCL_VBAT_ADC_SENTINEL_8) {
+			if (!zone->cached_valid)
+				return -ENODATA;
 			value = zone->cached;
-		else
+		} else {
 			value = div_u64((u64)raw * 49827ULL, 1000ULL);
+		}
 	}
 
+	/*
+	 * The stock YLP-W00 thermal HAL consumes this raw battery voltage and
+	 * interprets the DT vbat_lvl trips as low-voltage thresholds.  Keep
+	 * that mV ABI unchanged here; using this zone with mainline high-temp
+	 * cooling maps would require inverted trip values and a separate DTS
+	 * change, so do not synthesize a 0 mV reading from an unusable sentinel.
+	 */
 	zone->cached = value;
+	zone->cached_valid = true;
 	*temp = value;
 
 	return 0;
