@@ -341,6 +341,8 @@ static long gunyah_vm_rm_function_instance(struct gunyah_vm *ghvm,
 	void *argp __free(kfree) = NULL;
 	long r = 0;
 
+	if (f->arg_size > GUNYAH_FN_MAX_ARG_SIZE)
+		return -EINVAL;
 	if (f->arg_size) {
 		argp = kzalloc(f->arg_size, GFP_KERNEL);
 		if (!argp)
