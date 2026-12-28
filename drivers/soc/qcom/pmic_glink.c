@@ -355,8 +355,18 @@ static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
 		if (!link)
 			return dev_err_probe(&rpdev->dev, -EINVAL,
 					     "cannot link PMIC GLINK supplier\n");
-		if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
-			return -EPROBE_DEFER;
+		if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE) {
+			/*
+			 * A persistent link survives consumer re-probe or a
+			 * supplier rebind, so device_link_add() returns the
+			 * existing link without resetting its state.  Wait for
+			 * the supplier to be bound and then re-arm the managed
+			 * link for this consumer probe.
+			 */
+			if (READ_ONCE(pg->dev->links.status) != DL_DEV_DRIVER_BOUND)
+				return -EPROBE_DEFER;
+			WRITE_ONCE(link->status, DL_STATE_CONSUMER_PROBE);
+		}
 	}
 
 	dev_set_drvdata(&rpdev->dev, pg);
