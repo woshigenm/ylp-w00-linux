@@ -178,8 +178,7 @@ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
 	dst_height = drm_rect_height(&pipe_cfg->dst_rect);
 	fps = drm_mode_vrefresh(mode);
 
-	plane_clk =
-		dst_width * mode->vtotal * fps;
+	plane_clk = (u64)dst_width * mode->vtotal * fps;
 
 	if (src_height > dst_height) {
 		plane_clk *= src_height;
