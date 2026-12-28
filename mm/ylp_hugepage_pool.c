@@ -333,6 +333,7 @@ static int ylp_hp_alloc_one_prepared(struct page **pagep)
 
 	if (!ylp_prepared_page_ok(page)) {
 		pr_err_ratelimited("fresh page not in expected prepared state\n");
+		ylp_hp_free_prepared_page(page, order);
 		return -EIO;
 	}
 
@@ -524,6 +525,7 @@ struct page *ylp_hp_alloc_frozen_page(gfp_t gfp, unsigned int order,
 		spin_unlock_irqrestore(&ylp_lock, flags);
 		pr_err_ratelimited("idle pool page %p failed prepared-state check\n",
 				   page);
+		ylp_hp_free_prepared_page(page, YLP_HP_ORDER);
 		return NULL;
 	}
 
