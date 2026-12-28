@@ -1043,8 +1043,13 @@ struct dwc3_glue_ops {
  * @fladj: frame length adjustment
  * @ref_clk_per: reference clock period configuration
  * @irq_gadget: peripheral controller's IRQ number
- * @phy_exit_error: unknown PHY state after partial shutdown
  * @reconnect_pending: core is live, retry only the gadget
+ * @core_exiting: core shutdown was started and must be completed before resume
+ * @usb2_phy_inited: USB2 generic PHYs initialized by the core
+ * @usb3_phy_inited: USB3 generic PHYs initialized by the core
+ * @usb2_phy_powered: USB2 generic PHYs powered on by the core
+ * @usb3_phy_powered: USB3 generic PHYs powered on by the core
+ * @legacy_usb_phy_on: legacy USB PHY init/shutdown callbacks are pending
  * @gadget_irq_blocked: system sleep has fenced gadget event registers
  * @otg_irq: IRQ number for OTG IRQs
  * @current_otg_role: current role of operation while using the OTG block
@@ -1284,7 +1289,12 @@ struct dwc3 {
 	u32			irq_gadget;
 	bool			gadget_irq_blocked;
 	bool			reconnect_pending;
-	int			phy_exit_error;
+	bool			core_exiting;
+	bool			legacy_usb_phy_on;
+	u16			usb2_phy_inited;
+	u8			usb3_phy_inited;
+	u16			usb2_phy_powered;
+	u8			usb3_phy_powered;
 	u32			otg_irq;
 	u32			current_otg_role;
 	u32			desired_otg_role;

@@ -824,25 +824,34 @@ static int dwc3_phy_setup(struct dwc3 *dwc)
 	return 0;
 }
 
+static int dwc3_phy_exit(struct dwc3 *dwc);
+static int dwc3_phy_power_off(struct dwc3 *dwc);
+
 static int dwc3_phy_init(struct dwc3 *dwc)
 {
 	int ret;
 	int i;
-	int j;
 
 	usb_phy_init(dwc->usb2_phy);
 	usb_phy_init(dwc->usb3_phy);
+	dwc->legacy_usb_phy_on = true;
 
 	for (i = 0; i < dwc->num_usb2_ports; i++) {
+		if (dwc->usb2_phy_inited & BIT(i))
+			continue;
 		ret = phy_init(dwc->usb2_generic_phy[i]);
 		if (ret < 0)
-			goto err_exit_usb2_phy;
+			goto err_exit_phy;
+		dwc->usb2_phy_inited |= BIT(i);
 	}
 
-	for (j = 0; j < dwc->num_usb3_ports; j++) {
-		ret = phy_init(dwc->usb3_generic_phy[j]);
+	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		if (dwc->usb3_phy_inited & BIT(i))
+			continue;
+		ret = phy_init(dwc->usb3_generic_phy[i]);
 		if (ret < 0)
-			goto err_exit_usb3_phy;
+			goto err_exit_phy;
+		dwc->usb3_phy_inited |= BIT(i);
 	}
 
 	/*
@@ -866,105 +875,124 @@ static int dwc3_phy_init(struct dwc3 *dwc)
 
 	return 0;
 
-err_exit_usb3_phy:
-	while (--j >= 0)
-		phy_exit(dwc->usb3_generic_phy[j]);
-
-err_exit_usb2_phy:
-	while (--i >= 0)
-		phy_exit(dwc->usb2_generic_phy[i]);
-
-	usb_phy_shutdown(dwc->usb3_phy);
-	usb_phy_shutdown(dwc->usb2_phy);
-
+err_exit_phy:
+	if (dwc3_phy_exit(dwc))
+		dev_err(dwc->dev, "PHY cleanup after init failure failed\n");
 	return ret;
 }
 
 static int dwc3_phy_exit(struct dwc3 *dwc)
 {
-	int i, ret;
+	int i, ret, first_err = 0;
 
 	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		if (!(dwc->usb3_phy_inited & BIT(i)))
+			continue;
 		ret = phy_exit(dwc->usb3_generic_phy[i]);
 		if (ret) {
-			dwc->phy_exit_error = ret;
-			return ret;
+			if (!first_err)
+				first_err = ret;
+			continue;
 		}
+		dwc->usb3_phy_inited &= ~BIT(i);
 	}
 
 	for (i = 0; i < dwc->num_usb2_ports; i++) {
+		if (!(dwc->usb2_phy_inited & BIT(i)))
+			continue;
 		ret = phy_exit(dwc->usb2_generic_phy[i]);
 		if (ret) {
-			dwc->phy_exit_error = ret;
-			return ret;
+			if (!first_err)
+				first_err = ret;
+			continue;
 		}
+		dwc->usb2_phy_inited &= ~BIT(i);
 	}
 
-	usb_phy_shutdown(dwc->usb3_phy);
-	usb_phy_shutdown(dwc->usb2_phy);
-	return 0;
+	if (!first_err && dwc->legacy_usb_phy_on) {
+		usb_phy_shutdown(dwc->usb3_phy);
+		usb_phy_shutdown(dwc->usb2_phy);
+		dwc->legacy_usb_phy_on = false;
+	}
+
+	return first_err;
 }
 
 static int dwc3_phy_power_on(struct dwc3 *dwc)
 {
+	bool had_power = dwc->usb2_phy_powered || dwc->usb3_phy_powered;
 	int ret;
 	int i;
-	int j;
 
-	usb_phy_set_suspend(dwc->usb2_phy, 0);
-	usb_phy_set_suspend(dwc->usb3_phy, 0);
-
-	for (i = 0; i < dwc->num_usb2_ports; i++) {
-		ret = phy_power_on(dwc->usb2_generic_phy[i]);
-		if (ret < 0)
-			goto err_power_off_usb2_phy;
+	if (!had_power) {
+		usb_phy_set_suspend(dwc->usb2_phy, 0);
+		usb_phy_set_suspend(dwc->usb3_phy, 0);
 	}
 
-	for (j = 0; j < dwc->num_usb3_ports; j++) {
-		ret = phy_power_on(dwc->usb3_generic_phy[j]);
+	for (i = 0; i < dwc->num_usb2_ports; i++) {
+		if (dwc->usb2_phy_powered & BIT(i))
+			continue;
+		ret = phy_power_on(dwc->usb2_generic_phy[i]);
 		if (ret < 0)
-			goto err_power_off_usb3_phy;
+			goto err_power_off_phy;
+		dwc->usb2_phy_powered |= BIT(i);
+	}
+
+	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		if (dwc->usb3_phy_powered & BIT(i))
+			continue;
+		ret = phy_power_on(dwc->usb3_generic_phy[i]);
+		if (ret < 0)
+			goto err_power_off_phy;
+		dwc->usb3_phy_powered |= BIT(i);
 	}
 
 	return 0;
 
-err_power_off_usb3_phy:
-	while (--j >= 0)
-		phy_power_off(dwc->usb3_generic_phy[j]);
-
-err_power_off_usb2_phy:
-	while (--i >= 0)
-		phy_power_off(dwc->usb2_generic_phy[i]);
-
-	usb_phy_set_suspend(dwc->usb3_phy, 1);
-	usb_phy_set_suspend(dwc->usb2_phy, 1);
-
+err_power_off_phy:
+	if (dwc3_phy_power_off(dwc))
+		dev_err(dwc->dev, "PHY power-off cleanup failed\n");
 	return ret;
 }
 
 static int dwc3_phy_power_off(struct dwc3 *dwc)
 {
-	int i, ret;
+	bool any = dwc->usb2_phy_powered || dwc->usb3_phy_powered;
+	int i, ret, first_err = 0;
+
+	if (!any)
+		return 0;
 
 	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		if (!(dwc->usb3_phy_powered & BIT(i)))
+			continue;
 		ret = phy_power_off(dwc->usb3_generic_phy[i]);
 		if (ret) {
-			dwc->phy_exit_error = ret;
-			return ret;
+			if (!first_err)
+				first_err = ret;
+			continue;
 		}
+		dwc->usb3_phy_powered &= ~BIT(i);
 	}
 
 	for (i = 0; i < dwc->num_usb2_ports; i++) {
+		if (!(dwc->usb2_phy_powered & BIT(i)))
+			continue;
 		ret = phy_power_off(dwc->usb2_generic_phy[i]);
 		if (ret) {
-			dwc->phy_exit_error = ret;
-			return ret;
+			if (!first_err)
+				first_err = ret;
+			continue;
 		}
+		dwc->usb2_phy_powered &= ~BIT(i);
 	}
 
-	usb_phy_set_suspend(dwc->usb3_phy, 1);
-	usb_phy_set_suspend(dwc->usb2_phy, 1);
-	return 0;
+	if (!first_err) {
+		usb_phy_set_suspend(dwc->usb3_phy, 1);
+		usb_phy_set_suspend(dwc->usb2_phy, 1);
+	}
+
+	return first_err;
 }
 
 static int dwc3_clk_enable(struct dwc3 *dwc)
@@ -1017,20 +1045,20 @@ int dwc3_core_exit(struct dwc3 *dwc)
 {
 	int ret;
 
-	if (dwc->phy_exit_error)
-		return dwc->phy_exit_error;
+	dwc->core_exiting = true;
 	dwc3_event_buffers_cleanup(dwc);
 	ret = dwc3_phy_power_off(dwc);
 	if (!ret)
 		ret = dwc3_phy_exit(dwc);
 	if (ret) {
 		WRITE_ONCE(dwc->gadget_irq_blocked, true);
-		dev_err(dwc->dev, "PHY shutdown incomplete: %d\n", ret);
+		dev_err(dwc->dev, "PHY shutdown incomplete (retryable): %d\n", ret);
 		return ret;
 	}
 	dwc->reconnect_pending = false;
 	dwc3_clk_disable(dwc);
 	reset_control_assert(dwc->reset);
+	dwc->core_exiting = false;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(dwc3_core_exit);
@@ -2516,7 +2544,17 @@ void dwc3_core_remove(struct dwc3 *dwc)
 	dwc3_core_exit_mode(dwc);
 	dwc3_debugfs_exit(dwc);
 
-	dwc3_core_exit(dwc);
+	if (dwc3_core_exit(dwc)) {
+		/*
+		 * Do not leave core clocks/reset enabled on device removal even
+		 * if a PHY refused to shut down; the PHY driver owns its
+		 * remaining supply cleanup on remove/reprobe.
+		 */
+		dev_err(dwc->dev, "forcing core clock/reset cleanup on remove\n");
+		dwc3_clk_disable(dwc);
+		reset_control_assert(dwc->reset);
+		dwc->core_exiting = false;
+	}
 	dwc3_ulpi_exit(dwc);
 
 	pm_runtime_allow(dwc->dev);
@@ -2580,10 +2618,15 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 	int i;
 	int ret;
 
-	if (dwc->phy_exit_error)
-		return dwc->phy_exit_error;
 	if (dwc->reconnect_pending)
 		return -EBUSY;
+	if (dwc->core_exiting) {
+		if (!PMSG_IS_AUTO(msg)) {
+			WRITE_ONCE(dwc->gadget_irq_blocked, true);
+			synchronize_irq(dwc->irq_gadget);
+		}
+		return dwc3_core_exit(dwc);
+	}
 
 	if (!pm_runtime_suspended(dwc->dev) && !PMSG_IS_AUTO(msg)) {
 		dwc->susphy_state = (dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)) &
@@ -2667,8 +2710,11 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg, int *reconnect
 	u32		reg;
 	int		i;
 
-	if (dwc->phy_exit_error)
-		return dwc->phy_exit_error;
+	if (dwc->core_exiting) {
+		ret = dwc3_core_exit(dwc);
+		if (ret)
+			return ret;
+	}
 	switch (dwc->current_dr_role) {
 	case DWC3_GCTL_PRTCAP_DEVICE:
 		if (dwc->reconnect_pending)

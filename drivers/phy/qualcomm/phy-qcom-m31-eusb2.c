@@ -115,7 +115,6 @@ static const struct regulator_bulk_data m31_eusb_phy_vregs[] = {
 #define M31_EUSB_NUM_VREGS		ARRAY_SIZE(m31_eusb_phy_vregs)
 
 struct m31eusb2_phy {
-	int exit_error;
 	struct phy			 *phy;
 	void __iomem			 *base;
 	const struct m31_eusb2_priv_data *data;
@@ -127,6 +126,9 @@ struct m31eusb2_phy {
 
 	struct phy			 *repeater;
 	bool				 needs_refclk_settle;
+	bool				 supplies_on;
+	bool				 repeater_on;
+	bool				 clk_on;
 };
 
 static int m31eusb2_phy_write_readback(void __iomem *base, u32 offset,
@@ -181,14 +183,52 @@ static int m31eusb2_phy_set_mode(struct phy *uphy, enum phy_mode mode, int submo
 	return phy_set_mode_ext(phy->repeater, mode, submode);
 }
 
+static int m31eusb2_disable_supplies(struct m31eusb2_phy *phy)
+{
+	int ret;
+
+	if (phy->refgen.supply) {
+		if (!phy->refgen.held)
+			return 0;
+		return qcom_phy_refgen_disable(&phy->refgen, phy->vregs);
+	}
+	if (!phy->supplies_on)
+		return 0;
+	ret = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
+	if (!ret)
+		phy->supplies_on = false;
+	return ret;
+}
+
+static int m31eusb2_phy_cleanup(struct m31eusb2_phy *phy)
+{
+	int ret;
+
+	if (phy->repeater_on) {
+		ret = phy_exit(phy->repeater);
+		if (ret)
+			return ret;
+		phy->repeater_on = false;
+	}
+	if (phy->clk_on) {
+		clk_disable_unprepare(phy->clk);
+		phy->clk_on = false;
+	}
+	return m31eusb2_disable_supplies(phy);
+}
+
 static int m31eusb2_phy_init(struct phy *uphy)
 {
 	struct m31eusb2_phy *phy = phy_get_drvdata(uphy);
 	const struct m31_eusb2_priv_data *data = phy->data;
 	int ret, err;
 
-	if (phy->exit_error)
-		return phy->exit_error;
+	/* Finish any incomplete unwind from a previous failed init/exit. */
+	ret = m31eusb2_phy_cleanup(phy);
+	if (ret) {
+		dev_err(&uphy->dev, "previous PHY cleanup incomplete: %d\n", ret);
+		return ret;
+	}
 
 	if (phy->refgen.supply)
 		ret = qcom_phy_refgen_enable(&uphy->dev, &phy->refgen, phy->vregs,
@@ -199,18 +239,22 @@ static int m31eusb2_phy_init(struct phy *uphy)
 		dev_err(&uphy->dev, "failed to enable regulator, %d\n", ret);
 		return ret;
 	}
+	if (!phy->refgen.supply)
+		phy->supplies_on = true;
 
 	ret = phy_init(phy->repeater);
 	if (ret) {
 		dev_err(&uphy->dev, "repeater init failed. %d\n", ret);
-		goto disable_vreg;
+		goto err_cleanup;
 	}
+	phy->repeater_on = true;
 
 	ret = clk_prepare_enable(phy->clk);
 	if (ret) {
 		dev_err(&uphy->dev, "failed to enable ref clock, %d\n", ret);
-		goto disable_repeater;
+		goto err_cleanup;
 	}
+	phy->clk_on = true;
 
 	/* Allow the Kaanapali reference clock to settle before asserting BCR. */
 	if (phy->needs_refclk_settle)
@@ -219,7 +263,7 @@ static int m31eusb2_phy_init(struct phy *uphy)
 	ret = reset_control_assert(phy->reset);
 	if (ret) {
 		dev_err(uphy->dev.parent, "failed to assert PHY reset: %d\n", ret);
-		goto disable_clk;
+		goto err_cleanup;
 	}
 	if (phy->needs_refclk_settle)
 		usleep_range(100, 150);
@@ -229,50 +273,36 @@ static int m31eusb2_phy_init(struct phy *uphy)
 	ret = reset_control_deassert(phy->reset);
 	if (ret) {
 		dev_err(uphy->dev.parent, "failed to deassert PHY reset: %d\n", ret);
-		goto disable_clk;
+		goto err_cleanup;
 	}
 
 	ret = m31eusb2_phy_write_sequence(phy, data->setup_seq, data->setup_seq_nregs);
 	if (ret)
-		goto disable_clk;
+		goto err_cleanup;
 	ret = m31eusb2_phy_write_readback(phy->base, USB_PHY_HS_PHY_CTRL_COMMON0,
 					  FSEL, FIELD_PREP(FSEL, data->fsel));
 	if (ret)
-		goto disable_clk;
+		goto err_cleanup;
 	ret = m31eusb2_phy_write_sequence(phy, data->override_seq, data->override_seq_nregs);
 	if (ret)
-		goto disable_clk;
+		goto err_cleanup;
 	ret = m31eusb2_phy_write_sequence(phy, data->reset_seq, data->reset_seq_nregs);
 	if (ret)
-		goto disable_clk;
+		goto err_cleanup;
 
 	/* Reapply the last successful device mode after repeater power loss. */
 	if (phy_get_mode(uphy) == PHY_MODE_USB_DEVICE) {
 		ret = phy_set_mode(phy->repeater, PHY_MODE_USB_DEVICE);
 		if (ret)
-			goto disable_clk;
+			goto err_cleanup;
 	}
 
 	return 0;
 
-disable_clk:
-	clk_disable_unprepare(phy->clk);
-disable_repeater:
-	/* A failed exit keeps the repeater's init_count. Don't reuse it. */
-	phy->exit_error = phy_exit(phy->repeater);
-	if (phy->exit_error)
-		dev_err(&uphy->dev, "repeater cleanup failed: %d\n", phy->exit_error);
-disable_vreg:
-	if (phy->refgen.supply) {
-		err = qcom_phy_refgen_disable(&phy->refgen, phy->vregs);
-	} else {
-		err = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
-		if (!phy->exit_error)
-			phy->exit_error = err;
-	}
+err_cleanup:
+	err = m31eusb2_phy_cleanup(phy);
 	if (err)
-		dev_err(&uphy->dev, "supply cleanup failed: %d\n", err);
-
+		dev_err(&uphy->dev, "partial eUSB2 cleanup (retryable): %d\n", err);
 	return ret;
 }
 
@@ -281,24 +311,20 @@ static int m31eusb2_phy_exit(struct phy *uphy)
 	struct m31eusb2_phy *phy = phy_get_drvdata(uphy);
 	int ret;
 
-	/* phy_exit keeps init_count on error. Never put a stage twice. */
-	if (phy->exit_error)
-		return phy->exit_error;
-	clk_disable_unprepare(phy->clk);
-	if (phy->refgen.supply) {
-		ret = phy_exit(phy->repeater);
-		if (!ret)
-			ret = qcom_phy_refgen_disable(&phy->refgen, phy->vregs);
-	} else {
-		ret = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
-		if (!ret)
-			ret = phy_exit(phy->repeater);
-	}
-	if (ret) {
-		phy->exit_error = ret;
-		dev_err(&uphy->dev, "partial eUSB2 shutdown, reprobe required: %d\n", ret);
-	}
+	ret = m31eusb2_phy_cleanup(phy);
+	if (ret)
+		dev_err(&uphy->dev, "partial eUSB2 shutdown (retryable): %d\n", ret);
 	return ret;
+}
+
+static void m31eusb2_phy_devm_cleanup(void *data)
+{
+	struct m31eusb2_phy *phy = data;
+	int ret;
+
+	ret = m31eusb2_phy_cleanup(phy);
+	if (ret)
+		dev_err(&phy->phy->dev, "remove cleanup incomplete: %d\n", ret);
 }
 
 static const struct phy_ops m31eusb2_phy_gen_ops = {
@@ -366,8 +392,10 @@ static int m31eusb2_phy_probe(struct platform_device *pdev)
 				     "failed to get repeater\n");
 
 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+	if (IS_ERR(phy_provider))
+		return PTR_ERR(phy_provider);
 
-	return PTR_ERR_OR_ZERO(phy_provider);
+	return devm_add_action_or_reset(dev, m31eusb2_phy_devm_cleanup, phy);
 }
 
 static const struct m31_eusb2_priv_data m31_eusb_v1_data = {

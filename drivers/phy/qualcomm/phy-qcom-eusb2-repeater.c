@@ -68,8 +68,8 @@ struct eusb2_repeater {
 	struct phy *phy;
 	struct regulator_bulk_data *vregs;
 	const struct eusb2_repeater_cfg *cfg;
-	bool undo_enable;
-	int exit_error;
+	bool vregs_on;
+	bool rptr_owned;
 };
 
 static const char * const pm8550b_vreg_l[] = {
@@ -231,6 +231,25 @@ static int eusb2_repeater_disable(struct eusb2_repeater *rptr)
 	return (val & EUSB2_RPTR_EN) ? -EIO : 0;
 }
 
+static int eusb2_repeater_cleanup(struct eusb2_repeater *rptr)
+{
+	int ret;
+
+	if (rptr->rptr_owned) {
+		ret = eusb2_repeater_disable(rptr);
+		if (ret)
+			return ret;
+		rptr->rptr_owned = false;
+	}
+	if (rptr->vregs_on) {
+		ret = regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
+		if (ret)
+			return ret;
+		rptr->vregs_on = false;
+	}
+	return 0;
+}
+
 static int eusb2_repeater_init(struct phy *phy)
 {
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
@@ -238,25 +257,20 @@ static int eusb2_repeater_init(struct phy *phy)
 	bool changed = false;
 	int i, ret, err;
 
-	if (rptr->exit_error)
-		return rptr->exit_error;
+	/* Finish any incomplete unwind from a previous failed init/exit. */
+	ret = eusb2_repeater_cleanup(rptr);
+	if (ret)
+		return ret;
 
-	if (rptr->undo_enable) {
-		/* The previous init kept both rails for this cleanup. */
-		ret = eusb2_repeater_disable(rptr);
-		if (ret)
-			return ret;
-		rptr->undo_enable = false;
-	} else {
-		ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
-		if (ret)
-			return ret;
-	}
+	ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
+	if (ret)
+		return ret;
+	rptr->vregs_on = true;
 
 	ret = regmap_update_bits_check(regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN,
 				       EUSB2_RPTR_EN, &changed);
 	if (ret)
-		goto disable_vregs;
+		goto err_cleanup;
 
 	/* Apply the board setting or its PMIC default once per field. */
 	for (i = 0; i < ARRAY_SIZE(eusb2_tunes); i++) {
@@ -264,29 +278,28 @@ static int eusb2_repeater_init(struct phy *phy)
 		if (ret) {
 			dev_err(rptr->dev, "failed to tune register %#x: %d\n",
 				eusb2_tunes[i].reg, ret);
-			goto disable_vregs;
+			goto err_cleanup;
 		}
 	}
 
 	ret = eusb2_repeater_wait_ready(rptr);
-	if (!ret)
-		return 0;
-	dev_err(rptr->dev, "failed to obtain repeater ready status: %d\n", ret);
-
-disable_vregs:
-	/* On failed init undo only an enable we actually changed. */
-	if (changed && eusb2_repeater_is_ylp(rptr)) {
-		err = eusb2_repeater_disable(rptr);
-		if (err) {
-			rptr->undo_enable = true;
-			dev_err(rptr->dev, "failed to undo repeater enable: %d\n", err);
-			return ret;
-		}
+	if (ret) {
+		dev_err(rptr->dev, "failed to obtain repeater ready status: %d\n", ret);
+		goto err_cleanup;
 	}
 
-	rptr->exit_error = regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
-	if (rptr->exit_error)
-		dev_err(rptr->dev, "supply cleanup failed: %d\n", rptr->exit_error);
+	if (eusb2_repeater_is_ylp(rptr))
+		rptr->rptr_owned = true;
+	return 0;
+
+err_cleanup:
+	/* On failed init undo only an enable we actually changed on YLP. */
+	if (changed && eusb2_repeater_is_ylp(rptr))
+		rptr->rptr_owned = true;
+	err = eusb2_repeater_cleanup(rptr);
+	if (err)
+		dev_err(rptr->dev, "repeater cleanup incomplete (retryable): %d\n",
+			err);
 	return ret;
 }
 
@@ -323,13 +336,20 @@ static int eusb2_repeater_exit(struct phy *phy)
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
 	int ret;
 
-	if (eusb2_repeater_is_ylp(rptr)) {
-		ret = eusb2_repeater_disable(rptr);
-		if (ret)
-			return ret;
-	}
+	ret = eusb2_repeater_cleanup(rptr);
+	if (ret)
+		dev_err(rptr->dev, "partial repeater shutdown (retryable): %d\n", ret);
+	return ret;
+}
 
-	return regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
+static void eusb2_repeater_devm_cleanup(void *data)
+{
+	struct eusb2_repeater *rptr = data;
+	int ret;
+
+	ret = eusb2_repeater_cleanup(rptr);
+	if (ret)
+		dev_err(rptr->dev, "remove cleanup incomplete: %d\n", ret);
 }
 
 static const struct phy_ops eusb2_repeater_ops = {
@@ -400,7 +420,7 @@ static int eusb2_repeater_probe(struct platform_device *pdev)
 	if (IS_ERR(phy_provider))
 		return PTR_ERR(phy_provider);
 
-	return 0;
+	return devm_add_action_or_reset(dev, eusb2_repeater_devm_cleanup, rptr);
 }
 
 static const struct of_device_id eusb2_repeater_of_match_table[] = {
