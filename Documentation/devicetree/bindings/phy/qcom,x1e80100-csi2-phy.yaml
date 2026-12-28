@@ -4,15 +4,15 @@
 $id: http://devicetree.org/schemas/phy/qcom,x1e80100-csi2-phy.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Qualcomm X1E80100 SoC CSI2 PHY
+title: Qualcomm X1E80100, Glymur and Kaanapali CSI2 PHY
 
 maintainers:
   - Bryan O'Donoghue <bod@kernel.org>
 
 description:
-  Qualcomm MIPI CSI2 C-PHY/D-PHY combination PHY. Connects MIPI CSI2 sensors
-  to Qualcomm's Camera CSI Decoder. The PHY supports both C-PHY and D-PHY
-  modes.
+  Qualcomm MIPI CSI2 C-PHY/D-PHY combination PHY found on X1E80100, Glymur
+  and Kaanapali SoCs. Connects MIPI CSI2 sensors to Qualcomm's Camera CSI
+  Decoder. The PHY supports both C-PHY and D-PHY modes.
 
 properties:
   compatible:
