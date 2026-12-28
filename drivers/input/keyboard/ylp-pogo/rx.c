@@ -32,6 +32,7 @@ struct pogo_rx {
 	struct reply jobs[32];
 	unsigned int first, pending;
 	int fault;
+	u8 power_retries;
 	bool greeted, identified, saw_descriptor, waiting, legacy;
 	u16 host_seq;
 	u64 ack_tx, hello_tx, legacy_tx;
@@ -497,6 +498,23 @@ static void pogo_state(struct pogo_rx *r, bool attached, bool ready)
 		r->edges++;
 	if (p && p->power) {
 		if (attached && r->attached) {
+			/* Supplier may become ready after the first edge; retry briefly. */
+			if (!r->ready && r->power_retries < 20) {
+				r->power_retries++;
+				ret = p->power(p, true);
+				if (!ret && p->power_good(p)) {
+					r->fault = 0;
+					r->ready = true;
+					r->power_retries = 0;
+					mod_delayed_work(system_wq, &r->fallback,
+							 msecs_to_jiffies(9000));
+				} else {
+					r->fault = ret ?: -EIO;
+					p->power(p, false);
+					mod_delayed_work(system_wq, &p->settle,
+							 msecs_to_jiffies(50));
+				}
+			}
 			if (r->pending)
 				schedule_delayed_work(&r->tx, 0);
 			return;
@@ -504,12 +522,14 @@ static void pogo_state(struct pogo_rx *r, bool attached, bool ready)
 		if (!attached && r->attached) {
 			cancel_delayed_work(&r->fallback);
 			r->pending = 0;
+			r->power_retries = 0;
 			ret = p->power(p, false);
 			if (ret)
 				r->fault = ret;
 		}
 		if (attached) {
 			r->fault = 0;
+			r->power_retries = 0;
 			r->host_seq = 0;
 			r->greeted = r->identified = r->saw_descriptor = false;
 			r->waiting = r->legacy = false;
@@ -518,6 +538,9 @@ static void pogo_state(struct pogo_rx *r, bool attached, bool ready)
 			if (!ready) {
 				r->fault = ret ?: -EIO;
 				p->power(p, false);
+				r->power_retries = 1;
+				mod_delayed_work(system_wq, &p->settle,
+						 msecs_to_jiffies(50));
 			} else {
 				mod_delayed_work(system_wq, &r->fallback, msecs_to_jiffies(9000));
 			}
