@@ -4859,11 +4859,12 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	bool ready, sent, dc_capable;
 	u32 session;
 	int ret_online, ret_type, ret_real, rc12, rc13, dc_rc;
-	unsigned long delay;
+	unsigned long delay = YLP_DC_AUTO_POLL_MS;
 
-	if (!battmgr->service_up || !battmgr->oem_enabled ||
-	    !battmgr->oem_dc_auto_enabled)
+	if (!battmgr->oem_enabled || !battmgr->oem_dc_auto_enabled)
 		return;
+	if (!battmgr->service_up)
+		goto reschedule;
 
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
 	ready = battmgr->oem_up && !battmgr->oem_faulted &&
@@ -5065,6 +5066,10 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 	}
 	if (up && battmgr->oem_enabled && !battmgr->oem_attempted)
 		mod_delayed_work(system_freezable_wq, &battmgr->oem_announce, HZ);
+	if (up && battmgr->oem_enabled && battmgr->oem_dc_auto_enabled &&
+	    battmgr->oem_dc_work_inited)
+		mod_delayed_work(system_freezable_wq, &battmgr->oem_dc_work,
+				 msecs_to_jiffies(YLP_DC_AUTO_POLL_MS));
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 }
 
