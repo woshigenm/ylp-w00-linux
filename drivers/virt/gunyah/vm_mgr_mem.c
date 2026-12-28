@@ -110,10 +110,14 @@ void gunyah_mem_pool_notify_parcel(struct gunyah_rm_mem_parcel *parcel,
 		 * folio that is only partially shared.
 		 */
 		while (addr < end) {
-			struct folio *folio = pfn_folio(PHYS_PFN(addr));
-			u64 fstart = (u64)folio_pfn(folio) << PAGE_SHIFT;
-			u64 fsize = folio_size(folio);
-			u64 cover_end;
+			struct folio *folio;
+			u64 fstart, fsize, cover_end;
+
+			if (WARN_ON_ONCE(!pfn_valid(PHYS_PFN(addr))))
+				break;
+			folio = pfn_folio(PHYS_PFN(addr));
+			fstart = (u64)folio_pfn(folio) << PAGE_SHIFT;
+			fsize = folio_size(folio);
 
 			if (WARN_ON_ONCE(!fsize || addr < fstart))
 				break;

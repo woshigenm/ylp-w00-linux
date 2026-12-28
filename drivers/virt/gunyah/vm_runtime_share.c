@@ -18,6 +18,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/overflow.h>
 #include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -420,7 +421,7 @@ gunyah_runtime_build_dmabuf(int dmabuf_fd, u64 offset, u64 size,
 	skip = offset;
 	remain = size;
 	for_each_sgtable_dma_sg(sgt, sg, i) {
-		u64 phys, take, len;
+		u64 phys, take, len, phys_end;
 
 		if (!remain)
 			break;
@@ -432,8 +433,11 @@ gunyah_runtime_build_dmabuf(int dmabuf_fd, u64 offset, u64 size,
 		}
 		phys += skip;
 		take = min_t(u64, len - skip, remain);
-		if (!IS_ALIGNED(phys, PAGE_SIZE) || !IS_ALIGNED(take, PAGE_SIZE)) {
-			pr_err("runtime SHARE_DMABUF label=%u: unaligned SG phys=%#llx len=%#llx\n",
+		if (!IS_ALIGNED(phys, PAGE_SIZE) || !IS_ALIGNED(take, PAGE_SIZE) ||
+		    check_add_overflow(phys, take, &phys_end) ||
+		    !take || !pfn_valid(PHYS_PFN(phys)) ||
+		    !pfn_valid(PHYS_PFN(phys_end - 1))) {
+			pr_err("runtime SHARE_DMABUF label=%u: invalid SG phys=%#llx len=%#llx\n",
 			       label, phys, take);
 			ret = -EINVAL;
 			goto err_free_rp;
