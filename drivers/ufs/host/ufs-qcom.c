@@ -893,26 +893,40 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 static bool ufs_qcom_mcq_state_valid(struct ufs_hba *hba)
 {
 	struct ufs_hw_queue *hwq;
-	u32 attr;
+	u32 attr, qsize;
 	int i;
 
 	for (i = 0; i < hba->nr_hw_queues; i++) {
 		hwq = &hba->uhq[i];
+		if (!hwq->max_entries)
+			return false;
+		qsize = hwq->max_entries *
+			(sizeof(struct utp_transfer_req_desc) / sizeof(u32)) - 1;
 
 		attr = ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQATTR, i));
-		if (!(attr & BIT(31)) ||
-		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQLBA, i)) !=
+		if (attr != (BIT(31) | qsize | (i << 16)))
+			return false;
+		if (ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQLBA, i)) !=
 			    lower_32_bits(hwq->sqe_dma_addr) ||
 		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQUBA, i)) !=
-			    upper_32_bits(hwq->sqe_dma_addr))
+			    upper_32_bits(hwq->sqe_dma_addr) ||
+		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQDAO, i)) !=
+			    ufshcd_mcq_opr_offset(hba, OPR_SQD, i) ||
+		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_SQISAO, i)) !=
+			    ufshcd_mcq_opr_offset(hba, OPR_SQIS, i))
 			return false;
 
 		attr = ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQATTR, i));
-		if (!(attr & BIT(31)) ||
-		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQLBA, i)) !=
+		if (attr != (BIT(31) | qsize))
+			return false;
+		if (ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQLBA, i)) !=
 			    lower_32_bits(hwq->cqe_dma_addr) ||
 		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQUBA, i)) !=
-			    upper_32_bits(hwq->cqe_dma_addr))
+			    upper_32_bits(hwq->cqe_dma_addr) ||
+		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQDAO, i)) !=
+			    ufshcd_mcq_opr_offset(hba, OPR_CQD, i) ||
+		    ufsmcq_readl(hba, ufshcd_mcq_cfg_offset(REG_CQISAO, i)) !=
+			    ufshcd_mcq_opr_offset(hba, OPR_CQIS, i))
 			return false;
 	}
 
