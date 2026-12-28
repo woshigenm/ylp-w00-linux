@@ -4410,6 +4410,11 @@ static void qcom_battmgr_wls_cleanup(struct qcom_battmgr *battmgr)
 	battmgr->wls_probe_ok = false;
 }
 
+static void qcom_battmgr_wls_cleanup_action(void *data)
+{
+	qcom_battmgr_wls_cleanup(data);
+}
+
 static int qcom_battmgr_wls_probe(struct qcom_battmgr *battmgr)
 {
 	int ret;
@@ -4472,6 +4477,12 @@ static int qcom_battmgr_wls_probe(struct qcom_battmgr *battmgr)
 		ret = PTR_ERR(battmgr->wls_monitor_dev);
 		battmgr->wls_monitor_dev = NULL;
 		goto err;
+	}
+	ret = devm_add_action_or_reset(battmgr->dev,
+				       qcom_battmgr_wls_cleanup_action, battmgr);
+	if (ret) {
+		dev_warn(battmgr->dev, "YLP WLS cleanup action failed: %d\n", ret);
+		return ret;
 	}
 	battmgr->wls_probe_ok = true;
 	return 0;
