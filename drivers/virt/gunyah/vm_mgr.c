@@ -38,6 +38,7 @@
 
 static DEFINE_XARRAY(gunyah_vm_functions);
 static DEFINE_XARRAY(gunyah_auth_vm_mgr);
+static struct gunyah_auth_vm_mgr_ops generic_vm_ops;
 
 /* Number of VMs whose file is still open (from create until final put). */
 static atomic_t gunyah_active_vms = ATOMIC_INIT(0);
@@ -95,29 +96,53 @@ static struct gunyah_auth_vm_mgr *gunyah_get_auth_vm_mgr(u32 auth_type)
 	return auth_vm;
 }
 
-static void gunyah_put_auth_vm_mgr(struct gunyah_vm *ghvm)
+static void gunyah_vm_detach_auth(struct gunyah_vm *ghvm)
 {
 	struct gunyah_auth_vm_mgr *auth_vm;
 
 	auth_vm = xa_load(&gunyah_auth_vm_mgr, ghvm->auth);
-	if (!auth_vm)
-		return;
+	if (auth_vm) {
+		auth_vm->vm_detach(ghvm);
+		module_put(auth_vm->mod);
+	}
+	ghvm->auth = GUNYAH_RM_VM_AUTH_NONE;
+	ghvm->auth_vm_mgr_ops = &generic_vm_ops;
+	ghvm->auth_vm_mgr_data = NULL;
+}
 
-	auth_vm->vm_detach(ghvm);
-	module_put(auth_vm->mod);
+static void gunyah_put_auth_vm_mgr(struct gunyah_vm *ghvm)
+{
+	gunyah_vm_detach_auth(ghvm);
 }
 
 static long gunyah_vm_set_auth_type(struct gunyah_vm *ghvm,
 				struct gunyah_auth_desc *auth_desc)
 {
 	struct gunyah_auth_vm_mgr *auth_vm;
+	long ret;
 
+	down_write(&ghvm->status_lock);
+	if (ghvm->vm_status != GUNYAH_RM_VM_STATUS_NO_STATE) {
+		up_write(&ghvm->status_lock);
+		return -EINVAL;
+	}
 	auth_vm = gunyah_get_auth_vm_mgr(auth_desc->type);
-	if (IS_ERR(auth_vm))
+	if (IS_ERR(auth_vm)) {
+		up_write(&ghvm->status_lock);
 		return PTR_ERR(auth_vm);
+	}
 
-	/* The auth mgr should be populating the auth_vm_mgr_ops*/
-	return auth_vm->vm_attach(ghvm, auth_desc);
+	/* Replace any previously attached auth manager before binding. */
+	gunyah_vm_detach_auth(ghvm);
+	ret = auth_vm->vm_attach(ghvm, auth_desc);
+	if (ret) {
+		ghvm->auth = GUNYAH_RM_VM_AUTH_NONE;
+		ghvm->auth_vm_mgr_ops = &generic_vm_ops;
+		ghvm->auth_vm_mgr_data = NULL;
+		module_put(auth_vm->mod);
+	}
+	up_write(&ghvm->status_lock);
+	return ret;
 }
 
 static int gunyah_generic_pre_vm_configure(struct gunyah_vm *ghvm)
