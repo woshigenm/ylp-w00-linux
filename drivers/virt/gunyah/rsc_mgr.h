@@ -84,8 +84,8 @@ enum gunyah_rm_vm_auth_mechanism {
 
 #define GUNYAH_VM_AUTH_PARAM_PAS_ID		0
 struct gunyah_rm_vm_authenticate_param_entry {
-	u32 param_type;
-	u32 param;
+	__le32 param_type;
+	__le32 param;
 } __packed;
 
 int gunyah_rm_vm_authenticate(struct gunyah_rm *rm, u16 vmid,

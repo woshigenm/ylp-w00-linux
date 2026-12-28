@@ -126,8 +126,8 @@ static int gunyah_qtvm_authenticate(struct gunyah_vm *ghvm)
 	struct gunyah_rm_vm_authenticate_param_entry entry;
 	int ret;
 
-	entry.param_type = GUNYAH_VM_AUTH_PARAM_PAS_ID;
-	entry.param = vm->pas_id;
+	entry.param_type = cpu_to_le32(GUNYAH_VM_AUTH_PARAM_PAS_ID);
+	entry.param = cpu_to_le32(vm->pas_id);
 
 	ret = gunyah_rm_vm_authenticate(ghvm->rm, vm->vmid, 1, &entry);
 	if (ret) {

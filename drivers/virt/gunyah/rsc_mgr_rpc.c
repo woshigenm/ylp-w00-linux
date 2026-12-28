@@ -282,7 +282,7 @@ int gunyah_rm_mem_share(struct gunyah_rm *rm, struct gunyah_rm_mem_parcel *p)
 		req_header->flags |= GUNYAH_MEM_SHARE_REQ_FLAGS_APPEND;
 	req_header->label = cpu_to_le32(p->label);
 
-	acl->n_entries = cpu_to_le32(p->n_acl_entries);
+	acl->n_entries = cpu_to_le16(p->n_acl_entries);
 	memcpy(acl->entries, p->acl_entries,
 	       flex_array_size(acl, entries, p->n_acl_entries));
 
@@ -402,6 +402,8 @@ int gunyah_rm_alloc_vmid(struct gunyah_rm *rm, u16 vmid)
 	resp_payload = resp;
 	ret = le16_to_cpu(resp_payload->vmid);
 	kfree(resp);
+	if (!ret)
+		return -EINVAL;
 
 	return ret;
 }
@@ -480,11 +482,14 @@ int gunyah_rm_vm_authenticate(struct gunyah_rm *rm, u16 vmid,
 {
 	struct gunyah_rm_vm_authenticate_req_header *req_header;
 	struct gunyah_rm_vm_authenticate_param_entry *dest_entry;
-	size_t resp_payload_size;
+	size_t resp_payload_size = 0;
 	size_t req_size;
 	int err;
 	void *req_buf;
-	__le32 *resp;
+	__le32 *resp = NULL;
+
+	if (n_entries < 0 || n_entries > U16_MAX || (!entry && n_entries))
+		return -EINVAL;
 
 	req_size = sizeof(*req_header) + n_entries * sizeof(*entry);
 
@@ -493,11 +498,12 @@ int gunyah_rm_vm_authenticate(struct gunyah_rm *rm, u16 vmid,
 		return -ENOMEM;
 
 	req_header = req_buf;
-	req_header->vmid = vmid;
-	req_header->n_params = n_entries;
+	req_header->vmid = cpu_to_le16(vmid);
+	req_header->n_params = cpu_to_le16(n_entries);
 
 	dest_entry = req_buf + sizeof(*req_header);
-	memcpy(dest_entry, entry, sizeof(*entry) * n_entries);
+	if (n_entries)
+		memcpy(dest_entry, entry, sizeof(*entry) * n_entries);
 
 	err = gunyah_rm_call(rm, GUNYAH_RM_RPC_VM_AUTH_IMAGE,
 					req_buf, req_size, (void **)&resp,
@@ -607,8 +613,8 @@ int gunyah_rm_get_hyp_resources(struct gunyah_rm *rm, u16 vmid,
 	struct gunyah_rm_vm_common_vmid_req req_payload = {
 		.vmid = cpu_to_le16(vmid),
 	};
-	struct gunyah_rm_hyp_resources *resp;
-	size_t resp_size;
+	struct gunyah_rm_hyp_resources *resp = NULL;
+	size_t resp_size = 0;
 	int ret;
 
 	ret = gunyah_rm_call(rm, GUNYAH_RM_RPC_VM_GET_HYP_RESOURCES,
@@ -617,8 +623,10 @@ int gunyah_rm_get_hyp_resources(struct gunyah_rm *rm, u16 vmid,
 	if (ret)
 		return ret;
 
-	if (!resp_size)
+	if (!resp || !resp_size) {
+		kfree(resp);
 		return -EBADMSG;
+	}
 
 	if (resp_size < struct_size(resp, entries, 0) ||
 	    resp_size !=
