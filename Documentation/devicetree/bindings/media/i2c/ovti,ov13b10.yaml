@@ -75,6 +75,9 @@ required:
   - compatible
   - reg
   - clocks
+  - avdd-supply
+  - dovdd-supply
+  - dvdd-supply
   - port
 
 unevaluatedProperties: false
