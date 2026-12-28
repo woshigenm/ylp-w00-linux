@@ -58,7 +58,9 @@ struct gunyah_runtime_parcel {
 	bool has_label;
 	bool deferred;
 	bool live_accounted;
+	bool locked_vm;
 	u32 defer_count;
+	struct mm_struct *mm;
 	struct dma_buf *dmabuf;
 	struct dma_buf_attachment *attachment;
 	struct sg_table *sgt;
@@ -151,6 +153,10 @@ static bool gunyah_runtime_take_fault_unshare_defer(void)
 static void gunyah_runtime_parcel_free(struct gunyah_runtime_parcel *rp)
 {
 	gunyah_runtime_unaccount_live(rp);
+	if (rp->locked_vm) {
+		account_locked_vm(rp->mm, rp->npages, false);
+		rp->locked_vm = false;
+	}
 	if (rp->dmabuf) {
 		if (rp->sgt) {
 			dma_buf_unmap_sgt_unlocked(rp->attachment, rp->sgt,
@@ -635,6 +641,13 @@ static int gunyah_runtime_share_gup(struct gunyah_vm *ghvm, u32 label,
 		ret = PTR_ERR(rp);
 		goto unlock;
 	}
+	ret = account_locked_vm(ghvm->mm_s, rp->npages, true);
+	if (ret) {
+		gunyah_runtime_parcel_free(rp);
+		goto unlock;
+	}
+	rp->mm = ghvm->mm_s;
+	rp->locked_vm = true;
 	ret = gunyah_runtime_share_common(ghvm, rp, flags, handle);
 
 unlock:
