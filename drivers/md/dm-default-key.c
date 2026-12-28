@@ -16,19 +16,20 @@
 
 /*
  * A bio that carries an encryption context but wasn't marked with
- * BIO_SKIP_DM_DEFAULT_KEY indicates a marking gap in the layer above.  Such a
- * bio already uses a valid fscrypt key, so passing it through does not leak
- * plaintext; that keeps /data usable while the marking is being validated.
- *
- * This is a development aid: boot with dm_default_key.fail_open=0 (or write 0
- * to /sys/module/dm_default_key/parameters/fail_open) to restore the strict
- * WARN + DM_MAPIO_KILL behavior.  Flip the default to false once the
- * BIO_SKIP_DM_DEFAULT_KEY marking has been validated on real hardware.
+ * BIO_SKIP_DM_DEFAULT_KEY indicates a marking gap in the layer above.
+ * Stable builds fail it with DM_MAPIO_KILL.  Debug YLP-W00 builds default
+ * to passing it through during bring-up; boot with
+ * dm_default_key.fail_open=0 (or write 0 to
+ * /sys/module/dm_default_key/parameters/fail_open) to force strict behavior.
  */
+#ifdef CONFIG_YLP_W00_DEBUG
 static bool default_key_fail_open = true;
+#else
+static bool default_key_fail_open;
+#endif
 module_param_named(fail_open, default_key_fail_open, bool, 0644);
 MODULE_PARM_DESC(fail_open,
-		 "Pass through unmarked crypto-context bios instead of failing them (default: true)");
+		 "Pass through unmarked crypto-context bios instead of failing them (default: false, or true with CONFIG_YLP_W00_DEBUG)");
 
 /* Limit the number of stack traces dumped for unmarked bios. */
 static atomic_t default_key_unmarked = ATOMIC_INIT(0);
