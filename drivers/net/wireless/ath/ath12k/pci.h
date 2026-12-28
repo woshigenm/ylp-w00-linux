@@ -149,7 +149,6 @@ struct ath12k_pci {
 
 	u32 window_reg_addr;
 	u32 unified_fw_board_id;
-	int resume_error;
 };
 
 struct ath12k_pci_driver {

@@ -4174,9 +4174,10 @@ static int ath12k_qmi_peach_qdss_config(struct ath12k_base *ab)
 		if (ret < 0)
 			break;
 
-		ath12k_info(ab, "Peach QDSS config seg=%u rem=%u len=%u end=%u result=%u err=%u\n",
-			    req->seg_id, req->total_size, req->data_len, req->end,
-			    resp.resp.result, resp.resp.error);
+		ath12k_dbg(ab, ATH12K_DBG_QMI,
+			   "Peach QDSS config seg=%u rem=%u len=%u end=%u result=%u err=%u\n",
+			   req->seg_id, req->total_size, req->data_len, req->end,
+			   resp.resp.result, resp.resp.error);
 		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
 			ret = -EREMOTEIO;
 			break;

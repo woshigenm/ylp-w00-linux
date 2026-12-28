@@ -141,7 +141,7 @@ int ath12k_wifi7_peach_check(void)
 	if (qos != 1536 || ath12k_wifi7_hal_reo_qdesc_size(1, HAL_DESC_REO_NON_QOS_TID) != 128)
 		ret = -EINVAL;
 	if (!ret)
-		pr_info("Peach host rings=12 QoS=%u non-QoS(min)=128\n", qos);
+		pr_debug("Peach host rings=12 QoS=%u non-QoS(min)=128\n", qos);
 out:
 	kfree(hal->srng_config);
 	kfree(hal);
