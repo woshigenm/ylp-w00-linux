@@ -66,6 +66,7 @@ struct btpower_state {
 	char chipset_id[BTPOWER_CHIPSET_ID_LEN];
 	u32 soc_version;
 	bool powered;
+	bool boost_enabled;
 	bool bt_client;
 	bool uwb_client;
 };
@@ -106,11 +107,16 @@ static int btpower_set_power(struct btpower_state *st, bool on)
 
 		if (!IS_ERR_OR_NULL(st->boost)) {
 			ret = regulator_set_voltage(st->boost, 4200000, 4200000);
-			if (ret)
-				dev_warn(st->dev, "failed to set boostbypass 4.2V: %d\n", ret);
+			if (ret) {
+				dev_err(st->dev, "failed to set boostbypass 4.2V: %d\n", ret);
+				goto err_clk;
+			}
 			ret = regulator_enable(st->boost);
-			if (ret)
-				dev_warn(st->dev, "failed to enable boostbypass: %d\n", ret);
+			if (ret) {
+				dev_err(st->dev, "failed to enable boostbypass: %d\n", ret);
+				goto err_clk;
+			}
+			st->boost_enabled = true;
 		}
 
 		gpiod_set_value_cansleep(st->wl_reset, 1);
@@ -130,6 +136,12 @@ static int btpower_set_power(struct btpower_state *st, bool on)
 		gpiod_set_value_cansleep(st->bt_reset, 0);
 		usleep_range(1000, 2000);
 		gpiod_set_value_cansleep(st->wl_reset, 0);
+		if (st->boost_enabled && !IS_ERR_OR_NULL(st->boost)) {
+			ret = regulator_disable(st->boost);
+			if (ret)
+				dev_warn(st->dev, "failed to disable boostbypass: %d\n", ret);
+			st->boost_enabled = false;
+		}
 		if (!IS_ERR_OR_NULL(st->rf_clk))
 			clk_disable_unprepare(st->rf_clk);
 		regulator_bulk_disable(ARRAY_SIZE(st->vregs), st->vregs);
@@ -140,6 +152,9 @@ static int btpower_set_power(struct btpower_state *st, bool on)
 	mutex_unlock(&st->lock);
 	return 0;
 
+err_clk:
+	if (!IS_ERR_OR_NULL(st->rf_clk))
+		clk_disable_unprepare(st->rf_clk);
 err_regs:
 	regulator_bulk_disable(ARRAY_SIZE(st->vregs), st->vregs);
 out_unlock:
