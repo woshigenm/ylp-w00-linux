@@ -2911,13 +2911,12 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 						    thermal_work);
 	int temp, voltage_uv = 0;
 	int ret, ret_v, ret_c;
-	int target, max, ext_target;
+	int target, max, guard_max, ext_target;
 	int current_ma = 0;
 	u32 power_mw = 0;
 	bool ext_dc_off = false;
 
-	if (!battmgr->service_up || !battmgr->ylp_guard_enabled ||
-	    !battmgr->cooling_dev)
+	if (!battmgr->service_up || !battmgr->ylp_guard_enabled)
 		goto reschedule;
 
 	mutex_lock(&battmgr->lock);
@@ -2974,7 +2973,9 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 	}
 
 	max = battmgr->num_thermal_levels;
-	ext_target = qcom_battmgr_ylp_ext_guard_update(battmgr, max, &ext_dc_off);
+	guard_max = max > 0 ? max : 1;
+	ext_target = qcom_battmgr_ylp_ext_guard_update(battmgr, guard_max,
+						      &ext_dc_off);
 
 	qcom_battmgr_ylp_dc_guard_update(battmgr, (int)temp, true,
 					 READ_ONCE(battmgr->ylp_power_guard_off) ||
@@ -2982,26 +2983,34 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 
 	target = qcom_battmgr_ylp_guard_target((int)temp,
 					       battmgr->thermal_guard_state,
-					       max);
+					       guard_max);
 	target = max(target, ext_target);
 	if (target != battmgr->thermal_guard_state) {
-		int actual;
-
-		mutex_lock(&battmgr->thermal_lock);
-		actual = max_t(int, target, battmgr->thermal_core_level);
-		if (actual == battmgr->curr_thermal_level)
-			ret = 0;
-		else
-			ret = qcom_battmgr_apply_thermal_level(battmgr, actual);
-		if (!ret) {
+		if (!battmgr->cooling_dev || !max) {
 			battmgr->thermal_guard_state = target;
-			dev_info(battmgr->dev,
-				 "YLP battery guard temp=%u.%uC ext_state=%d guard_state=%d/%d state=%d/%d fcc=%u\n",
-				 temp / 10, temp % 10, ext_target, target, max,
-				 actual, max,
-				 battmgr->info.charge_ctrl_limit);
+			dev_warn_ratelimited(battmgr->dev,
+					     "YLP guard temp=%u.%uC ext_state=%d guard_state=%d/%d (cooling unavailable)\n",
+					     temp / 10, temp % 10, ext_target,
+					     target, guard_max);
+		} else {
+			int actual;
+
+			mutex_lock(&battmgr->thermal_lock);
+			actual = max_t(int, target, battmgr->thermal_core_level);
+			if (actual == battmgr->curr_thermal_level)
+				ret = 0;
+			else
+				ret = qcom_battmgr_apply_thermal_level(battmgr, actual);
+			if (!ret) {
+				battmgr->thermal_guard_state = target;
+				dev_info(battmgr->dev,
+					 "YLP battery guard temp=%u.%uC ext_state=%d guard_state=%d/%d state=%d/%d fcc=%u\n",
+					 temp / 10, temp % 10, ext_target,
+					 target, max, actual, max,
+					 battmgr->info.charge_ctrl_limit);
+			}
+			mutex_unlock(&battmgr->thermal_lock);
 		}
-		mutex_unlock(&battmgr->thermal_lock);
 	}
 
 reschedule:
@@ -5794,7 +5803,7 @@ setup_guard:
 	ret = qcom_battmgr_setup_cooling(battmgr);
 	if (ret)
 		dev_warn(battmgr->dev, "thermal cooling setup failed: %d\n", ret);
-	else if (battmgr->ylp_guard_enabled && battmgr->cooling_dev)
+	if (battmgr->ylp_guard_enabled)
 		mod_delayed_work(system_unbound_wq, &battmgr->thermal_work,
 				 msecs_to_jiffies(YLP_GUARD_POLL_MS));
 
