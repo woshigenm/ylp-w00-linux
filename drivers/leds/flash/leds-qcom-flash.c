@@ -972,9 +972,21 @@ static void qcom_flash_led_remove(struct platform_device *pdev)
 int qcom_flash_led_get_max_avail_current(struct led_classdev *led_cdev,
 					 int *max_current_ma)
 {
-	struct led_classdev_flash *fled_cdev = lcdev_to_flcdev(led_cdev);
-	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
+	struct led_classdev_flash *fled_cdev;
+	struct qcom_flash_led *led;
 
+	if (!led_cdev || !max_current_ma)
+		return -EINVAL;
+
+	if (led_cdev->brightness_set_blocking != qcom_flash_led_brightness_set)
+		return -EOPNOTSUPP;
+
+	fled_cdev = lcdev_to_flcdev(led_cdev);
+	if (!(led_cdev->flags & LED_DEV_CAP_FLASH) ||
+	    fled_cdev->ops != &qcom_flash_ops)
+		return -EOPNOTSUPP;
+
+	led = flcdev_to_qcom_fled(fled_cdev);
 	*max_current_ma = min_t(u32, led->max_flash_current_ma,
 				FLASH_CURRENT_MAX_UA / UA_PER_MA);
 

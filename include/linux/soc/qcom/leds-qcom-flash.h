@@ -8,7 +8,7 @@
 
 struct led_classdev;
 
-#if IS_ENABLED(CONFIG_LEDS_QCOM_FLASH)
+#if IS_REACHABLE(CONFIG_LEDS_QCOM_FLASH)
 int qcom_flash_led_get_max_avail_current(struct led_classdev *led_cdev, int *max_current_ma);
 #else
 static inline int qcom_flash_led_get_max_avail_current(struct led_classdev *led_cdev,
