@@ -94,6 +94,7 @@ static DEFINE_MUTEX(smci_mutex);
 static atomic64_t smci_txn_seq = ATOMIC64_INIT(0);
 static atomic_t smci_log_budget = ATOMIC_INIT(2000);
 static atomic_t smci_invoke_seq = ATOMIC_INIT(0);
+#ifdef CONFIG_YLP_W00_DEBUG
 static unsigned int debug_invoke;
 module_param(debug_invoke, uint, 0644);
 MODULE_PARM_DESC(debug_invoke, "Dump IB/OB buffers for 1-in/1-out invocations");
@@ -101,6 +102,9 @@ MODULE_PARM_DESC(debug_invoke, "Dump IB/OB buffers for 1-in/1-out invocations");
 unsigned int qcomtee_debug_io;
 module_param_named(debug_io, qcomtee_debug_io, uint, 0644);
 MODULE_PARM_DESC(debug_io, "Dump IO/object arguments and qcomtee callback flow");
+#else
+static const unsigned int debug_invoke;
+#endif
 
 static bool smci_log(void)
 {
@@ -130,6 +134,7 @@ static void smci_dump_user_buf(const char *tag, u64 addr, size_t size)
 	kfree(buf);
 }
 
+#ifdef CONFIG_YLP_W00_DEBUG
 static unsigned int debug_reboot_secs;
 module_param(debug_reboot_secs, uint, 0644);
 MODULE_PARM_DESC(debug_reboot_secs, "Emergency restart after N seconds (debug)");
@@ -160,6 +165,7 @@ static ssize_t smci_kick_write(struct file *file, char *buf,
 static const struct proc_ops smci_kick_pops = {
 	.proc_write_buf = smci_kick_write,
 };
+#endif
 
 static const struct file_operations smci_root_fops;
 static const struct file_operations smci_server_fops;
@@ -1538,6 +1544,7 @@ int qcomtee_smcinvoke_register(void)
 		return ret;
 	smci_registered = true;
 
+#ifdef CONFIG_YLP_W00_DEBUG
 	smci_proc_dir = proc_mkdir("qcomtee", NULL);
 	if (smci_proc_dir)
 		proc_create("kick", 0200, smci_proc_dir, &smci_kick_pops);
@@ -1547,16 +1554,19 @@ int qcomtee_smcinvoke_register(void)
 	if (debug_reboot_secs)
 		schedule_delayed_work(&smci_reboot_work,
 				      msecs_to_jiffies(debug_reboot_secs * 1000));
+#endif
 	return 0;
 }
 
 void qcomtee_smcinvoke_unregister(void)
 {
+#ifdef CONFIG_YLP_W00_DEBUG
 	cancel_delayed_work_sync(&smci_reboot_work);
 	if (smci_proc_dir) {
 		proc_remove(smci_proc_dir);
 		smci_proc_dir = NULL;
 	}
+#endif
 	if (smci_registered) {
 		misc_deregister(&smci_miscdev);
 		smci_registered = false;

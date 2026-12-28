@@ -45,7 +45,11 @@ struct qcomtee {
 extern struct qcomtee *qcomtee_global;
 extern struct device *qcomtee_dev;
 
+#ifdef CONFIG_YLP_W00_DEBUG
 extern unsigned int qcomtee_debug_io;
+#else
+#define qcomtee_debug_io 0
+#endif
 
 int qcomtee_smcinvoke_register(void);
 void qcomtee_smcinvoke_unregister(void);
