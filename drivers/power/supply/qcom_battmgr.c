@@ -2881,7 +2881,7 @@ static void qcom_battmgr_ylp_poll_work(struct work_struct *work)
 	}
 
 reschedule:
-	mod_delayed_work(system_freezable_wq, &battmgr->ylp_poll_work,
+	mod_delayed_work(system_unbound_wq, &battmgr->ylp_poll_work,
 			 msecs_to_jiffies(YLP_POLL_MS));
 }
 
@@ -2986,8 +2986,13 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 	}
 
 reschedule:
+	/*
+	 * Safety polling must keep running during s2idle charging instead of
+	 * being frozen.  PMIC GLINK requests are bounded by their own timeouts
+	 * and a failed temperature read disables direct charge conservatively.
+	 */
 	if (battmgr->service_up && battmgr->ylp_guard_enabled)
-		mod_delayed_work(system_freezable_wq, &battmgr->thermal_work,
+		mod_delayed_work(system_unbound_wq, &battmgr->thermal_work,
 				 msecs_to_jiffies(YLP_GUARD_POLL_MS));
 }
 
@@ -5010,7 +5015,7 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 
 reschedule:
 	if (battmgr->oem_enabled && battmgr->oem_dc_auto_enabled)
-		mod_delayed_work(system_freezable_wq, &battmgr->oem_dc_work,
+		mod_delayed_work(system_unbound_wq, &battmgr->oem_dc_work,
 				 msecs_to_jiffies(delay));
 }
 
@@ -5113,7 +5118,7 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		mod_delayed_work(system_freezable_wq, &battmgr->oem_announce, HZ);
 	if (up && battmgr->oem_enabled && battmgr->oem_dc_auto_enabled &&
 	    battmgr->oem_dc_work_inited)
-		mod_delayed_work(system_freezable_wq, &battmgr->oem_dc_work,
+		mod_delayed_work(system_unbound_wq, &battmgr->oem_dc_work,
 				 msecs_to_jiffies(YLP_DC_AUTO_POLL_MS));
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 }
@@ -5625,7 +5630,7 @@ setup_guard:
 	if (ret)
 		dev_warn(battmgr->dev, "thermal cooling setup failed: %d\n", ret);
 	else if (battmgr->ylp_guard_enabled && battmgr->cooling_dev)
-		mod_delayed_work(system_freezable_wq, &battmgr->thermal_work,
+		mod_delayed_work(system_unbound_wq, &battmgr->thermal_work,
 				 msecs_to_jiffies(YLP_GUARD_POLL_MS));
 
 	if (battmgr->usb_icl_set) {
@@ -5876,10 +5881,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (battmgr->oem_client)
 		pmic_glink_client_register(battmgr->oem_client);
 	if (battmgr->ylp_poll_inited)
-		mod_delayed_work(system_freezable_wq, &battmgr->ylp_poll_work,
+		mod_delayed_work(system_unbound_wq, &battmgr->ylp_poll_work,
 				 msecs_to_jiffies(YLP_POLL_MS));
 	if (battmgr->oem_client && battmgr->oem_dc_work_inited)
-		mod_delayed_work(system_freezable_wq,
+		mod_delayed_work(system_unbound_wq,
 				 &battmgr->oem_dc_work,
 				 msecs_to_jiffies(YLP_DC_AUTO_POLL_MS));
 
