@@ -715,6 +715,8 @@ static int smci_marshal_out_cb_req(struct smci_cb_txn *txn,
 			if (ret)
 				goto err;
 
+			if (a->o)
+				smci_put_oo_unshared(a->o);
 			a->o = obj;
 		}
 	}
@@ -738,10 +740,13 @@ static int smci_dispatcher_marshal_in(struct smci_cb_txn *txn,
 
 		t->type = a->type;
 		t->flags = 0;
-		if (a->type == QCOMTEE_ARG_TYPE_IO ||
-		    a->type == QCOMTEE_ARG_TYPE_OO) {
+		if (a->type == QCOMTEE_ARG_TYPE_IO) {
 			t->o = a->o;
 			a->o = NULL;
+		} else if (a->type == QCOMTEE_ARG_TYPE_OO) {
+			/* OO slots are filled by the callback response, not TEE. */
+			t->o = NULL_QCOMTEE_OBJECT;
+			a->o = NULL_QCOMTEE_OBJECT;
 		} else if (a->type == QCOMTEE_ARG_TYPE_IB ||
 			   a->type == QCOMTEE_ARG_TYPE_OB) {
 			t->b.size = a->b.size;
@@ -807,6 +812,7 @@ static void smci_cbo_notify(struct qcomtee_object_invoke_ctx *oic,
 			   QCOMTEE_OBJECT_TYPE_CB)
 			qcomtee_object_put(u[i].o);
 		qcomtee_object_put(u[i].o);
+		u[i].o = NULL;
 	}
 }
 

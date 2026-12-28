@@ -577,8 +577,10 @@ static int qcomtee_prepare_args(struct qcomtee_object_invoke_ctx *oic)
 		oic->u[i].type = QCOMTEE_ARG_TYPE_IO;
 	}
 
-	qcomtee_msg_for_each_output_object(i, msg)
+	qcomtee_msg_for_each_output_object(i, msg) {
+		oic->u[i].o = NULL_QCOMTEE_OBJECT;
 		oic->u[i].type = QCOMTEE_ARG_TYPE_OO;
+	}
 
 	/* End of Arguments. */
 	oic->u[i].type = QCOMTEE_ARG_TYPE_INV;
