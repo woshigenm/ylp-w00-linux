@@ -338,6 +338,12 @@ static int iris_hfi_gen2_handle_input_buffer(struct iris_inst *inst,
 	buf->attr &= ~BUF_ATTR_QUEUED;
 	buf->attr |= BUF_ATTR_DEQUEUED;
 
+	/* Preserve error reporting while not attaching capture-only frame flags. */
+	buf->flags = iris_hfi_gen2_get_driver_buffer_flags(inst, 0) &
+		     V4L2_BUF_FLAG_ERROR;
+	if (inst->state == IRIS_INST_ERROR)
+		buf->flags |= V4L2_BUF_FLAG_ERROR;
+
 	return 0;
 }
 
