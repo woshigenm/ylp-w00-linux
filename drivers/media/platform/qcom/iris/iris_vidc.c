@@ -43,11 +43,13 @@ static void iris_v4l2_fh_deinit(struct iris_inst *inst, struct file *filp)
 static void iris_inst_release(struct kref *kref)
 {
 	struct iris_inst *inst = container_of(kref, struct iris_inst, kref);
+	struct iris_core *core = inst->core;
 
 	mutex_destroy(&inst->ctx_q_lock);
 	mutex_destroy(&inst->lock);
 	kfree(inst->fmt_src);
 	kfree(inst->fmt_dst);
+	v4l2_device_put(&core->v4l2_dev);
 	kfree(inst);
 }
 
@@ -151,7 +153,7 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 
 int iris_open(struct file *filp)
 {
-	struct iris_core *core = video_drvdata(filp);
+	struct iris_core *core;
 	struct video_device *vdev;
 	struct iris_inst *inst;
 	u32 session_type;
@@ -165,16 +167,20 @@ int iris_open(struct file *filp)
 	else
 		return -EINVAL;
 
+	core = video_drvdata(filp);
+	v4l2_device_get(&core->v4l2_dev);
+
 	down_read(&core->pm_ref_rwsem);
 	if (core->removing) {
 		up_read(&core->pm_ref_rwsem);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto fail_v4l2_device_put;
 	}
 
 	ret = pm_runtime_resume_and_get(core->dev);
 	if (ret < 0) {
 		up_read(&core->pm_ref_rwsem);
-		return ret;
+		goto fail_v4l2_device_put;
 	}
 
 	ret = iris_core_init(core);
@@ -182,15 +188,17 @@ int iris_open(struct file *filp)
 		dev_err(core->dev, "core init failed\n");
 		pm_runtime_put_sync(core->dev);
 		up_read(&core->pm_ref_rwsem);
-		return ret;
+		goto fail_v4l2_device_put;
 	}
 
 	pm_runtime_put_sync(core->dev);
 	up_read(&core->pm_ref_rwsem);
 
 	inst = core->hfi_sys_ops->sys_get_instance();
-	if (!inst)
-		return -ENOMEM;
+	if (!inst) {
+		ret = -ENOMEM;
+		goto fail_v4l2_device_put;
+	}
 
 	inst->core = core;
 	inst->domain = session_type;
@@ -257,6 +265,8 @@ fail_v4l2_fh_deinit:
 	mutex_destroy(&inst->ctx_q_lock);
 	mutex_destroy(&inst->lock);
 	kfree(inst);
+fail_v4l2_device_put:
+	v4l2_device_put(&core->v4l2_dev);
 
 	return ret;
 }
