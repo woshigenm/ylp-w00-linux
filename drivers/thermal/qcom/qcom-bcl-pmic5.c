@@ -294,8 +294,16 @@ static int bcl_vbat_set_trip_temp(struct thermal_zone_device *tz,
 		return ret;
 	}
 
-	if (chip->data->notify_vph_source == 1)
-		blocking_notifier_call_chain(&bcl_pmic5_chain, index, &temp);
+	if (chip->data->notify_vph_source == 1) {
+		ret = notifier_to_errno(blocking_notifier_call_chain(
+						&bcl_pmic5_chain, index, &temp));
+		if (ret) {
+			dev_err(chip->dev,
+				"failed to sync VPH threshold via notifier: %d\n",
+				ret);
+			return ret;
+		}
+	}
 
 	return 0;
 }
