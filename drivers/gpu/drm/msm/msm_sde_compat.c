@@ -112,6 +112,7 @@ struct msm_sde_soft_fence {
 	struct dma_fence base;
 	spinlock_t lock;
 	struct list_head node;
+	u32 commit_id;
 	u32 trigger;
 };
 
@@ -195,6 +196,7 @@ static int msm_sde_compat_install_fence(struct drm_device *dev, u64 user_ptr,
 	fd_install(fd, sync_file->file);
 
 	spin_lock(&c->pending_lock);
+	sf->commit_id = c->fence_commit_count + 1;
 	sf->trigger = c->fence_commit_count + offset;
 	list_add_tail(&sf->node, &c->pending_fences);
 	spin_unlock(&c->pending_lock);
@@ -209,14 +211,31 @@ err_put:
 	return ret;
 }
 
-static void msm_sde_compat_signal_list(struct list_head *local)
+static void msm_sde_compat_signal_list(struct list_head *local, int error)
 {
 	struct msm_sde_soft_fence *sf, *tmp;
 
 	list_for_each_entry_safe(sf, tmp, local, node) {
 		list_del_init(&sf->node);
+		if (error)
+			dma_fence_set_error(&sf->base, error);
 		dma_fence_signal(&sf->base);
 		dma_fence_put(&sf->base);
+	}
+}
+
+static void msm_sde_compat_collect_fences(struct msm_sde_compat *c,
+					  struct list_head *local, u32 done)
+{
+	struct msm_sde_soft_fence *sf, *tmp;
+
+	lockdep_assert_held(&c->pending_lock);
+
+	list_for_each_entry_safe(sf, tmp, &c->pending_fences, node) {
+		if ((s32)(sf->trigger - done) <= 0) {
+			list_del_init(&sf->node);
+			list_add_tail(&sf->node, local);
+		}
 	}
 }
 
@@ -244,21 +263,32 @@ void msm_sde_compat_abort_fence(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_sde_compat *c = priv ? priv->sde_compat : NULL;
+	struct msm_sde_soft_fence *sf, *tmp;
+	LIST_HEAD(local);
+	u32 aborted;
 
 	if (!c)
 		return;
 
 	spin_lock(&c->pending_lock);
+	aborted = c->fence_commit_count;
 	if (c->fence_commit_count > c->fence_done_count)
 		c->fence_commit_count--;
+	list_for_each_entry_safe(sf, tmp, &c->pending_fences, node) {
+		if (sf->commit_id == aborted) {
+			list_del_init(&sf->node);
+			list_add_tail(&sf->node, &local);
+		}
+	}
 	spin_unlock(&c->pending_lock);
+
+	msm_sde_compat_signal_list(&local, -ECANCELED);
 }
 
 void msm_sde_compat_signal_fences(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_sde_compat *c = priv ? priv->sde_compat : NULL;
-	struct msm_sde_soft_fence *sf, *tmp;
 	LIST_HEAD(local);
 
 	if (!c)
@@ -267,16 +297,10 @@ void msm_sde_compat_signal_fences(struct drm_device *dev)
 	spin_lock(&c->pending_lock);
 	if (c->fence_done_count < c->fence_commit_count)
 		c->fence_done_count++;
-
-	list_for_each_entry_safe(sf, tmp, &c->pending_fences, node) {
-		if ((s32)(sf->trigger - c->fence_done_count) <= 0) {
-			list_del_init(&sf->node);
-			list_add_tail(&sf->node, &local);
-		}
-	}
+	msm_sde_compat_collect_fences(c, &local, c->fence_done_count);
 	spin_unlock(&c->pending_lock);
 
-	msm_sde_compat_signal_list(&local);
+	msm_sde_compat_signal_list(&local, 0);
 }
 
 void msm_sde_compat_flush_fences(struct drm_device *dev)
@@ -289,11 +313,24 @@ void msm_sde_compat_flush_fences(struct drm_device *dev)
 		return;
 
 	spin_lock(&c->pending_lock);
-	list_splice_init(&c->pending_fences, &local);
-	c->fence_done_count = c->fence_commit_count;
+	if (c->fence_done_count < c->fence_commit_count)
+		c->fence_done_count = c->fence_commit_count;
+	msm_sde_compat_collect_fences(c, &local, c->fence_done_count);
 	spin_unlock(&c->pending_lock);
 
-	msm_sde_compat_signal_list(&local);
+	msm_sde_compat_signal_list(&local, 0);
+}
+
+static void msm_sde_compat_cleanup(void *data)
+{
+	struct msm_sde_compat *c = data;
+	LIST_HEAD(local);
+
+	spin_lock(&c->pending_lock);
+	list_splice_init(&c->pending_fences, &local);
+	spin_unlock(&c->pending_lock);
+
+	msm_sde_compat_signal_list(&local, 0);
 }
 
 static struct msm_sde_compat *msm_sde_compat_get(struct drm_device *dev)
@@ -315,6 +352,10 @@ static struct msm_sde_compat *msm_sde_compat_get(struct drm_device *dev)
 	INIT_LIST_HEAD(&c->conns);
 	INIT_LIST_HEAD(&c->pending_fences);
 	spin_lock_init(&c->pending_lock);
+
+	if (devm_add_action_or_reset(dev->dev, msm_sde_compat_cleanup, c))
+		return NULL;
+
 	priv->sde_compat = c;
 	return c;
 }

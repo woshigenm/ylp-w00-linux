@@ -482,11 +482,21 @@ static void dpu_kms_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 {
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
 	struct drm_crtc *crtc;
+	bool flush_fences = false;
 
 	DPU_ATRACE_BEGIN("kms_complete_commit");
 
-	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask)
+	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask) {
+		if (!crtc->state->enable || !crtc->state->active ||
+		    crtc->state->active_changed)
+			flush_fences = true;
 		dpu_crtc_complete_commit(crtc);
+	}
+
+	if (flush_fences)
+		msm_sde_compat_flush_fences(dpu_kms->dev);
+	else
+		msm_sde_compat_signal_fences(dpu_kms->dev);
 
 	DPU_ATRACE_END("kms_complete_commit");
 }
