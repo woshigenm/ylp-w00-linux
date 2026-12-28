@@ -978,7 +978,6 @@ static const struct drm_ioctl_desc msm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_POWER_CTRL,      msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_DISPLAY_HINT,    msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_EARLY_EPT,       msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(MSM_GET_PID,         msm_ioctl_get_pid,      DRM_RENDER_ALLOW),
 };
 
 static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
@@ -995,38 +994,60 @@ static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
 }
 
 /*
- * DRM_IOCTL_MSM_GET_PID encodes nr 0xa1, which the generic DRM core treats as
- * the core MODE_GETCRTC ioctl (same type/nr, different size/direction).  The
- * vendor SDM userspace calls the exact 0x800c64a1 command, so intercept it
- * here before drm_ioctl() routes it to the core table.
+ * DRM_IOCTL_MSM_GET_PID encodes nr 0xa1, which is outside the driver ioctl
+ * range and collides with the core MODE_GETCRTC ioctl (same type/nr,
+ * different size/direction).  The vendor SDM userspace calls the exact
+ * 0x800c64a1 command, so intercept it before drm_ioctl() routes it to the
+ * core table.  It is only implemented on YLP-W00; reject it elsewhere rather
+ * than letting it fall through to MODE_GETCRTC.
  */
+static long msm_ioctl_get_pid_user(struct file *filp, unsigned long arg)
+{
+	struct drm_msm_get_pid args;
+	int ret;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return -ENOTTY;
+
+	if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
+		return -EFAULT;
+	ret = drm_ioctl_kernel(filp, msm_ioctl_get_pid, &args,
+			       DRM_RENDER_ALLOW);
+	if (ret)
+		return ret;
+	if (copy_to_user((void __user *)arg, &args, sizeof(args)))
+		return -EFAULT;
+
+	return 0;
+}
+
 static long msm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	if (cmd == DRM_IOCTL_MSM_GET_PID &&
-	    of_machine_is_compatible("honor,ylp-w00")) {
-		struct drm_msm_get_pid args;
-		int ret;
-
-		if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
-			return -EFAULT;
-		ret = drm_ioctl_kernel(filp, msm_ioctl_get_pid, &args,
-				       DRM_RENDER_ALLOW);
-		if (ret)
-			return ret;
-		if (copy_to_user((void __user *)arg, &args, sizeof(args)))
-			return -EFAULT;
-		return 0;
-	}
+	if (cmd == DRM_IOCTL_MSM_GET_PID)
+		return msm_ioctl_get_pid_user(filp, arg);
 
 	return drm_ioctl(filp, cmd, arg);
 }
+
+#ifdef CONFIG_COMPAT
+static long msm_compat_ioctl(struct file *filp, unsigned int cmd,
+			     unsigned long arg)
+{
+	if (cmd == DRM_IOCTL_MSM_GET_PID)
+		return msm_ioctl_get_pid_user(filp, arg);
+
+	return drm_compat_ioctl(filp, cmd, arg);
+}
+#endif
 
 static const struct file_operations fops = {
 	.owner = THIS_MODULE,
 	.open = drm_open,
 	.release = drm_release,
 	.unlocked_ioctl = msm_ioctl,
-	.compat_ioctl = drm_compat_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = msm_compat_ioctl,
+#endif
 	.poll = drm_poll,
 	.read = drm_read,
 	.llseek = noop_llseek,
