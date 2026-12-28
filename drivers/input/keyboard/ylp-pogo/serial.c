@@ -46,8 +46,12 @@ static bool power_good(struct pogo_port *p)
 {
 	struct pogo_board *b = container_of(p, struct pogo_board, port);
 
+	/*
+	 * Active mode requires the data supply in prepare(); listen mode relies on
+	 * an externally prepared link and may omit it entirely.
+	 */
 	if (!b->data)
-		return false;
+		return true;
 	return gpiod_get_raw_value_cansleep(b->enable) == 1 &&
 		regulator_is_enabled(b->data) > 0 &&
 		regulator_get_voltage(b->data) == 1800000;
