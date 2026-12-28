@@ -250,7 +250,7 @@ static int smci_fd_alloc(const char *name, const struct file_operations *fops,
 	struct file *file;
 	int fd;
 
-	fd = get_unused_fd_flags(O_RDWR);
+	fd = get_unused_fd_flags(O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		return fd;
 
@@ -1100,6 +1100,20 @@ static const struct file_operations smci_server_fops = {
 	.release = smci_server_release,
 };
 
+static void smci_close_oo_fds(struct qcomtee_arg *u,
+			      union smcinvoke_arg *u_args, u32 end)
+{
+	u32 i;
+
+	for (i = 0; i < end; i++) {
+		if (u[i].type != QCOMTEE_ARG_TYPE_OO || u[i].o)
+			continue;
+		if (u_args[i].o.fd < 0 || u_args[i].o.fd > INT_MAX)
+			continue;
+		close_fd((unsigned int)u_args[i].o.fd);
+	}
+}
+
 static long smci_process_invoke_req(struct qcomtee_object *target,
 				    unsigned int cmd, unsigned long arg)
 {
@@ -1323,6 +1337,7 @@ static long smci_process_invoke_req(struct qcomtee_object *target,
 			if (ret) {
 				u32 j;
 
+				smci_close_oo_fds(u, u_args, i);
 				for (j = i; j < total; j++) {
 					if (u[j].type ==
 					    QCOMTEE_ARG_TYPE_OO &&
@@ -1339,12 +1354,14 @@ static long smci_process_invoke_req(struct qcomtee_object *target,
 		if (total &&
 		    copy_to_user(u64_to_user_ptr(u_req.args), u_args,
 				 total * sizeof(*u_args))) {
+			smci_close_oo_fds(u, u_args, total);
 			ret = -EFAULT;
 			goto out_free_oic;
 		}
 	}
 
 	if (copy_to_user((void __user *)arg, &u_req, sizeof(u_req))) {
+		smci_close_oo_fds(u, u_args, total);
 		ret = -EFAULT;
 		goto out_free_oic;
 	}
