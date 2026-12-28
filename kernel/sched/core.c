@@ -9900,10 +9900,15 @@ static int cpu_uclamp_max_show(struct seq_file *sf, void *v)
 	return 0;
 }
 
+/*
+ * Android task profiles write cpu.uclamp.latency_sensitive, but this mainline
+ * scheduler does not consume the hint.  Keep the knob as a read/write
+ * compatibility stub so profile writers succeed and can read back the value.
+ */
 static u64 cpu_uclamp_ls_read_u64(struct cgroup_subsys_state *css,
 				  struct cftype *cft)
 {
-	return css_tg(css)->latency_sensitive;
+	return READ_ONCE(css_tg(css)->latency_sensitive);
 }
 
 static int cpu_uclamp_ls_write_u64(struct cgroup_subsys_state *css,
@@ -9914,7 +9919,7 @@ static int cpu_uclamp_ls_write_u64(struct cgroup_subsys_state *css,
 	if (val > 1)
 		return -EINVAL;
 
-	tg->latency_sensitive = val;
+	WRITE_ONCE(tg->latency_sensitive, val);
 	return 0;
 }
 #endif /* CONFIG_UCLAMP_TASK_GROUP */

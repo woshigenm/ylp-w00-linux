@@ -526,7 +526,10 @@ struct task_group {
 	struct uclamp_se	uclamp_req[UCLAMP_CNT];
 	/* Effective clamp values used for a task group */
 	struct uclamp_se	uclamp[UCLAMP_CNT];
-	/* Latency sensitive hint (cpu.uclamp.latency_sensitive) */
+	/*
+	 * Read/write compatibility storage for cpu.uclamp.latency_sensitive.
+	 * Not consumed by the scheduler; see cpu_uclamp_ls_write_u64().
+	 */
 	unsigned int		latency_sensitive;
 #endif
 
