@@ -1092,7 +1092,12 @@ static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
 	u16 nslots_per_frame = cfg->nslots_per_frame ?
 				 (u16)cfg->nslots_per_frame : module->nslots_per_frame;
 	u16 slot_width = cfg->slot_width ? (u16)cfg->slot_width : module->slot_width;
+	u16 lane_mask;
 	void *p;
+
+	if (module->active_lane_mask > U16_MAX)
+		return -EINVAL;
+	lane_mask = module->active_lane_mask ? module->active_lane_mask : 1;
 
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
 	if (IS_ERR(pkt))
@@ -1147,7 +1152,7 @@ static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
 	param_data->error_code = 0;
 	param_data->param_id = PARAM_ID_TDM_LANE_CFG;
 	param_data->param_size = lc_sz - APM_MODULE_PARAM_DATA_SIZE;
-	lane_cfg->cfg.lane_mask = 1;
+	lane_cfg->cfg.lane_mask = lane_mask;
 	lane_cfg->cfg.reserved = 0;
 
 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);

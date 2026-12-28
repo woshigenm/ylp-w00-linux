@@ -796,28 +796,47 @@ static int audioreach_widget_tdm_module_load(struct audioreach_module *mod,
 			mod->data_format = val;
 			break;
 		case AR_TKN_U16_MODULE_SYNC_SRC:
-			mod->sync_src = val;
+			if (val > U16_MAX)
+				return -EINVAL;
+			mod->sync_src = (u16)val;
 			break;
 		case AR_TKN_U16_MODULE_CTRL_DATA_OUT_ENABLE:
-			mod->ctrl_data_out_enable = val;
+			if (val > U16_MAX)
+				return -EINVAL;
+			mod->ctrl_data_out_enable = (u16)val;
 			break;
 		case AR_TKN_U32_MODULE_SLOT_MASK:
 			mod->slot_mask = val;
 			break;
 		case AR_TKN_U16_MODULE_NSLOTS_PER_FRAME:
-			mod->nslots_per_frame = val;
+			if (val > U16_MAX)
+				return -EINVAL;
+			mod->nslots_per_frame = (u16)val;
 			break;
 		case AR_TKN_U16_MODULE_SLOT_WIDTH:
-			mod->slot_width = val;
+			if (val > U16_MAX)
+				return -EINVAL;
+			mod->slot_width = (u16)val;
 			break;
 		case AR_TKN_U16_MODULE_SYNC_MODE:
-			mod->sync_mode = val;
+			if (val > U16_MAX)
+				return -EINVAL;
+			mod->sync_mode = (u16)val;
 			break;
 		case AR_TKN_U16_MODULE_CTRL_INVERT_SYNC_PULSE:
-			mod->ctrl_invert_sync_pulse = val;
+			if (val > U16_MAX)
+				return -EINVAL;
+			mod->ctrl_invert_sync_pulse = (u16)val;
 			break;
 		case AR_TKN_U16_MODULE_CTRL_SYNC_DATA_DELAY:
-			mod->ctrl_sync_data_delay = val;
+			if (val > U16_MAX)
+				return -EINVAL;
+			mod->ctrl_sync_data_delay = (u16)val;
+			break;
+		case AR_TKN_U32_MODULE_ACTIVE_LANE_MASK:
+			if (val > U16_MAX)
+				return -EINVAL;
+			mod->active_lane_mask = val;
 			break;
 		default:
 			break;
