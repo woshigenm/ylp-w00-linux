@@ -149,9 +149,12 @@ static int ath12k_core_continue_suspend_resume(struct ath12k_base *ab)
 	 * so pass 0 as a dummy pdev_id here.
 	 */
 	ar = ab->pdevs[0].ar;
-	/* Peach has no WoWLAN path. Refuse to suspend a live HIF. */
+	/*
+	 * Peach has no WoWLAN path. Leave a live HIF untouched instead of
+	 * aborting the whole system suspend with an error.
+	 */
 	if (!ar || !ar->ah || ar->ah->state != ATH12K_HW_STATE_OFF)
-		return ab->hw_rev == ATH12K_HW_WCN7861_HW20 ? -EBUSY : 0;
+		return 0;
 
 	return 1;
 }
