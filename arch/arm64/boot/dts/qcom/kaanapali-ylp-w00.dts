@@ -1109,14 +1109,8 @@
 	reg = <0x0 0xa1400000 0x0 0x8980000>;
 };
 
+/* CanoeP exposes the ADSP PAS wrapper at 0x03000000. */
 &remoteproc_adsp {
-	/*
-	 * CanoeP exposes the ADSP PAS wrapper at 0x03000000; the Kaanapali
-	 * reference in kaanapali.dtsi uses 0x06800000.  Keep the SoC node
-	 * name and override only the register window.
-	 */
-	reg = <0x0 0x03000000 0x0 0x10000>;
-
 	firmware-name = "qcom/kaanapali/adsp.mdt",
 			"qcom/kaanapali/adsp_dtb.mdt";
 
@@ -1149,14 +1143,8 @@
 	qcom,vmids = <QCOM_SCM_VMID_LPASS QCOM_SCM_VMID_ADSP_HEAP>;
 };
 
+/* CanoeP exposes the CDSP PAS wrapper at 0x32300000. */
 &remoteproc_cdsp {
-	/*
-	 * CanoeP exposes the CDSP PAS wrapper at 0x32300000; the Kaanapali
-	 * reference in kaanapali.dtsi uses 0x26300000.  Keep the SoC node
-	 * name and override only the register window, matching the ADSP node.
-	 */
-	reg = <0x0 0x32300000 0x0 0x10000>;
-
 	firmware-name = "qcom/kaanapali/cdsp.mdt",
 			"qcom/kaanapali/cdsp_dtb.mdt";
 
