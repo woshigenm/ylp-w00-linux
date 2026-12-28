@@ -1371,26 +1371,27 @@ free:
 	return 0;
 }
 
-#define QCA_COMMON_RECV_PKTS \
-	{ H4_RECV_ACL,             .recv = qca_recv_acl_data }, \
-	{ H4_RECV_SCO,             .recv = hci_recv_frame    }, \
-	{ H4_RECV_EVENT,           .recv = qca_recv_event    }, \
-	{ H4_RECV_ISO,             .recv = hci_recv_frame    }, \
-	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  }, \
-	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  }, \
-	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind }
-
 static const struct h4_recv_pkt qca_recv_pkts[] = {
-	QCA_COMMON_RECV_PKTS,
+	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
+	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
+	{ H4_RECV_EVENT,           .recv = qca_recv_event    },
+	{ H4_RECV_ISO,             .recv = hci_recv_frame    },
+	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
+	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
+	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
 };
 
 static const struct h4_recv_pkt qca_recv_pkts_wcn7861[] = {
 	{ .type = QCA_PERI_EVENT_PKT, .hlen = 3, .loff = 2, .lsize = 1,
 	  .maxlen = 258, .recv = qca_recv_peripheral },
-	QCA_COMMON_RECV_PKTS,
+	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
+	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
+	{ H4_RECV_EVENT,           .recv = qca_recv_event    },
+	{ H4_RECV_ISO,             .recv = hci_recv_frame    },
+	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
+	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
+	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
 };
-
-#undef QCA_COMMON_RECV_PKTS
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
 {
