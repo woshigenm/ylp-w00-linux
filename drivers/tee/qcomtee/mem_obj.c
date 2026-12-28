@@ -263,7 +263,9 @@ int qcomtee_mem_object_map(struct qcomtee_object *object,
 			       sgt->nents, sgt->sgl->length);
 
 		if (sgt->nents != 1 ||
-		    sg_dma_len(sgt->sgl) < mem_object->dma_buf->size) {
+		    sg_dma_len(sgt->sgl) < mem_object->dma_buf->size ||
+		    (mem_object->dma_buf->size & (PAGE_SIZE - 1)) ||
+		    (sg_dma_address(sgt->sgl) & (PAGE_SIZE - 1))) {
 			dma_buf_unmap_sgt_unlocked(mem_object->buf_attach,
 							  sgt,
 							  DMA_BIDIRECTIONAL);
@@ -275,7 +277,7 @@ int qcomtee_mem_object_map(struct qcomtee_object *object,
 
 		mem_object->sgt = sgt;
 		mem_object->paddr = sg_dma_address(sgt->sgl);
-		mem_object->size = sg_dma_len(sgt->sgl);
+		mem_object->size = mem_object->dma_buf->size;
 	}
 
 	if (mem_object->dma_buf && !mem_object->shm_bridge_created) {
