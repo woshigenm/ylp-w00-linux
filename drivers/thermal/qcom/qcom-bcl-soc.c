@@ -19,7 +19,6 @@
 
 struct bcl_soc_peripheral {
 	struct device *dev;
-	struct power_supply *batt_psy;
 	struct notifier_block nb;
 	struct work_struct work;
 	struct mutex lock;
@@ -41,15 +40,17 @@ static int bcl_soc_read_soc(struct bcl_soc_peripheral *perph, int *temp)
 
 	*temp = 0;
 
-	psy = perph->batt_psy;
-	if (!psy) {
-		psy = power_supply_get_by_name("battery");
-		perph->batt_psy = psy;
-	}
+	/*
+	 * Take a fresh reference for each read.  The battery supply is
+	 * registered by a separately loadable module, so caching the pointer
+	 * without a reference would leave a stale power_supply after unload.
+	 */
+	psy = power_supply_get_by_name("battery");
 	if (!psy)
 		return -ENODEV;
 
 	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &val);
+	power_supply_put(psy);
 	if (ret) {
 		if (ret != -EAGAIN && ret != -EPROBE_DEFER)
 			dev_err_ratelimited(perph->dev,
