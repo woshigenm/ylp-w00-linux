@@ -48,6 +48,11 @@
 #define YLP_OEM_EVENT_HISTORY	32
 #define YLP_OEM_PROP_CHG_TYPE	0x107
 #define YLP_OEM_PROP_FCP_EN	0x11c
+#define YLP_OEM_PROP_REAL_CHG_TYPE	0x112
+#define YLP_OEM_CHG_TYPE_DCP	3
+#define YLP_OEM_REAL_TYPE_DCP	3
+#define YLP_OEM_REAL_TYPE_FCP	4
+#define YLP_OEM_REAL_TYPE_OCP	7
 #define YLP_OEM_PAYLOAD_SIZE	96
 #define YLP_OEM_DC_STATE_SIZE	80
 #define YLP_OEM_DC_DTS_SIZE	5676
@@ -72,6 +77,10 @@ MODULE_PARM_DESC(soccp_dc_sync, "Force sending YLP-W00 DC sysfs state configs 12
 static bool ylp_soccp_dc_auto = true;
 module_param_named(soccp_dc_auto, ylp_soccp_dc_auto, bool, 0444);
 MODULE_PARM_DESC(soccp_dc_auto, "Automatically send YLP-W00 DC sysfs state configs 12/13 after a DCP wall charger is detected (default: on)");
+
+static bool ylp_soccp_dc_prearm = true;
+module_param_named(soccp_dc_prearm, ylp_soccp_dc_prearm, bool, 0644);
+MODULE_PARM_DESC(soccp_dc_prearm, "Pre-arm OCP wall chargers with FCP enable (0x11c=1) then DCP type (0x107=3) before DC auto sync (default: on)");
 
 static bool ylp_soccp_dc_guard = true;
 module_param_named(soccp_dc_guard, ylp_soccp_dc_guard, bool, 0444);
@@ -136,6 +145,12 @@ MODULE_PARM_DESC(ylp_max_charge_power_mw, "YLP-W00 battery charge power ceiling 
 #define YLP_DC_GUARD_TEMP_DISABLE_HIGH	460
 #define YLP_DC_AUTO_POLL_MS		2000
 #define YLP_DC_AUTO_SENT_POLL_MS	5000
+#define YLP_DC_PREARM_MAX_ATTEMPTS	3
+/* Pre-arm tracking states. */
+#define YLP_DC_PREARM_IDLE		0
+#define YLP_DC_PREARM_FCP_ENABLED	1
+#define YLP_DC_PREARM_TYPE_SET		2
+#define YLP_DC_PREARM_EXHAUSTED		3
 #define YLP_DC_GUARD_SC_ENABLE		0x300
 #define YLP_DC_GUARD_HSC_ENABLE		0x380
 
@@ -894,6 +909,10 @@ struct qcom_battmgr {
 	bool oem_dc_auto_enabled;
 	bool oem_dc_auto_sent;
 	u32 oem_dc_auto_real_type;
+	u8 oem_dc_prearm_state;
+	u8 oem_dc_prearm_attempts;
+	int oem_dc_prearm_rc;
+	u32 oem_dc_prearm_count;
 	int oem_dc_sync_rc;
 	u32 oem_dc_configs_sent;
 	int oem_dts_sync_rc;
@@ -4900,6 +4919,121 @@ static void qcom_battmgr_oem_announce(struct work_struct *work)
 	qcom_battmgr_wls_start(battmgr);
 }
 
+static bool qcom_battmgr_ylp_dc_guard_blocked(struct qcom_battmgr *battmgr)
+{
+	unsigned long flags;
+	bool guarded;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	guarded = battmgr->oem_dc_guard_off;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	return guarded || READ_ONCE(battmgr->ylp_power_guard_off) ||
+	       READ_ONCE(battmgr->ylp_ext_dc_off);
+}
+
+/*
+ * Some stock wall chargers are detected as OCP (0x112 = 7) at 5 V/1.5 A
+ * until the AP reports FCP enable (0x11c = 1) and then DCP type (0x107 = 3).
+ * The sequence was verified on YLP-W00: after the two OEM_SET requests SoCCP
+ * re-reports the charger as real type 3 and the existing DC auto path can
+ * send config 12/13.  Keep the state machine bounded and only run it while
+ * all thermal/power guards allow direct charging.
+ */
+static void qcom_battmgr_oem_dc_prearm_step(struct qcom_battmgr *battmgr,
+					    u32 session)
+{
+	unsigned long flags;
+	u8 old_state, old_attempts, new_state, new_attempts;
+	u32 prop, value;
+	bool fcp_step;
+	int ret;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	old_state = battmgr->oem_dc_prearm_state;
+	old_attempts = battmgr->oem_dc_prearm_attempts;
+	if (old_state >= YLP_DC_PREARM_EXHAUSTED ||
+	    old_attempts >= YLP_DC_PREARM_MAX_ATTEMPTS) {
+		if (old_state != YLP_DC_PREARM_EXHAUSTED) {
+			battmgr->oem_dc_prearm_state = YLP_DC_PREARM_EXHAUSTED;
+			spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+			dev_info(battmgr->dev,
+				 "YLP OCP pre-arm did not change real charger type, stopping retries\n");
+			return;
+		}
+		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		return;
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	fcp_step = old_state == YLP_DC_PREARM_IDLE;
+	prop = fcp_step ? YLP_OEM_PROP_FCP_EN : YLP_OEM_PROP_CHG_TYPE;
+	value = fcp_step ? 1 : YLP_OEM_CHG_TYPE_DCP;
+	ret = qcom_battmgr_oem_set_u32(battmgr, session, prop, value, NULL);
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	if (battmgr->oem_up) {
+		new_attempts = old_attempts + 1;
+		battmgr->oem_dc_prearm_attempts = new_attempts;
+		battmgr->oem_dc_prearm_rc = ret;
+		new_state = old_state;
+		if (!ret) {
+			if (fcp_step) {
+				new_state = YLP_DC_PREARM_FCP_ENABLED;
+			} else {
+				new_state = YLP_DC_PREARM_TYPE_SET;
+				if (old_state != YLP_DC_PREARM_TYPE_SET)
+					battmgr->oem_dc_prearm_count++;
+			}
+		}
+		battmgr->oem_dc_prearm_state = new_state;
+	}
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	if (ret) {
+		dev_warn_ratelimited(battmgr->dev,
+				     "YLP OCP pre-arm prop=%#x value=%u failed: %d (try=%u)\n",
+				     prop, value, ret, old_attempts + 1);
+		return;
+	}
+	if (fcp_step)
+		dev_info(battmgr->dev,
+			 "YLP OCP pre-arm: FCP enable sent (0x11c=1)\n");
+	else
+		dev_info(battmgr->dev,
+			 "YLP OCP pre-arm: DCP charger type sent (0x107=3)\n");
+}
+
+static void qcom_battmgr_oem_dc_prearm_reset(struct qcom_battmgr *battmgr,
+					     u32 session)
+{
+	unsigned long flags;
+	u8 old_state;
+	int ret;
+
+	spin_lock_irqsave(&battmgr->oem_lock, flags);
+	old_state = battmgr->oem_dc_prearm_state;
+	battmgr->oem_dc_prearm_state = YLP_DC_PREARM_IDLE;
+	battmgr->oem_dc_prearm_attempts = 0;
+	battmgr->oem_dc_prearm_rc = 0;
+	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	if (old_state == YLP_DC_PREARM_IDLE)
+		return;
+
+	ret = qcom_battmgr_oem_set_u32(battmgr, session, YLP_OEM_PROP_FCP_EN,
+				       0, NULL);
+	if (!ret)
+		ret = qcom_battmgr_oem_set_u32(battmgr, session,
+					       YLP_OEM_PROP_CHG_TYPE, 0, NULL);
+	if (ret)
+		dev_warn_ratelimited(battmgr->dev,
+				     "YLP OCP pre-arm cleanup failed: %d\n", ret);
+	else
+		dev_info(battmgr->dev,
+			 "YLP OCP pre-arm overrides cleared on USB detach\n");
+}
+
 static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
@@ -4909,7 +5043,7 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	unsigned int online = 0, adap_type = 0, real_type = 0;
 	u8 reply[4];
 	u32 reply_size = 0;
-	bool ready, sent, dc_capable;
+	bool ready, sent, dc_capable, prearm_enabled;
 	u32 session;
 	int ret_online, ret_type, ret_real, rc12, rc13, dc_rc;
 	unsigned long delay = YLP_DC_AUTO_POLL_MS;
@@ -4921,6 +5055,7 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	if (!battmgr->service_up)
 		goto reschedule;
 
+	prearm_enabled = READ_ONCE(ylp_soccp_dc_prearm);
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
 	ready = battmgr->oem_up && !battmgr->oem_faulted &&
 		!battmgr->oem_retired && battmgr->oem_attempted &&
@@ -4946,7 +5081,9 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 
 	if (ret_online || ret_type)
 		goto reschedule;
+	session = pmic_glink_session(battmgr->oem_client);
 	if (!online) {
+		qcom_battmgr_oem_dc_prearm_reset(battmgr, session);
 		if (sent) {
 			spin_lock_irqsave(&battmgr->oem_lock, flags);
 			battmgr->oem_dc_auto_sent = false;
@@ -4959,8 +5096,8 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	if (sent)
 		goto reschedule;
 
-	session = pmic_glink_session(battmgr->oem_client);
-	ret_real = qcom_battmgr_oem_get_prop(battmgr, session, 0x112,
+	ret_real = qcom_battmgr_oem_get_prop(battmgr, session,
+					     YLP_OEM_PROP_REAL_CHG_TYPE,
 					     sizeof(reply), reply, &reply_size);
 	if (!ret_real && reply_size == sizeof(reply))
 		memcpy(&real_type, reply, sizeof(real_type));
@@ -4973,19 +5110,17 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 
 	dc_capable = adap_type == POWER_SUPPLY_USB_TYPE_DCP ||
-		real_type == 3 || real_type == 4;
-	if (!dc_capable)
-		goto reschedule;
-
-	spin_lock_irqsave(&battmgr->oem_lock, flags);
-	if (!battmgr->oem_up || battmgr->oem_faulted ||
-	    battmgr->oem_retired || battmgr->oem_dc_guard_off ||
-	    READ_ONCE(battmgr->ylp_power_guard_off) ||
-	    READ_ONCE(battmgr->ylp_ext_dc_off)) {
-		spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+		real_type == YLP_OEM_REAL_TYPE_DCP ||
+		real_type == YLP_OEM_REAL_TYPE_FCP;
+	if (!dc_capable) {
+		if (prearm_enabled && real_type == YLP_OEM_REAL_TYPE_OCP &&
+		    !qcom_battmgr_ylp_dc_guard_blocked(battmgr))
+			qcom_battmgr_oem_dc_prearm_step(battmgr, session);
 		goto reschedule;
 	}
-	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
+
+	if (qcom_battmgr_ylp_dc_guard_blocked(battmgr))
+		goto reschedule;
 
 	rc12 = qcom_battmgr_oem_update_config(battmgr, session, 12,
 					      ylp_dc_sc_sysfs_state,
@@ -5092,6 +5227,10 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		battmgr->oem_dc_sync_rc = 0;
 		battmgr->oem_dc_configs_sent = 0;
 		battmgr->oem_dc_auto_sent = false;
+		battmgr->oem_dc_prearm_state = YLP_DC_PREARM_IDLE;
+		battmgr->oem_dc_prearm_attempts = 0;
+		battmgr->oem_dc_prearm_rc = 0;
+		battmgr->oem_dc_prearm_count = 0;
 		battmgr->oem_dts_sync_rc = 0;
 		battmgr->oem_dts_configs_sent = 0;
 		battmgr->oem_batt_sent = false;
@@ -5155,6 +5294,8 @@ static ssize_t soccp_events_show(struct device *dev,
 	u32 retry_count, real_type;
 	u32 last_16_size, last_42_size, dump_len;
 	u32 config_id, config_size, dc_sent;
+	u32 prearm_count, prearm_attempts, prearm_state;
+	int prearm_rc;
 	u32 thermal_sent, notify_raw, notify_bad;
 	u32 notify_last_type, notify_last_len;
 	u32 batt_sent, batt_retries;
@@ -5194,6 +5335,10 @@ static ssize_t soccp_events_show(struct device *dev,
 	auto_enabled = battmgr->oem_dc_auto_enabled;
 	auto_sent = battmgr->oem_dc_auto_sent;
 	real_type = battmgr->oem_dc_auto_real_type;
+	prearm_state = battmgr->oem_dc_prearm_state;
+	prearm_attempts = battmgr->oem_dc_prearm_attempts;
+	prearm_rc = battmgr->oem_dc_prearm_rc;
+	prearm_count = battmgr->oem_dc_prearm_count;
 	dc_sync_rc = battmgr->oem_dc_sync_rc;
 	dc_sent = battmgr->oem_dc_configs_sent;
 	dts_sync_rc = battmgr->oem_dts_sync_rc;
@@ -5230,6 +5375,10 @@ static ssize_t soccp_events_show(struct device *dev,
 			   "dc_sync_enabled=%u dc_configs_sent=%u dc_sync_rc=%d dc_auto=%u dc_auto_sent=%u dc_real_type=%u\n",
 			   dc_enabled, dc_sent, dc_sync_rc, auto_enabled,
 			   auto_sent, real_type);
+	n += sysfs_emit_at(buf, n,
+			   "dc_prearm=%u dc_prearm_state=%u dc_prearm_attempts=%u dc_prearm_rc=%d dc_prearm_count=%u\n",
+			   READ_ONCE(ylp_soccp_dc_prearm), prearm_state,
+			   prearm_attempts, prearm_rc, prearm_count);
 	n += sysfs_emit_at(buf, n,
 			   "dts_sync_rc=%d dts_configs_sent=%u staged=%u id=%u size=%u\n",
 			   dts_sync_rc, dts_sent, config_staged, config_id,
