@@ -2597,24 +2597,35 @@ static int qcom_battmgr_get_cur_state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
+static u32 qcom_battmgr_effective_fcc(struct qcom_battmgr *battmgr,
+				      u32 thermal_fcc)
+{
+	if (battmgr->restrict_chg_en &&
+	    battmgr->restrict_fcc_ua < thermal_fcc)
+		return battmgr->restrict_fcc_ua;
+
+	return thermal_fcc;
+}
+
 static int qcom_battmgr_apply_thermal_level(struct qcom_battmgr *battmgr,
 					    int state)
 {
-	u32 fcc_ua;
+	u32 thermal_fcc, fcc_ua;
 	int ret;
 
 	if (state < 0 || state > battmgr->num_thermal_levels)
 		return -EINVAL;
 
 	if (battmgr->thermal_fcc_step)
-		fcc_ua = battmgr->info.charge_ctrl_limit_max -
-			 battmgr->thermal_fcc_step * state;
+		thermal_fcc = battmgr->info.charge_ctrl_limit_max -
+			      battmgr->thermal_fcc_step * state;
 	else
-		fcc_ua = battmgr->thermal_levels[state];
+		thermal_fcc = battmgr->thermal_levels[state];
 
+	fcc_ua = qcom_battmgr_effective_fcc(battmgr, thermal_fcc);
 	ret = qcom_battmgr_set_charge_control_limit(battmgr, fcc_ua);
 	if (!ret) {
-		battmgr->thermal_fcc_ua = fcc_ua;
+		battmgr->thermal_fcc_ua = thermal_fcc;
 		battmgr->curr_thermal_level = state;
 	} else {
 		dev_warn(battmgr->dev, "failed to apply thermal FCC %u: %d\n",
@@ -2967,7 +2978,8 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 			dev_info(battmgr->dev,
 				 "YLP battery guard temp=%u.%uC ext_state=%d guard_state=%d/%d state=%d/%d fcc=%u\n",
 				 temp / 10, temp % 10, ext_target, target, max,
-				 actual, max, battmgr->thermal_fcc_ua);
+				 actual, max,
+				 battmgr->info.charge_ctrl_limit);
 		}
 		mutex_unlock(&battmgr->thermal_lock);
 	}
@@ -3106,15 +3118,22 @@ static ssize_t restrict_cur_store(const struct class *class,
 	if (battmgr->thermal_fcc_ua && fcc_ua > battmgr->thermal_fcc_ua)
 		return -EINVAL;
 
+	mutex_lock(&battmgr->thermal_lock);
 	prev = battmgr->restrict_fcc_ua;
 	battmgr->restrict_fcc_ua = fcc_ua;
 	if (battmgr->restrict_chg_en) {
+		u32 thermal_fcc = battmgr->thermal_fcc_ua;
+
+		if (thermal_fcc && thermal_fcc < fcc_ua)
+			fcc_ua = thermal_fcc;
 		ret = qcom_battmgr_set_charge_control_limit(battmgr, fcc_ua);
 		if (ret) {
 			battmgr->restrict_fcc_ua = prev;
+			mutex_unlock(&battmgr->thermal_lock);
 			return ret;
 		}
 	}
+	mutex_unlock(&battmgr->thermal_lock);
 	return count;
 }
 static CLASS_ATTR_RW(restrict_cur);
@@ -3141,13 +3160,32 @@ static ssize_t restrict_chg_store(const struct class *class,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
-	fcc_ua = val ? battmgr->restrict_fcc_ua :
-		(battmgr->thermal_fcc_ua ? battmgr->thermal_fcc_ua :
-					   battmgr->info.charge_ctrl_limit_max);
+	mutex_lock(&battmgr->thermal_lock);
+	if (val) {
+		fcc_ua = battmgr->restrict_fcc_ua;
+		if (battmgr->thermal_fcc_ua &&
+		    battmgr->thermal_fcc_ua < fcc_ua)
+			fcc_ua = battmgr->thermal_fcc_ua;
+	} else {
+		fcc_ua = battmgr->thermal_fcc_ua;
+		if (!fcc_ua) {
+			mutex_lock(&battmgr->lock);
+			ret = qcom_battmgr_get_charge_limit_max(battmgr);
+			fcc_ua = battmgr->info.charge_ctrl_limit_max;
+			mutex_unlock(&battmgr->lock);
+			if (ret) {
+				mutex_unlock(&battmgr->thermal_lock);
+				return ret;
+			}
+		}
+	}
 	ret = qcom_battmgr_set_charge_control_limit(battmgr, fcc_ua);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&battmgr->thermal_lock);
 		return ret;
+	}
 	battmgr->restrict_chg_en = val;
+	mutex_unlock(&battmgr->thermal_lock);
 	return count;
 }
 static CLASS_ATTR_RW(restrict_chg);
