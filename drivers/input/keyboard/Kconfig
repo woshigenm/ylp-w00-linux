@@ -15,7 +15,7 @@ if INPUT_KEYBOARD
 
 config KEYBOARD_YLP_POGO
 	tristate "Honor YLP-W00 pogo keyboard and touchpad"
-	depends on SERIAL_DEV_BUS && GPIOLIB && HID && OF && REGULATOR && PINCTRL && m
+	depends on SERIAL_DEV_BUS && GPIOLIB && HID && OF && REGULATOR && PINCTRL
 	select CRC_ITU_T
 	select CRYPTO_LIB_SHA256
 	help
