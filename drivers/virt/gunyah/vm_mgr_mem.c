@@ -438,11 +438,13 @@ platform_release:
 		pr_err("Platform failed to reclaim memory for guest address 0x%016llx: %d",
 		       gpa, tmp);
 		gunyah_mem_pool_notify_released(folio, gpa, share, tmp);
+		mtree_erase(&ghvm->mm, gfn);
 		return GUNYAH_RM_ERR_UNCERTAIN;
 	}
 	if (uncertain) {
 		gunyah_mem_pool_notify_released(folio, gpa, share,
 						rollback_err);
+		mtree_erase(&ghvm->mm, gfn);
 		return GUNYAH_RM_ERR_UNCERTAIN;
 	}
 reclaim_host:
