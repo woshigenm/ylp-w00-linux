@@ -78,15 +78,19 @@ static int gunyah_qtvm_pre_vm_configure(struct gunyah_vm *ghvm)
 
 	ghvm->config_image.image_offset = 0;
 	ghvm->config_image.image_size = PAS_VM_METADATA_SZ;
+	if (vm->vm_image_size < PAS_VM_METADATA_SZ)
+		return -EINVAL;
 
 	if (ghvm->dtb.config.size > 0) {
-		ghvm->config_image.dtb_offset = ghvm->dtb.config.guest_phys_addr -
-					gunyah_gfn_to_gpa(ghvm->config_image.parcel.start);
-		ghvm->config_image.dtb_size = ghvm->dtb.config.size;
+		u64 image_start = gunyah_gfn_to_gpa(ghvm->config_image.parcel.start);
+		u64 image_end = image_start +
+				gunyah_gfn_to_gpa(ghvm->config_image.parcel.pages);
+		u64 dtb_end;
 
-		if ((ghvm->dtb.config.guest_phys_addr + ghvm->config_image.dtb_size) >
-		    (gunyah_gfn_to_gpa(ghvm->config_image.parcel.start) +
-			gunyah_gfn_to_gpa(ghvm->config_image.parcel.pages))) {
+		if (ghvm->dtb.config.guest_phys_addr < image_start ||
+		    check_add_overflow(ghvm->dtb.config.guest_phys_addr,
+				       ghvm->dtb.config.size, &dtb_end) ||
+		    dtb_end > image_end) {
 			/*
 			 * DTB is out of the config image bounds.
 			 * This is should not happen!
@@ -94,6 +98,9 @@ static int gunyah_qtvm_pre_vm_configure(struct gunyah_vm *ghvm)
 			dev_err(ghvm->parent, "DTB is outside the image parcel\n");
 			return -EINVAL;
 		}
+		ghvm->config_image.dtb_offset = ghvm->dtb.config.guest_phys_addr -
+						image_start;
+		ghvm->config_image.dtb_size = ghvm->dtb.config.size;
 	}
 
 	/*
@@ -179,13 +186,18 @@ static long gunyah_qtvm_attach(struct gunyah_vm *ghvm, struct gunyah_auth_desc *
 	void __user *argp;
 	u64 end;
 
-	if (desc->arg_size > sizeof(struct gunyah_qtvm_auth_arg))
+	if (desc->arg_size != sizeof(struct gunyah_qtvm_auth_arg))
 		return -EINVAL;
 
+	memset(&arg, 0, sizeof(arg));
 	argp = u64_to_user_ptr(desc->arg);
-	if (copy_from_user(&arg, argp, desc->arg_size))
+	if (copy_from_user(&arg, argp, sizeof(arg)))
 		return -EFAULT;
 
+	if (!arg.vm_id || !arg.size ||
+	    !PAGE_ALIGNED(arg.guest_phys_addr) ||
+	    !PAGE_ALIGNED(arg.size))
+		return -EINVAL;
 	if (check_add_overflow(arg.guest_phys_addr, arg.size, &end))
 		return -EOVERFLOW;
 
@@ -217,9 +229,13 @@ static void gunyah_qtvm_detach(struct gunyah_vm *ghvm)
 {
 	struct gunyah_qtvm *vm = ghvm->auth_vm_mgr_data;
 
+	if (!vm)
+		return;
 	kfree(vm->parcel_list);
 	gunyah_notify_clients(vm, GUNYAH_QTVM_POWEROFF);
+	mutex_lock(&gunyah_qtvm_lock);
 	list_del(&vm->list);
+	mutex_unlock(&gunyah_qtvm_lock);
 	kfree(vm);
 	ghvm->auth_vm_mgr_ops = NULL;
 	ghvm->auth_vm_mgr_data = NULL;

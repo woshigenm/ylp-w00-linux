@@ -985,11 +985,24 @@ static int gunyah_vm_start(struct gunyah_vm *ghvm)
 	up_write(&ghvm->status_lock);
 	kfree(resources);
 	return ret;
-err_dealloc_vmid:
-	ret = gunyah_rm_dealloc_vmid(ghvm->rm, ghvm->vmid);
-	if (ret)
+err_dealloc_vmid: {
+	int orig_ret = ret;
+	int reclaim_ret;
+
+	reclaim_ret = gunyah_reclaim_parcels(ghvm, 0, ULONG_MAX);
+	if (reclaim_ret) {
 		dev_warn(ghvm->parent,
-			 "Failed to deallocate vmid: %d\n", ret);
+			 "Failed to reclaim shared parcels during start rollback: %d; keeping vmid allocated\n",
+			 reclaim_ret);
+		ghvm->vmid_poisoned = true;
+	} else {
+		ret = gunyah_rm_dealloc_vmid(ghvm->rm, ghvm->vmid);
+		if (ret)
+			dev_warn(ghvm->parent,
+				 "Failed to deallocate vmid: %d\n", ret);
+	}
+	ret = orig_ret;
+}
 err_rm_notifier_unregister:
 	gunyah_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
 err:

@@ -134,7 +134,19 @@ void gunyah_mem_pool_notify_parcel(struct gunyah_rm_mem_parcel *parcel,
 
 static inline bool gunyah_vm_is_fw_binding(struct gunyah_vm *ghvm, struct gunyah_vm_binding *b)
 {
-	return b->guest_phys_addr == ghvm->fw.config.guest_phys_addr;
+	return ghvm->fw.config.size &&
+	       b->guest_phys_addr == ghvm->fw.config.guest_phys_addr;
+}
+
+static bool gunyah_vm_skip_eager_binding(struct gunyah_vm *ghvm,
+					 struct gunyah_vm_binding *b)
+{
+	if (gunyah_vm_is_fw_binding(ghvm, b))
+		return true;
+	if (ghvm->config_image.parcel.pages &&
+	    mtree_load(&ghvm->bindings, ghvm->config_image.parcel.start) == b)
+		return true;
+	return false;
 }
 
 static inline struct gunyah_resource *
@@ -1194,8 +1206,10 @@ int gunyah_share_range_as_parcels(struct gunyah_vm *ghvm, u64 start_gfn,
 	down_read(&ghvm->bindings_lock);
 	n = 0;
 	gfn = start_gfn;
-	mt_for_each(&ghvm->bindings, b, gfn, end_gfn)
-		n++;
+	mt_for_each(&ghvm->bindings, b, gfn, end_gfn) {
+		if (!gunyah_vm_skip_eager_binding(ghvm, b))
+			n++;
+	}
 	if (!n) {
 		up_read(&ghvm->bindings_lock);
 		*parcels = NULL;
@@ -1210,6 +1224,8 @@ int gunyah_share_range_as_parcels(struct gunyah_vm *ghvm, u64 start_gfn,
 	mt_for_each(&ghvm->bindings, b, gfn, end_gfn) {
 		if (count == n)
 			break;
+		if (gunyah_vm_skip_eager_binding(ghvm, b))
+			continue;
 		bindings[count++] = b;
 	}
 	up_read(&ghvm->bindings_lock);
