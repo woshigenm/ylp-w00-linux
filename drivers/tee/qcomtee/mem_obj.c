@@ -262,7 +262,8 @@ int qcomtee_mem_object_map(struct qcomtee_object *object,
 			pr_err("mem_map sgt nents=%u sgl_len=%u\n",
 			       sgt->nents, sgt->sgl->length);
 
-		if (sgt->nents != 1) {
+		if (sgt->nents != 1 ||
+		    sg_dma_len(sgt->sgl) < mem_object->dma_buf->size) {
 			dma_buf_unmap_sgt_unlocked(mem_object->buf_attach,
 							  sgt,
 							  DMA_BIDIRECTIONAL);
@@ -284,8 +285,9 @@ int qcomtee_mem_object_map(struct qcomtee_object *object,
 						   mem_object->size,
 						   &mem_object->shm_bridge_handle);
 		if (err) {
-			pr_err("SHM Bridge create failed paddr=0x%llx size=%zu ret=%d\n",
-			       (u64)mem_object->paddr, mem_object->size, err);
+			pr_err_ratelimited("SHM Bridge create failed paddr=0x%llx size=%zu ret=%d\n",
+					   (u64)mem_object->paddr,
+					   mem_object->size, err);
 			return err;
 		}
 		mem_object->shm_bridge_created = true;
