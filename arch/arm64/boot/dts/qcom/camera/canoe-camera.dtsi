@@ -1013,7 +1013,7 @@
 		status = "ok";
 	};
 
-	cam_csiphy4: qcom,csiphy4@952B000 {
+	cam_csiphy4: qcom,csiphy4@952b000 {
 		cell-index = <4>;
 		compatible = "qcom,csiphy-v2.4.0", "qcom,csiphy";
 		reg = <0x0 0x0952B000 0x0 0x2000>;
@@ -1047,7 +1047,7 @@
 		status = "ok";
 	};
 
-	cam_csiphy5: qcom,csiphy5@952D000 {
+	cam_csiphy5: qcom,csiphy5@952d000 {
 		cell-index = <5>;
 		compatible = "qcom,csiphy-v2.4.0", "qcom,csiphy";
 		reg = <0x0 0x0952D000 0x0 0x2000>;
@@ -1604,7 +1604,7 @@
 		};
 	};
 
-	cam_cpas: qcom,cam-cpas@900B000 {
+	cam_cpas: qcom,cam-cpas@900b000 {
 		cell-index = <0>;
 		compatible = "qcom,cam-cpas";
 		label = "cpas";
@@ -2443,7 +2443,7 @@
 		status = "ok";
 	};
 
-	cam_rt_cdm3: qcom,rt-cdm3@914A000 {
+	cam_rt_cdm3: qcom,rt-cdm3@914a000 {
 		cell-index = <3>;
 		compatible = "qcom,cam-rt-cdm2_2";
 		label = "rt-cdm";
@@ -2467,7 +2467,7 @@
 		status = "ok";
 	};
 
-	cam_rt_cdm4: qcom,rt-cdm4@914B000 {
+	cam_rt_cdm4: qcom,rt-cdm4@914b000 {
 		cell-index = <4>;
 		compatible = "qcom,cam-rt-cdm2_2";
 		label = "rt-cdm";
@@ -2782,7 +2782,7 @@
 		status = "ok";
 	};
 
-	cam_vfe_lite0: qcom,ife-lite0@92dc000 {
+	cam_vfe_lite0: qcom,ife-lite0@92d3000 {
 		cell-index = <3>;
 		compatible = "qcom,vfe-lite1080";
 		reg-names = "ife-lite";
@@ -2861,7 +2861,7 @@
 		status = "ok";
 	};
 
-	cam_vfe_lite1: qcom,ife-lite1@92f0000 {
+	cam_vfe_lite1: qcom,ife-lite1@92e7000 {
 		cell-index = <4>;
 		compatible = "qcom,vfe-lite1080";
 		reg-names = "ife-lite";
@@ -3010,7 +3010,7 @@
 		synx_signaling_en;
 	};
 
-	cam_icp0: qcom,icp0@900d000 {
+	cam_icp0: qcom,icp0@900e000 {
 		cell-index = <0>;
 		compatible = "qcom,cam-icp_v2_1";
 		icp-version = <0x0201>;
@@ -3058,7 +3058,7 @@
 		status = "ok";
 	};
 
-	cam_icp1: qcom,icp1@902d000 {
+	cam_icp1: qcom,icp1@902e000 {
 		cell-index = <1>;
 		compatible = "qcom,cam-icp_v2_1";
 		icp-version = <0x0201>;

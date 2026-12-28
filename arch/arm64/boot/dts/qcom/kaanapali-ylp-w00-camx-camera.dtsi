@@ -289,7 +289,7 @@
 	#size-cells = <0>;
 	pinctrl-3 = <&ylp_cci_i2c_scl1_suspend &ylp_cci_i2c_sda1_suspend>;
 
-	eeprom0: qcom,eeprom0 {
+	eeprom0: qcom,eeprom0@50 {
 		/*
 		 * 7.4 gpiolib shared-GPIO discovery cannot distinguish
 		 * multiple nameless "gpios" entries through one shared proxy.
@@ -355,7 +355,7 @@
 		status = "ok";
 	};
 
-	qcom,cam-sensor0 {
+	qcom,cam-sensor0@36 {
 		compatible = "qcom,cam-sensor";
 		cell-index = <0>;
 		cci-master = <1>;
@@ -410,7 +410,7 @@
 	#size-cells = <0>;
 	pinctrl-1 = <&ylp_cci_i2c_scl4_suspend &ylp_cci_i2c_sda4_suspend>;
 
-	eeprom2: qcom,eeprom2 {
+	eeprom2: qcom,eeprom2@50 {
 		/* Skip duplicate shared-GPIO consumer; see eeprom0. */
 		gpio-hog;
 		compatible = "qcom,eeprom";
@@ -453,7 +453,7 @@
 		status = "ok";
 	};
 
-	qcom,cam-sensor2 {
+	qcom,cam-sensor2@36 {
 		compatible = "qcom,cam-sensor";
 		cell-index = <2>;
 		cci-master = <0>;
@@ -507,7 +507,7 @@
 		status = "ok";
 	};
 
-	flash0: qcom,camera-flash@0 {
+	flash0: qcom,camera-flash {
 		compatible = "qcom,camera-flash";
 		cell-index = <0>;
 		torch-light-num = <0>;
