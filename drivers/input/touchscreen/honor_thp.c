@@ -323,6 +323,12 @@ struct thp_frame_node {
 	struct __kernel_old_timeval tv;
 };
 
+struct thp_state;
+
+struct thp_file {
+	struct thp_state *st;
+};
+
 struct thp_state {
 	struct device *dev;
 	struct spi_device *spi;
@@ -336,7 +342,8 @@ struct thp_state {
 	struct mutex frame_lock;
 	struct mutex event_lock;
 	struct mutex cb_lock;
-	bool hw_locked;
+	struct mutex hw_owner_lock;
+	struct thp_file *hw_lock_owner;
 	struct list_head frame_list;
 	wait_queue_head_t frame_wq;
 	unsigned int frame_count;
@@ -903,7 +910,8 @@ out:
 static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 			  unsigned long arg)
 {
-	struct thp_state *st = g_thp;
+	struct thp_file *tf = file->private_data;
+	struct thp_state *st = tf && tf->st ? tf->st : g_thp;
 	void __user *uarg = (void __user *)arg;
 	long ret = 0;
 
@@ -1006,14 +1014,41 @@ static long thp_dev_ioctl(struct file *file, unsigned int cmd,
 	}
 	case THP_IOCTL_CMD_HW_LOCK:
 		if (arg) {
-			if (st->hw_locked)
+			struct thp_file *owner;
+
+			if (!tf)
+				return -EINVAL;
+			mutex_lock(&st->hw_owner_lock);
+			if (st->hw_lock_owner == tf) {
+				mutex_unlock(&st->hw_owner_lock);
 				return 0;
-			mutex_lock(&st->spi_lock);
-			st->hw_locked = true;
+			}
+			mutex_unlock(&st->hw_owner_lock);
+
+			ret = mutex_lock_interruptible(&st->spi_lock);
+			if (ret)
+				return ret;
+
+			mutex_lock(&st->hw_owner_lock);
+			owner = st->hw_lock_owner;
+			if (!owner)
+				st->hw_lock_owner = tf;
+			mutex_unlock(&st->hw_owner_lock);
+			if (owner) {
+				mutex_unlock(&st->spi_lock);
+				return -EBUSY;
+			}
 		} else {
-			if (!st->hw_locked)
-				return 0;
-			st->hw_locked = false;
+			bool owned = false;
+
+			mutex_lock(&st->hw_owner_lock);
+			if (tf && st->hw_lock_owner == tf) {
+				st->hw_lock_owner = NULL;
+				owned = true;
+			}
+			mutex_unlock(&st->hw_owner_lock);
+			if (!owned)
+				return -EPERM;
 			mutex_unlock(&st->spi_lock);
 		}
 		return 0;
@@ -1055,20 +1090,36 @@ static long thp_dev_compat_ioctl(struct file *file, unsigned int cmd,
 
 static int thp_dev_open(struct inode *inode, struct file *file)
 {
+	struct thp_file *tf;
+
 	if (!g_thp)
 		return -ENODEV;
-	file->private_data = g_thp;
+	tf = kzalloc_obj(*tf);
+	if (!tf)
+		return -ENOMEM;
+	tf->st = g_thp;
+	file->private_data = tf;
 	return 0;
 }
 
 static int thp_dev_release(struct inode *inode, struct file *file)
 {
-	struct thp_state *st = file->private_data;
+	struct thp_file *tf = file->private_data;
+	struct thp_state *st = tf ? tf->st : NULL;
+	bool owned = false;
 
-	if (st && st->hw_locked) {
-		st->hw_locked = false;
-		mutex_unlock(&st->spi_lock);
+	if (st) {
+		mutex_lock(&st->hw_owner_lock);
+		if (st->hw_lock_owner == tf) {
+			st->hw_lock_owner = NULL;
+			owned = true;
+		}
+		mutex_unlock(&st->hw_owner_lock);
+		if (owned)
+			mutex_unlock(&st->spi_lock);
 	}
+	kfree(tf);
+	file->private_data = NULL;
 	return 0;
 }
 
@@ -2225,6 +2276,7 @@ static int thp_probe(struct spi_device *spi)
 	st->dev = dev;
 	st->spi = spi;
 	mutex_init(&st->spi_lock);
+	mutex_init(&st->hw_owner_lock);
 	mutex_init(&st->frame_lock);
 	mutex_init(&st->event_lock);
 	mutex_init(&st->cb_lock);
