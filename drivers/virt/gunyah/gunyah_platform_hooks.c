@@ -108,8 +108,11 @@ int devm_gunyah_rm_register_platform_ops(
 	if (ret)
 		return ret;
 
-	return devm_add_action(dev, _devm_gunyah_rm_unregister_platform_ops,
-			       (void *)ops);
+	ret = devm_add_action(dev, _devm_gunyah_rm_unregister_platform_ops,
+			      (void *)ops);
+	if (ret)
+		gunyah_rm_unregister_platform_ops(ops);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(devm_gunyah_rm_register_platform_ops);
 
