@@ -3083,6 +3083,7 @@
 		reg = <0x3a00>;
 		#address-cells = <1>;
 		#size-cells = <1>;
+		ranges = <0 0x3a00 0x100>;
 
 		pmih0108_bcl_adc_calibration: bcl-adc-calibration@5a {
 			reg = <0x5a 0x2>;
