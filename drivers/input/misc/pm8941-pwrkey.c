@@ -237,6 +237,22 @@ static int pm8941_pwrkey_sw_debounce_init(struct pm8941_pwrkey *pwrkey)
 #define PMIC_WDT_PET_VAL		0x80
 #define PMIC_WDT_PET_INTERVAL_MS	2000
 
+static bool pmic_wdt_supported(struct device *dev)
+{
+	struct device_node *np = dev->of_node;
+	int depth;
+
+	if (!of_machine_is_compatible("honor,ylp-w00"))
+		return false;
+
+	for (depth = 0; depth < 3 && np; depth++) {
+		np = np->parent;
+		if (np && of_device_is_compatible(np, "qcom,pmk8850"))
+			return true;
+	}
+	return false;
+}
+
 static int pmic_wdt_set_enable(struct pm8941_pwrkey *pwrkey, bool enable)
 {
 	int error;
@@ -292,7 +308,11 @@ static int pmic_wdt_init(struct pm8941_pwrkey *pwrkey)
 	if (error)
 		return error;
 
-	return pmic_wdt_pet(pwrkey);
+	error = pmic_wdt_pet(pwrkey);
+	if (error)
+		pmic_wdt_set_enable(pwrkey, false);
+
+	return error;
 }
 
 static void pmic_wdt_pet_work(struct work_struct *work)
@@ -524,7 +544,8 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, pwrkey);
 	device_init_wakeup(&pdev->dev, wakeup);
 
-	if (!strcmp(pwrkey->data->name, "pmic_pwrkey")) {
+	if (!strcmp(pwrkey->data->name, "pmic_pwrkey") &&
+	    pmic_wdt_supported(&pdev->dev)) {
 		INIT_DELAYED_WORK(&pwrkey->pmic_wdt_work, pmic_wdt_pet_work);
 		error = pmic_wdt_init(pwrkey);
 		if (error) {
@@ -544,8 +565,12 @@ static void pm8941_pwrkey_remove(struct platform_device *pdev)
 {
 	struct pm8941_pwrkey *pwrkey = platform_get_drvdata(pdev);
 
-	if (pwrkey->pmic_wdt)
+	if (pwrkey->pmic_wdt) {
 		cancel_delayed_work_sync(&pwrkey->pmic_wdt_work);
+		if (pmic_wdt_set_enable(pwrkey, false))
+			dev_err(pwrkey->dev, "failed to disable PMIC watchdog\n");
+		pwrkey->pmic_wdt = false;
+	}
 	if (pwrkey->data->supports_ps_hold_poff_config)
 		unregister_reboot_notifier(&pwrkey->reboot_notifier);
 }
