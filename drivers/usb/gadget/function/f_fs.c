@@ -2326,6 +2326,22 @@ static void ffs_data_closed(struct ffs_data *ffs)
 			ffs_epfiles_destroy(ffs->sb, epfiles,
 					 ffs->epfiles_count);
 
+		/*
+		 * If the daemon closed ep0 without rewriting descriptors,
+		 * restore the ready state for the still-bound gadget so
+		 * configfs rebind does not spuriously fail.
+		 */
+		if (ffs->no_disconnect &&
+		    test_bit(FFS_FL_BOUND, &ffs->flags) &&
+		    ffs->raw_descs_data && ffs->private_data) {
+			struct ffs_dev *ffs_obj = ffs->private_data;
+
+			ffs_dev_lock();
+			if (ffs_obj->ffs_data == ffs)
+				ffs_obj->desc_ready = true;
+			ffs_dev_unlock();
+		}
+
 		if (ffs->setup_state == FFS_SETUP_PENDING)
 			__ffs_ep0_stall(ffs);
 	} else {
@@ -3983,6 +3999,12 @@ static int ffs_try_enable_pending(struct ffs_data *ffs)
 	int ret;
 
 	spin_lock_irqsave(&ffs->eps_lock, flags);
+	if (!test_bit(FFS_FL_BOUND, &ffs->flags)) {
+		ffs->pending_func = NULL;
+		ffs->enable_pending = false;
+		spin_unlock_irqrestore(&ffs->eps_lock, flags);
+		return 0;
+	}
 	if (ffs->state != FFS_ACTIVE || !ffs->enable_pending ||
 	    !ffs->pending_func) {
 		spin_unlock_irqrestore(&ffs->eps_lock, flags);
@@ -4392,11 +4414,21 @@ static void ffs_func_unbind(struct usb_configuration *c,
 	struct ffs_ep *ep = func->eps;
 	unsigned count = ffs->eps_count;
 	unsigned long flags;
+	bool disable_eps = false;
 
-	if (ffs->func == func) {
-		ffs_func_eps_disable(func);
-		ffs->func = NULL;
+	spin_lock_irqsave(&ffs->eps_lock, flags);
+	if (ffs->pending_func == func) {
+		ffs->pending_func = NULL;
+		ffs->enable_pending = false;
 	}
+	if (ffs->func == func) {
+		ffs->func = NULL;
+		disable_eps = true;
+	}
+	spin_unlock_irqrestore(&ffs->eps_lock, flags);
+
+	if (disable_eps)
+		ffs_func_eps_disable(func);
 
 	/* Drain any pending AIO completions */
 	drain_workqueue(ffs->io_completion_wq);
