@@ -1867,21 +1867,25 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
 	bool enumerate = ctrl->clock_stop_not_supported || ctrl->system_suspended;
 	bool fallback_tried = false;
+	bool hclk_was_enabled = ctrl->hclk_enabled;
+	bool irq_was_disabled = irqd_irq_disabled(irq_get_irq_data(ctrl->irq));
+	bool wake_irq_was_enabled = ctrl->wake_irq > 0 &&
+		!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq));
 	u32 comp_cfg = 0;
 	int ret;
 
-	if (ctrl->wake_irq > 0) {
-		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
-			disable_irq_nosync(ctrl->wake_irq);
-	}
+	if (wake_irq_was_enabled)
+		disable_irq_nosync(ctrl->wake_irq);
 
-	ret = clk_prepare_enable(ctrl->hclk);
-	if (ret) {
-		dev_err(dev, "failed to enable interface clock: %d\n", ret);
-		return ret;
+	if (!hclk_was_enabled) {
+		ret = clk_prepare_enable(ctrl->hclk);
+		if (ret) {
+			dev_err(dev, "failed to enable interface clock: %d\n", ret);
+			goto err_restore_wake;
+		}
+		ctrl->hclk_enabled = true;
 	}
-	ctrl->hclk_enabled = true;
-	if (irqd_irq_disabled(irq_get_irq_data(ctrl->irq)))
+	if (irq_was_disabled)
 		enable_irq(ctrl->irq);
 
 start_bus:
@@ -1986,6 +1990,17 @@ check_failed:
 		goto start_bus;
 	}
 	dev_err(dev, "SWR resume failed rc=%d\n", ret);
+	if (!hclk_was_enabled && ctrl->hclk_enabled) {
+		clk_disable_unprepare(ctrl->hclk);
+		ctrl->hclk_enabled = false;
+	}
+	if (irq_was_disabled && !irqd_irq_disabled(irq_get_irq_data(ctrl->irq)))
+		disable_irq(ctrl->irq);
+
+err_restore_wake:
+	if (wake_irq_was_enabled && ctrl->wake_irq > 0 &&
+	    irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+		enable_irq(ctrl->wake_irq);
 	return ret;
 }
 
