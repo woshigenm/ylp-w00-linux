@@ -287,10 +287,13 @@ unlock:
 void gunyah_vm_mm_erase_range(struct gunyah_vm *ghvm, u64 gfn, u64 nr)
 {
 	struct folio *folio;
-	u64 off = gfn;
+	u64 off = gfn, end;
 	void *entry;
 
-	while (off < gfn + nr) {
+	if (check_add_overflow(gfn, nr, &end))
+		return;
+
+	while (off < end) {
 		entry = mtree_erase(&ghvm->mm, off);
 		if (!entry)
 			return;
