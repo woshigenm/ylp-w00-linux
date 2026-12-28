@@ -1836,13 +1836,14 @@ static int swrm_check_wcd(struct qcom_swrm_ctrl *ctrl)
 		if (!slave->dev.of_node)
 			continue;
 		if (!slave->dev_num || slave->dev_num > SDW_MAX_DEVICES)
-			break;
+			continue;
 		status = (value >> (slave->dev_num * 2)) & SWRM_MCP_SLV_STATUS_MASK;
 		if ((status == SDW_SLAVE_ATTACHED || status == SDW_SLAVE_ALERT) &&
 		    (slave->status == SDW_SLAVE_ATTACHED ||
-		     slave->status == SDW_SLAVE_ALERT))
+		     slave->status == SDW_SLAVE_ALERT)) {
 			ret = 0;
-		break;
+			break;
+		}
 	}
 	mutex_unlock(&ctrl->bus.bus_lock);
 	return ret;
