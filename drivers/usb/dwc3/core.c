@@ -950,8 +950,12 @@ static int dwc3_phy_power_on(struct dwc3 *dwc)
 	return 0;
 
 err_power_off_phy:
-	if (dwc3_phy_power_off(dwc))
+	if (!dwc->usb2_phy_powered && !dwc->usb3_phy_powered) {
+		usb_phy_set_suspend(dwc->usb3_phy, 1);
+		usb_phy_set_suspend(dwc->usb2_phy, 1);
+	} else if (dwc3_phy_power_off(dwc)) {
 		dev_err(dwc->dev, "PHY power-off cleanup failed\n");
+	}
 	return ret;
 }
 
@@ -2623,7 +2627,8 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 	if (dwc->core_exiting) {
 		if (!PMSG_IS_AUTO(msg)) {
 			WRITE_ONCE(dwc->gadget_irq_blocked, true);
-			synchronize_irq(dwc->irq_gadget);
+			if (dwc->irq_gadget)
+				synchronize_irq(dwc->irq_gadget);
 		}
 		return dwc3_core_exit(dwc);
 	}
