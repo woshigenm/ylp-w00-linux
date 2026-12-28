@@ -1005,7 +1005,109 @@
 	};
 };
 
+&soc {
+	/delete-node/ gmu@3d6c000;
+
+	gmu: gmu@3d37000 {
+		compatible = "qcom,gen8-gmu";
+
+		reg = <0x0 0x03d37000 0x0 0x68000>,
+		      <0x0 0x03d40000 0x0 0x10000>;
+		reg-names = "gmu", "gmu_ao_blk_dec0";
+
+		interrupts = <GIC_SPI 304 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 305 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "hfi", "gmu";
+
+		clocks = <&gpucc GPU_CC_CX_GMU_CLK>,
+			 <&gpucc GPU_CC_CXO_CLK>,
+			 <&gcc GCC_GPU_GEMNOC_GFX_CLK>,
+			 <&gpucc GPU_CC_AHB_CLK>,
+			 <&gpucc GPU_CC_HUB_CX_INT_CLK>;
+		clock-names = "gmu_clk",
+			      "cxo_clk",
+			      "memnoc_clk",
+			      "ahb_clk",
+			      "hub_clk";
+
+		power-domains = <&gpucc GPU_CC_CX_GDSC>,
+				<&gpucc GPU_CC_CX_GDSC>,
+				<&gxclkctl GX_CLKCTL_GX_GDSC>;
+		power-domain-names = "cx",
+				     "gmu_cx",
+				     "gx";
+
+		iommus = <&adreno_smmu 5 0x0>;
+		qcom,iommu-dma = "disabled";
+
+		qcom,qmp = <&aoss_qmp>;
+		qcom,gmu-perf-ddr-bw = <0x5caf6a>;
+		qcom,gmu-freq-table = <475000000 0x38>,
+				      <700000000 0x80>;
+
+		hub_opp_table: hub_opp_table {
+			compatible = "operating-points-v2";
+
+			opp-400000000 {
+				opp-hz = /bits/ 64 <400000000>;
+				opp-level = <0xc0>;
+			};
+
+			opp-300000000 {
+				opp-hz = /bits/ 64 <300000000>;
+				opp-level = <0x80>;
+			};
+
+			opp-200000000 {
+				opp-hz = /bits/ 64 <200000000>;
+				opp-level = <0x40>;
+			};
+
+			opp-150000000 {
+				opp-hz = /bits/ 64 <150000000>;
+				opp-level = <0x38>;
+			};
+		};
+	};
+
+	kgsl_iommu: qcom,kgsl-smmu-v2@3da0000 {
+		compatible = "qcom,kgsl-smmu-v2";
+		reg = <0x0 0x03da0000 0x0 0x40000>;
+		power-domains = <&gpucc GPU_CC_CX_GDSC>;
+
+		gfx3d_user: gfx3d_user {
+			compatible = "qcom,smmu-kgsl-cb";
+			iommus = <&adreno_smmu 0 0x0>;
+			qcom,iommu-dma = "disabled";
+		};
+
+		gfx3d_lpac: gfx3d_lpac {
+			compatible = "qcom,smmu-kgsl-cb";
+			iommus = <&adreno_smmu 1 0x0>;
+			qcom,iommu-dma = "disabled";
+		};
+
+		gfx3d_secure: gfx3d_secure {
+			compatible = "qcom,smmu-kgsl-cb";
+			iommus = <&adreno_smmu 2 0x0>;
+			qcom,iommu-dma = "disabled";
+		};
+	};
+};
+
 &gpu {
+	compatible = "qcom,adreno-gpu-gen8-2-1", "qcom,kgsl";
+	reg = <0x0 0x03d00000 0x0 0x40000>,
+	      <0x0 0x03d50000 0x0 0x10000>,
+	      <0x0 0x03d61000 0x0 0x3000>,
+	      <0x0 0x03d9e000 0x0 0x2000>;
+	reg-names = "kgsl_3d0_reg_memory", "rscc",
+		    "cx_dbgc", "cx_misc";
+	interrupts = <GIC_SPI 300 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 80 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "kgsl_3d0_irq", "cx_host_irq";
+	qcom,chipid = <0x44050a01>;
+	/delete-property/ iommus;
 	status = "okay";
 };
 
