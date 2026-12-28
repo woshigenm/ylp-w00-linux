@@ -131,6 +131,10 @@ static int ylp_pa_reg_write(struct ylp_pa *pa, unsigned int reg,
  */
 static irqreturn_t ylp_pa_irq_handler(int irq, void *data)
 {
+	struct ylp_pa *pa = data;
+
+	if (!READ_ONCE(pa->powered))
+		return IRQ_NONE;
 	return IRQ_WAKE_THREAD;
 }
 
@@ -152,21 +156,30 @@ static irqreturn_t ylp_pa_irq_thread(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 	ret = ylp_pa_reg_read(pa, 0x11, &mask_reg);
-	if (ret)
+	if (ret) {
 		dev_warn_ratelimited(pa->dev,
 				     "ch%d irq read 0x11 failed: %d\n",
 				     pa->channel, ret);
+		return IRQ_HANDLED;
+	}
+	/*
+	 * The line is shared by all six amplifiers and the interrupt source is
+	 * not acknowledged here. Other devices' interrupts must not be logged as
+	 * amplifier errors.
+	 */
 	if ((int_reg & mask_reg) == 0) {
-		dev_warn_ratelimited(pa->dev,
-				     "ch%d interrupt source error IntReg=0x%04x IntMask=0x%04x\n",
-				     pa->channel, int_reg, mask_reg);
+		dev_dbg_ratelimited(pa->dev,
+				    "ch%d no unmasked irq IntReg=0x%04x IntMask=0x%04x\n",
+				    pa->channel, int_reg, mask_reg);
 		return IRQ_HANDLED;
 	}
 	ret = ylp_pa_reg_read(pa, 0x08, &info_reg);
-	if (ret)
+	if (ret) {
 		dev_warn_ratelimited(pa->dev,
 				     "ch%d irq read 0x08 failed: %d\n",
 				     pa->channel, ret);
+		return IRQ_HANDLED;
+	}
 	dev_warn_ratelimited(pa->dev,
 			     "ch%d irq IntReg=0x%04x IntMask=0x%04x Reg08=0x%04x (read-only)\n",
 			     pa->channel, int_reg, mask_reg, info_reg);
@@ -491,13 +504,12 @@ static void ylp_pa_check_trimming(struct ylp_pa *pa)
 	dev_dbg(pa->dev, "ch%d trim check ok\n", pa->channel);
 }
 
-static int ylp_pa_power_on(struct ylp_pa *pa)
+static int __ylp_pa_power_on(struct ylp_pa *pa)
 {
 	unsigned int val;
 	int ret;
 	int attempt;
 
-	guard(mutex)(&pa->lock);
 	if (pa->powered)
 		return 0;
 
@@ -554,11 +566,16 @@ err_power:
 	return ret;
 }
 
-static void ylp_pa_power_off(struct ylp_pa *pa)
+static int ylp_pa_power_on(struct ylp_pa *pa)
+{
+	guard(mutex)(&pa->lock);
+	return __ylp_pa_power_on(pa);
+}
+
+static void __ylp_pa_power_off(struct ylp_pa *pa)
 {
 	int ret;
 
-	guard(mutex)(&pa->lock);
 	if (!pa->powered)
 		return;
 
@@ -585,6 +602,12 @@ static void ylp_pa_power_off(struct ylp_pa *pa)
 	pa->powered = false;
 }
 
+static void ylp_pa_power_off(struct ylp_pa *pa)
+{
+	guard(mutex)(&pa->lock);
+	__ylp_pa_power_off(pa);
+}
+
 static int ylp_pa_status_info(struct snd_kcontrol *kcontrol,
 			      struct snd_ctl_elem_info *uinfo)
 {
@@ -601,6 +624,7 @@ static int ylp_pa_status_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&pa->lock);
 	ucontrol->value.integer.value[0] = pa->status;
 	return 0;
 }
@@ -621,6 +645,7 @@ static int ylp_pa_type_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&pa->lock);
 	ucontrol->value.integer.value[0] = pa->type;
 	return 0;
 }
@@ -631,6 +656,7 @@ static int ylp_pa_mute_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&pa->lock);
 	ucontrol->value.enumerated.item[0] = pa->muted ? 1 : 0;
 	return 0;
 }
@@ -642,6 +668,7 @@ static int ylp_pa_mute_put(struct snd_kcontrol *kcontrol,
 	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
 	bool muted = ucontrol->value.enumerated.item[0] != 0;
 
+	guard(mutex)(&pa->lock);
 	/* Vendor sipa_mute_set() ignores mute changes while powered. */
 	if (pa->powered) {
 		dev_dbg(pa->dev, "ch%d mute change ignored while powered\n",
@@ -660,6 +687,7 @@ static int ylp_pa_scene_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&pa->lock);
 	ucontrol->value.enumerated.item[0] = pa->scene;
 	return 0;
 }
@@ -672,6 +700,7 @@ static int ylp_pa_scene_put(struct snd_kcontrol *kcontrol,
 	unsigned int scene = ucontrol->value.enumerated.item[0];
 	int ret = 0;
 
+	guard(mutex)(&pa->lock);
 	if (scene >= YLP_PA_SCENE_COUNT)
 		return -EINVAL;
 	if (scene == pa->scene)
@@ -684,9 +713,9 @@ static int ylp_pa_scene_put(struct snd_kcontrol *kcontrol,
 	 * amplifier to apply it immediately.
 	 */
 	if (pa->type == 7 && pa->powered) {
-		ylp_pa_power_off(pa);
+		__ylp_pa_power_off(pa);
 		usleep_range(5000, 6000);
-		ret = ylp_pa_power_on(pa);
+		ret = __ylp_pa_power_on(pa);
 		if (ret)
 			return ret;
 	}
@@ -773,11 +802,12 @@ static int ylp_pa_dai_startup(struct snd_pcm_substream *substream,
 
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
+	guard(mutex)(&pa->lock);
 	if (pa->muted) {
 		dev_dbg(pa->dev, "ch%d muted, skip power on\n", pa->channel);
 		return 0;
 	}
-	return ylp_pa_power_on(pa);
+	return __ylp_pa_power_on(pa);
 }
 
 static void ylp_pa_dai_shutdown(struct snd_pcm_substream *substream,
@@ -787,7 +817,8 @@ static void ylp_pa_dai_shutdown(struct snd_pcm_substream *substream,
 
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return;
-	ylp_pa_power_off(pa);
+	guard(mutex)(&pa->lock);
+	__ylp_pa_power_off(pa);
 }
 
 static int ylp_pa_dai_hw_params(struct snd_pcm_substream *substream,
@@ -808,10 +839,11 @@ static int ylp_pa_dai_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 
 	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
+	guard(mutex)(&pa->lock);
 	if (pa->muted)
 		return 0;
 	if (mute && pa->powered)
-		ylp_pa_power_off(pa);
+		__ylp_pa_power_off(pa);
 	return 0;
 }
 
