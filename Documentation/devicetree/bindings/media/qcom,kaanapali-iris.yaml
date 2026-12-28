@@ -42,6 +42,18 @@ properties:
   firmware-name:
     maxItems: 1
 
+  non-pixel:
+    type: object
+    properties:
+      iommus:
+        maxItems: 3
+
+  pixel:
+    type: object
+    properties:
+      iommus:
+        maxItems: 1
+
   interconnects:
     maxItems: 2
 
