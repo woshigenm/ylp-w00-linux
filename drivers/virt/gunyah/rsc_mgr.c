@@ -321,6 +321,25 @@ static void gunyah_rm_abort_message(struct gunyah_rm *rm)
 	rm->active_rx_message = NULL;
 }
 
+static bool gunyah_rm_notification_payload_valid(const struct gunyah_rm_message *message)
+{
+	const struct gunyah_rm_vm_exited_payload *exit_payload;
+	u32 reason_size;
+
+	switch (message->msg_id) {
+	case GUNYAH_RM_NOTIFICATION_VM_STATUS:
+		return message->size >= sizeof(struct gunyah_rm_vm_status_payload);
+	case GUNYAH_RM_NOTIFICATION_VM_EXITED:
+		if (message->size < sizeof(*exit_payload))
+			return false;
+		exit_payload = message->payload;
+		reason_size = le32_to_cpu(exit_payload->exit_reason_size);
+		return reason_size <= message->size - sizeof(*exit_payload);
+	default:
+		return true;
+	}
+}
+
 static inline void gunyah_rm_try_complete_message(struct gunyah_rm *rm)
 {
 	struct gunyah_rm_message *message = rm->active_rx_message;
@@ -333,6 +352,14 @@ static inline void gunyah_rm_try_complete_message(struct gunyah_rm *rm)
 		complete(&message->reply.seq_done);
 		break;
 	case RM_RPC_TYPE_NOTIF:
+		if (!gunyah_rm_notification_payload_valid(message)) {
+			pr_err_ratelimited("Malformed RM notification %#x size %zu\n",
+					   message->msg_id, message->size);
+			kfree(message->payload);
+			kfree(message);
+			rm->active_rx_message = NULL;
+			return;
+		}
 		blocking_notifier_call_chain(&rm->nh, message->msg_id,
 					     message->payload);
 
@@ -388,6 +415,11 @@ static void gunyah_rm_process_reply(struct gunyah_rm *rm, const void *msg,
 	const struct gunyah_rm_rpc_reply_hdr *reply_hdr = msg;
 	struct gunyah_rm_message *message;
 	u16 seq_id;
+
+	if (msg_size < sizeof(*reply_hdr)) {
+		pr_err_ratelimited("Short RM reply (%zu bytes)\n", msg_size);
+		return;
+	}
 
 	seq_id = le16_to_cpu(reply_hdr->hdr.seq);
 	message = xa_load(&rm->call_xarray, seq_id);

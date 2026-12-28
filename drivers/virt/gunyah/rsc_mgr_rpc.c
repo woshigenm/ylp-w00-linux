@@ -293,6 +293,8 @@ int gunyah_rm_mem_share(struct gunyah_rm *rm, struct gunyah_rm_mem_parcel *p)
 	/* Set n_entries for memory attribute section to 0 */
 	*attr_section = 0;
 
+	resp = NULL;
+	resp_size = 0;
 	ret = gunyah_rm_call(rm, message_id, msg, msg_size, (void **)&resp,
 			     &resp_size);
 	kfree(msg);
@@ -308,6 +310,10 @@ int gunyah_rm_mem_share(struct gunyah_rm *rm, struct gunyah_rm_mem_parcel *p)
 		return ret;
 	}
 
+	if (!resp || resp_size < sizeof(*resp)) {
+		kfree(resp);
+		return -EBADMSG;
+	}
 	p->mem_handle = le32_to_cpu(*resp);
 	kfree(resp);
 
@@ -376,8 +382,8 @@ int gunyah_rm_alloc_vmid(struct gunyah_rm *rm, u16 vmid)
 		.vmid = cpu_to_le16(vmid),
 	};
 	struct gunyah_rm_vm_alloc_vmid_resp *resp_payload;
-	size_t resp_size;
-	void *resp;
+	size_t resp_size = 0;
+	void *resp = NULL;
 	int ret;
 
 	ret = gunyah_rm_call(rm, GUNYAH_RM_RPC_VM_ALLOC_VMID, &req_payload,
@@ -385,11 +391,17 @@ int gunyah_rm_alloc_vmid(struct gunyah_rm *rm, u16 vmid)
 	if (ret)
 		return ret;
 
-	if (!vmid) {
-		resp_payload = resp;
-		ret = le16_to_cpu(resp_payload->vmid);
+	if (vmid) {
 		kfree(resp);
+		return ret;
 	}
+	if (!resp || resp_size < sizeof(*resp_payload)) {
+		kfree(resp);
+		return -EBADMSG;
+	}
+	resp_payload = resp;
+	ret = le16_to_cpu(resp_payload->vmid);
+	kfree(resp);
 
 	return ret;
 }
@@ -627,25 +639,36 @@ ALLOW_ERROR_INJECTION(gunyah_rm_get_hyp_resources, ERRNO);
  */
 int gunyah_rm_get_vmid(struct gunyah_rm *rm, u16 *vmid)
 {
+	static DEFINE_MUTEX(vmid_lock);
 	static u16 cached_vmid = GUNYAH_VMID_INVAL;
-	size_t resp_size;
-	__le32 *resp;
+	size_t resp_size = 0;
+	__le32 *resp = NULL;
 	int ret;
 
+	mutex_lock(&vmid_lock);
 	if (cached_vmid != GUNYAH_VMID_INVAL) {
 		*vmid = cached_vmid;
+		mutex_unlock(&vmid_lock);
 		return 0;
 	}
 
 	ret = gunyah_rm_call(rm, GUNYAH_RM_RPC_VM_GET_VMID, NULL, 0,
 			     (void **)&resp, &resp_size);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&vmid_lock);
 		return ret;
+	}
+	if (!resp || resp_size < sizeof(*resp)) {
+		kfree(resp);
+		mutex_unlock(&vmid_lock);
+		return -EBADMSG;
+	}
 
 	*vmid = cached_vmid = lower_16_bits(le32_to_cpu(*resp));
 	kfree(resp);
+	mutex_unlock(&vmid_lock);
 
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(gunyah_rm_get_vmid);
 
@@ -730,8 +753,8 @@ int gunyah_rm_get_log(struct gunyah_rm *rm, u16 log_id, u64 *addr, u64 *size)
 	struct gunyah_rm_get_log_req req = {
 		.log_id = cpu_to_le16(log_id),
 	};
-	struct gunyah_rm_get_log_resp *resp;
-	size_t resp_size;
+	struct gunyah_rm_get_log_resp *resp = NULL;
+	size_t resp_size = 0;
 	int ret;
 
 	ret = gunyah_rm_call(rm, GUNYAH_RM_RPC_GET_LOG, &req,
@@ -739,6 +762,10 @@ int gunyah_rm_get_log(struct gunyah_rm *rm, u16 log_id, u64 *addr, u64 *size)
 
 	if (ret)
 		return ret;
+	if (!resp || resp_size < sizeof(*resp)) {
+		kfree(resp);
+		return -EBADMSG;
+	}
 
 	*addr = le64_to_cpu(resp->addr);
 	*size = le64_to_cpu(resp->size);
