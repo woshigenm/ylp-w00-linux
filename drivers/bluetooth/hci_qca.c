@@ -1371,32 +1371,45 @@ free:
 	return 0;
 }
 
+#define QCA_COMMON_RECV_PKTS \
+	{ H4_RECV_ACL,             .recv = qca_recv_acl_data }, \
+	{ H4_RECV_SCO,             .recv = hci_recv_frame    }, \
+	{ H4_RECV_EVENT,           .recv = qca_recv_event    }, \
+	{ H4_RECV_ISO,             .recv = hci_recv_frame    }, \
+	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  }, \
+	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  }, \
+	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind }
+
 static const struct h4_recv_pkt qca_recv_pkts[] = {
+	QCA_COMMON_RECV_PKTS,
+};
+
+static const struct h4_recv_pkt qca_recv_pkts_wcn7861[] = {
 	{ .type = QCA_PERI_EVENT_PKT, .hlen = 3, .loff = 2, .lsize = 1,
 	  .maxlen = 258, .recv = qca_recv_peripheral },
-	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
-	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
-	{ H4_RECV_EVENT,           .recv = qca_recv_event    },
-	{ H4_RECV_ISO,             .recv = hci_recv_frame    },
-	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
-	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
-	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
+	QCA_COMMON_RECV_PKTS,
 };
+
+#undef QCA_COMMON_RECV_PKTS
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
 {
 	struct qca_data *qca = hu->priv;
-	size_t pkts = ARRAY_SIZE(qca_recv_pkts);
+	const struct h4_recv_pkt *pkts;
+	size_t num;
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
 
-	/* The peripheral packet type is only valid for WCN7861. */
-	if (qca_soc_type(hu) != QCA_WCN7861)
-		pkts--;
+	if (qca_soc_type(hu) == QCA_WCN7861) {
+		pkts = qca_recv_pkts_wcn7861;
+		num = ARRAY_SIZE(qca_recv_pkts_wcn7861);
+	} else {
+		pkts = qca_recv_pkts;
+		num = ARRAY_SIZE(qca_recv_pkts);
+	}
 
-	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
-				  qca_recv_pkts, pkts);
+	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count, pkts, num);
 	if (IS_ERR(qca->rx_skb)) {
 		int err = PTR_ERR(qca->rx_skb);
 		bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
