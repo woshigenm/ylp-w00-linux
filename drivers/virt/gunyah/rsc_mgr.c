@@ -22,6 +22,7 @@
 #include <linux/libfdt.h>
 #include <linux/of_fdt.h>
 #include <linux/slab.h>
+#include <linux/refcount.h>
 
 #include <asm/gunyah.h>
 
@@ -124,16 +125,20 @@ struct gunyah_rm_message {
 	u8 num_fragments;
 	u8 fragments_received;
 
+	refcount_t refcount;
+
 	/**
 	 * @ret: Linux return code, there was an error processing message
 	 * @seq: Sequence ID for the main message.
 	 * @rm_error: For request/reply sequences with standard replies
 	 * @seq_done: Signals caller that the RM reply has been received
+	 * @completed: Reply was already delivered (protected by call_lock)
 	 */
 	struct {
 		int ret;
 		u16 seq;
 		enum gunyah_rm_error rm_error;
+		bool completed;
 		struct completion seq_done;
 	} reply;
 };
@@ -159,6 +164,7 @@ struct gunyah_rm {
 	struct gunyah_rm_message *active_rx_message;
 
 	struct xarray call_xarray;
+	spinlock_t call_lock;
 	u32 next_seq;
 
 	unsigned char recv_msg[GUNYAH_RM_MSGQ_MSG_SIZE];
@@ -303,19 +309,36 @@ static int gunyah_rm_init_message_payload(struct gunyah_rm_message *message,
 	return 0;
 }
 
+static void gunyah_rm_message_put(struct gunyah_rm_message *message)
+{
+	if (!message)
+		return;
+	if (refcount_dec_and_test(&message->refcount)) {
+		kfree(message->payload);
+		kfree(message);
+	}
+}
+
 static void gunyah_rm_abort_message(struct gunyah_rm *rm)
 {
-	kfree(rm->active_rx_message->payload);
+	struct gunyah_rm_message *message = rm->active_rx_message;
 
-	switch (rm->active_rx_message->type) {
+	if (!message)
+		return;
+
+	switch (message->type) {
 	case RM_RPC_TYPE_REPLY:
-		rm->active_rx_message->reply.ret = -EIO;
-		complete(&rm->active_rx_message->reply.seq_done);
+		message->reply.ret = -EIO;
+		spin_lock(&rm->call_lock);
+		message->reply.completed = true;
+		spin_unlock(&rm->call_lock);
+		complete(&message->reply.seq_done);
+		gunyah_rm_message_put(message);
 		break;
 	case RM_RPC_TYPE_NOTIF:
 		fallthrough;
 	default:
-		kfree(rm->active_rx_message);
+		gunyah_rm_message_put(message);
 	}
 
 	rm->active_rx_message = NULL;
@@ -349,22 +372,23 @@ static inline void gunyah_rm_try_complete_message(struct gunyah_rm *rm)
 
 	switch (message->type) {
 	case RM_RPC_TYPE_REPLY:
+		spin_lock(&rm->call_lock);
+		message->reply.completed = true;
+		spin_unlock(&rm->call_lock);
 		complete(&message->reply.seq_done);
+		gunyah_rm_message_put(message);
 		break;
 	case RM_RPC_TYPE_NOTIF:
 		if (!gunyah_rm_notification_payload_valid(message)) {
 			pr_err_ratelimited("Malformed RM notification %#x size %zu\n",
 					   message->msg_id, message->size);
-			kfree(message->payload);
-			kfree(message);
+			gunyah_rm_message_put(message);
 			rm->active_rx_message = NULL;
 			return;
 		}
 		blocking_notifier_call_chain(&rm->nh, message->msg_id,
 					     message->payload);
-
-		kfree(message->payload);
-		kfree(message);
+		gunyah_rm_message_put(message);
 		break;
 	default:
 		pr_err_ratelimited("Invalid message type (%u) received\n",
@@ -392,6 +416,7 @@ static void gunyah_rm_process_notif(struct gunyah_rm *rm, const void *msg,
 	if (!message)
 		return;
 
+	refcount_set(&message->refcount, 1);
 	message->type = RM_RPC_TYPE_NOTIF;
 	message->msg_id = le32_to_cpu(hdr->msg_id);
 
@@ -400,7 +425,7 @@ static void gunyah_rm_process_notif(struct gunyah_rm *rm, const void *msg,
 	if (ret) {
 		pr_err("Failed to initialize message for notification: %d\n",
 		       ret);
-		kfree(message);
+		gunyah_rm_message_put(message);
 		return;
 	}
 
@@ -422,9 +447,16 @@ static void gunyah_rm_process_reply(struct gunyah_rm *rm, const void *msg,
 	}
 
 	seq_id = le16_to_cpu(reply_hdr->hdr.seq);
+	spin_lock(&rm->call_lock);
 	message = xa_load(&rm->call_xarray, seq_id);
+	if (!message || message->msg_id != le32_to_cpu(reply_hdr->hdr.msg_id) ||
+	    message->reply.completed)
+		message = NULL;
+	else
+		refcount_inc(&message->refcount);
+	spin_unlock(&rm->call_lock);
 
-	if (!message || message->msg_id != le32_to_cpu(reply_hdr->hdr.msg_id))
+	if (!message)
 		return;
 
 	if (rm->active_rx_message) {
@@ -438,7 +470,11 @@ static void gunyah_rm_process_reply(struct gunyah_rm *rm, const void *msg,
 			seq_id);
 		/* Send message complete and error the client. */
 		message->reply.ret = -ENOMEM;
+		spin_lock(&rm->call_lock);
+		message->reply.completed = true;
+		spin_unlock(&rm->call_lock);
 		complete(&message->reply.seq_done);
+		gunyah_rm_message_put(message);
 		return;
 	}
 
@@ -644,7 +680,7 @@ static int gunyah_rm_send_request(struct gunyah_rm *rm, u32 message_id,
 int gunyah_rm_call(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
 		   size_t req_buf_size, void **resp_buf, size_t *resp_buf_size)
 {
-	struct gunyah_rm_message message = { 0 };
+	struct gunyah_rm_message *message;
 	u32 seq_id;
 	int ret;
 
@@ -652,23 +688,28 @@ int gunyah_rm_call(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
 	if (!rm || !message_id || (!req_buf && req_buf_size))
 		return -EINVAL;
 
-	message.type = RM_RPC_TYPE_REPLY;
-	message.msg_id = message_id;
+	message = kzalloc(sizeof(*message), GFP_KERNEL);
+	if (!message)
+		return -ENOMEM;
 
-	message.reply.seq_done =
-		COMPLETION_INITIALIZER_ONSTACK(message.reply.seq_done);
+	refcount_set(&message->refcount, 1);
+	message->type = RM_RPC_TYPE_REPLY;
+	message->msg_id = message_id;
+	init_completion(&message->reply.seq_done);
 
 	/* Allocate a new seq number for this message */
-	ret = xa_alloc_cyclic(&rm->call_xarray, &seq_id, &message, xa_limit_16b,
+	ret = xa_alloc_cyclic(&rm->call_xarray, &seq_id, message, xa_limit_16b,
 			      &rm->next_seq, GFP_KERNEL);
-	if (ret < 0)
+	if (ret < 0) {
+		gunyah_rm_message_put(message);
 		return ret;
-	message.reply.seq = lower_16_bits(seq_id);
+	}
+	message->reply.seq = lower_16_bits(seq_id);
 
 	mutex_lock(&rm->send_lock);
 	/* Send the request to the Resource Manager */
 	ret = gunyah_rm_send_request(rm, message_id, req_buf, req_buf_size,
-				     &message);
+				     message);
 	if (ret < 0) {
 		pr_warn("Failed to send request. Error: %d\n", ret);
 		goto out;
@@ -678,39 +719,37 @@ int gunyah_rm_call(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
 	 * Wait for response. Uninterruptible because rollback based on what RM did to VM
 	 * requires us to know how RM handled the call.
 	 */
-	wait_for_completion(&message.reply.seq_done);
+	wait_for_completion(&message->reply.seq_done);
 
 	/* Check for internal (kernel) error waiting for the response */
-	if (message.reply.ret) {
-		ret = message.reply.ret;
+	if (message->reply.ret) {
+		ret = message->reply.ret;
 		goto out;
 	}
 
 	/* Got a response, did resource manager give us an error? */
-	if (message.reply.rm_error != GUNYAH_RM_ERROR_OK) {
+	if (message->reply.rm_error != GUNYAH_RM_ERROR_OK) {
 		pr_warn("RM rejected message %08x. Error: %d\n",
-			 message_id, message.reply.rm_error);
-		ret = gunyah_rm_error_remap(message.reply.rm_error);
-		kfree(message.payload);
+			 message_id, message->reply.rm_error);
+		ret = gunyah_rm_error_remap(message->reply.rm_error);
 		goto out;
 	}
 
 	/* Everything looks good, return the payload */
 	if (resp_buf_size)
-		*resp_buf_size = message.size;
+		*resp_buf_size = message->size;
 
-	if (message.size && resp_buf) {
-		*resp_buf = message.payload;
-	} else {
-		/* kfree in case RM sent us multiple fragments but never any data in
-		 * those fragments. We would've allocated memory for it, but message.size == 0
-		 */
-		kfree(message.payload);
+	if (message->size && resp_buf) {
+		*resp_buf = message->payload;
+		message->payload = NULL;
 	}
 
 out:
 	mutex_unlock(&rm->send_lock);
-	xa_erase(&rm->call_xarray, message.reply.seq);
+	spin_lock(&rm->call_lock);
+	xa_erase(&rm->call_xarray, message->reply.seq);
+	spin_unlock(&rm->call_lock);
+	gunyah_rm_message_put(message);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(gunyah_rm_call);
@@ -1151,6 +1190,7 @@ static int __init gunyah_rm_init(void)
 	mutex_init(&rm->send_lock);
 	init_completion(&rm->send_ready);
 	BLOCKING_INIT_NOTIFIER_HEAD(&rm->nh);
+	spin_lock_init(&rm->call_lock);
 	xa_init_flags(&rm->call_xarray, XA_FLAGS_ALLOC);
 
 	ret = gunyah_rm_probe_info_area(rm);
