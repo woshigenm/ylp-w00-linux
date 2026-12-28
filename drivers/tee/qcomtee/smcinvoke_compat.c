@@ -1256,6 +1256,11 @@ static long smci_process_invoke_req(struct qcomtee_object *target,
 		smci_dump_user_buf("IB", u_args[0].b.addr, u_args[0].b.size);
 	}
 
+	if (!READ_ONCE(qcomtee_global)) {
+		ret = -ENODEV;
+		goto out_cleanup_pre;
+	}
+
 	oic = qcomtee_object_invoke_ctx_alloc(qcomtee_global->ctx);
 	if (!oic) {
 		ret = -ENOMEM;
@@ -1522,6 +1527,7 @@ static struct miscdevice smci_miscdev = {
 	.fops = &smci_root_fops,
 	.mode = 0666,
 };
+static bool smci_registered;
 
 int qcomtee_smcinvoke_register(void)
 {
@@ -1530,6 +1536,7 @@ int qcomtee_smcinvoke_register(void)
 	ret = misc_register(&smci_miscdev);
 	if (ret)
 		return ret;
+	smci_registered = true;
 
 	smci_proc_dir = proc_mkdir("qcomtee", NULL);
 	if (smci_proc_dir)
@@ -1546,9 +1553,14 @@ int qcomtee_smcinvoke_register(void)
 void qcomtee_smcinvoke_unregister(void)
 {
 	cancel_delayed_work_sync(&smci_reboot_work);
-	if (smci_proc_dir)
+	if (smci_proc_dir) {
 		proc_remove(smci_proc_dir);
-	misc_deregister(&smci_miscdev);
+		smci_proc_dir = NULL;
+	}
+	if (smci_registered) {
+		misc_deregister(&smci_miscdev);
+		smci_registered = false;
+	}
 }
 
 MODULE_IMPORT_NS("DMA_BUF");

@@ -712,9 +712,6 @@ static int qcomtee_probe(struct platform_device *pdev)
 	if (!qcomtee)
 		return -ENOMEM;
 
-	qcomtee_global = qcomtee;
-	qcomtee_dev = &pdev->dev;
-
 	pool = qcomtee_shm_pool_alloc();
 	if (IS_ERR(pool)) {
 		err = PTR_ERR(pool);
@@ -767,6 +764,9 @@ static int qcomtee_probe(struct platform_device *pdev)
 		QTEE_VERSION_GET_MINOR(qcomtee->qtee_version),
 		QTEE_VERSION_GET_PATCH(qcomtee->qtee_version));
 
+	WRITE_ONCE(qcomtee_global, qcomtee);
+	WRITE_ONCE(qcomtee_dev, &pdev->dev);
+
 	err = qcomtee_smcinvoke_register();
 	if (err)
 		pr_err("failed to register smcinvoke compat device: %d\n", err);
@@ -801,8 +801,8 @@ static void qcomtee_remove(struct platform_device *pdev)
 	struct qcomtee *qcomtee = platform_get_drvdata(pdev);
 
 	qcomtee_smcinvoke_unregister();
-	qcomtee_global = NULL;
-	qcomtee_dev = NULL;
+	WRITE_ONCE(qcomtee_global, NULL);
+	WRITE_ONCE(qcomtee_dev, NULL);
 	teedev_close_context(qcomtee->ctx);
 	/* Wait for RELEASE operations to be processed for QTEE objects. */
 	tee_device_unregister(qcomtee->teedev);

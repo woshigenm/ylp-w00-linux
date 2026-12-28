@@ -230,11 +230,13 @@ int qcomtee_mem_object_map(struct qcomtee_object *object,
 		struct sg_table *sgt;
 		int err;
 
-		if (!qcomtee_dev)
+		struct device *dev = READ_ONCE(qcomtee_dev);
+
+		if (!dev)
 			return -ENODEV;
 
 		mem_object->buf_attach = dma_buf_attach(mem_object->dma_buf,
-							qcomtee_dev);
+							dev);
 		if (IS_ERR(mem_object->buf_attach)) {
 			err = PTR_ERR(mem_object->buf_attach);
 			if (qcomtee_debug_io)
