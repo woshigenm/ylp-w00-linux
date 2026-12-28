@@ -46,6 +46,8 @@ static bool power_good(struct pogo_port *p)
 {
 	struct pogo_board *b = container_of(p, struct pogo_board, port);
 
+	if (!b->data)
+		return false;
 	return gpiod_get_raw_value_cansleep(b->enable) == 1 &&
 		regulator_is_enabled(b->data) > 0 &&
 		regulator_get_voltage(b->data) == 1800000;
@@ -78,9 +80,11 @@ static void unprepare(struct pogo_board *b)
 	ret = pinctrl_select_state(b->pins, b->idle);
 	if (ret)
 		dev_warn(&b->port.uart->dev, "idle state: %d\n", ret);
-	ret = regulator_disable(b->data);
-	if (ret)
-		dev_warn(&b->port.uart->dev, "data supply release: %d\n", ret);
+	if (b->data) {
+		ret = regulator_disable(b->data);
+		if (ret)
+			dev_warn(&b->port.uart->dev, "data supply release: %d\n", ret);
+	}
 	b->voted = false;
 }
 
@@ -102,6 +106,8 @@ static int prepare(struct pogo_board *b)
 	if (IS_ERR(b->idle))
 		return PTR_ERR(b->idle);
 
+	if (!b->data)
+		return -ENODEV;
 	ret = gpiod_direction_output_raw(b->enable, 0);
 	if (ret)
 		return ret;
@@ -159,8 +165,12 @@ static int pogo_probe(struct serdev_device *s)
 	if (IS_ERR(b->enable))
 		return PTR_ERR(b->enable);
 	b->data = devm_regulator_get_optional(dev, "keyboard-data");
-	if (IS_ERR(b->data))
-		return PTR_ERR(b->data);
+	if (IS_ERR(b->data)) {
+		if (PTR_ERR(b->data) == -ENODEV)
+			b->data = NULL;
+		else
+			return PTR_ERR(b->data);
+	}
 	b->irq = gpiod_to_irq(b->detect);
 	if (b->irq < 0)
 		return b->irq;
