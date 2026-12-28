@@ -60,20 +60,33 @@ properties:
   vddwlmx-supply:
     description: VDD_WLMX supply regulator handle
 
+  honor,radio-sequencer:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the board power sequencer that controls the shared
+      WCN7861 supplies. When present, the individual supply properties
+      below are managed by the sequencer and may be omitted.
+
 required:
   - compatible
-  - vddrfacmn-supply
-  - vddaon-supply
-  - vddwlcx-supply
-  - vddwlmx-supply
-  - vddrfa0p8-supply
-  - vddrfa1p2-supply
-  - vddrfa1p8-supply
 
 allOf:
   - $ref: bluetooth-controller.yaml#
   - $ref: qcom,bluetooth-common.yaml
   - $ref: /schemas/serial/serial-peripheral-props.yaml#
+  - if:
+      not:
+        required:
+          - honor,radio-sequencer
+    then:
+      required:
+        - vddrfacmn-supply
+        - vddaon-supply
+        - vddwlcx-supply
+        - vddwlmx-supply
+        - vddrfa0p8-supply
+        - vddrfa1p2-supply
+        - vddrfa1p8-supply
 
 unevaluatedProperties: false
 
