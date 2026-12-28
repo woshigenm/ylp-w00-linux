@@ -598,6 +598,8 @@ int gunyah_vm_binding_alloc(struct gunyah_vm *ghvm,
 		return -EINVAL;
 
 	if (check_add_overflow(region->guest_phys_addr, region->memory_size,
+			       &end) ||
+	    check_add_overflow(region->userspace_addr, region->memory_size,
 			       &end))
 		return -EOVERFLOW;
 
@@ -637,7 +639,7 @@ static int gunyah_gup_demand_page(struct gunyah_vm *ghvm, struct gunyah_vm_bindi
 {
 	unsigned long gfn = gunyah_gpa_to_gfn(gpa);
 	unsigned int gup_flags;
-	u64 offset;
+	u64 offset, start_gfn, bind_start, bind_end;
 	int pinned, ret;
 	struct page *page;
 	struct folio *folio;
@@ -658,7 +660,7 @@ static int gunyah_gup_demand_page(struct gunyah_vm *ghvm, struct gunyah_vm_bindi
 					gup_flags, &page);
 
 	if (pinned != 1) {
-		ret = pinned;
+		ret = pinned ? pinned : -EFAULT;
 		goto unlock_page;
 	}
 
@@ -669,8 +671,21 @@ static int gunyah_gup_demand_page(struct gunyah_vm *ghvm, struct gunyah_vm_bindi
 		goto unpin_page;
 	}
 
+	if (folio_page_idx(folio, page) > gfn) {
+		ret = -EINVAL;
+		goto unpin_page;
+	}
+	start_gfn = gfn - folio_page_idx(folio, page);
+	bind_start = gunyah_gpa_to_gfn(b->guest_phys_addr);
+	bind_end = gunyah_gpa_to_gfn(b->guest_phys_addr + b->size);
+	if (start_gfn < bind_start ||
+	    folio_nr_pages(folio) > bind_end - start_gfn) {
+		ret = -EINVAL;
+		goto unpin_page;
+	}
+
 	folio_lock(folio);
-	ret = gunyah_vm_provide_folio(ghvm, folio, gfn - folio_page_idx(folio, page),
+	ret = gunyah_vm_provide_folio(ghvm, folio, start_gfn,
 				      !(b->share_type == VM_MEM_LEND),
 				      !!(b->flags & GUNYAH_MEM_ALLOW_WRITE));
 	folio_unlock(folio);
@@ -733,14 +748,22 @@ static int gunyah_gup_share_parcel(struct gunyah_vm *ghvm,
 {
 	struct gunyah_rm_mem_parcel *parcel = &vm_parcel->parcel;
 	struct page **pages;
-	unsigned long i, offset, entries, entry_size, remaining;
-	u64 parcel_start, parcel_pages;
+	unsigned long i, entries, entry_size, remaining;
+	u64 parcel_start, parcel_pages, offset, length;
+	u64 bind_start, bind_end;
 	unsigned int gup_flags;
 	struct folio *folio;
 	unsigned long prev_pfn;
 	int pinned, ret;
 
+	if (!*nr || gunyah_gfn_to_gpa(*gfn) < b->guest_phys_addr)
+		return -EINVAL;
 	offset = gunyah_gfn_to_gpa(*gfn) - b->guest_phys_addr;
+	if (check_mul_overflow((u64)*nr, (u64)PAGE_SIZE, &length) ||
+	    offset >= b->size || length > b->size - offset)
+		return -EINVAL;
+	bind_start = gunyah_gpa_to_gfn(b->guest_phys_addr);
+	bind_end = gunyah_gpa_to_gfn(b->guest_phys_addr + b->size);
 	pages = kcalloc(*nr, sizeof(*pages), GFP_KERNEL_ACCOUNT);
 	if (!pages)
 		return -ENOMEM;
@@ -759,7 +782,7 @@ static int gunyah_gup_share_parcel(struct gunyah_vm *ghvm,
 		goto unpin_all;
 	}
 
-	ret = account_locked_vm(current->mm, pinned, true);
+	ret = account_locked_vm(ghvm->mm_s, pinned, true);
 	if (ret)
 		goto unpin_all;
 	remaining = pinned;
@@ -773,8 +796,17 @@ static int gunyah_gup_share_parcel(struct gunyah_vm *ghvm,
 	}
 
 	folio = page_folio(pages[0]);
+	if (folio_page_idx(folio, pages[0]) > *gfn) {
+		ret = -EINVAL;
+		goto free_mem_entries;
+	}
 	parcel_start = *gfn - folio_page_idx(folio, pages[0]);
 	parcel_pages = folio_nr_pages(folio);
+	if (parcel_start < bind_start ||
+	    parcel_pages > bind_end - parcel_start) {
+		ret = -EINVAL;
+		goto free_mem_entries;
+	}
 	parcel->mem_entries[0].phys_addr = cpu_to_le64(PFN_PHYS(folio_pfn(folio)));
 	entry_size = folio_size(folio);
 	entries = 0;
@@ -791,7 +823,7 @@ static int gunyah_gup_share_parcel(struct gunyah_vm *ghvm,
 			 * rollback never unpins it a second time.
 			 */
 			unpin_user_page(pages[i]);
-			account_locked_vm(current->mm, 1, false);
+			account_locked_vm(ghvm->mm_s, 1, false);
 			pages[i] = NULL;
 			remaining--;
 		} else if (prev_pfn + 1 == pfn) {
@@ -809,6 +841,10 @@ static int gunyah_gup_share_parcel(struct gunyah_vm *ghvm,
 	}
 	parcel->mem_entries[entries].size = cpu_to_le64(entry_size);
 	parcel->n_mem_entries = entries + 1;
+	if (parcel_pages > bind_end - parcel_start) {
+		ret = -EINVAL;
+		goto free_mem_entries;
+	}
 	ret = gunyah_rm_mem_share(ghvm->rm, parcel);
 	if (ret) {
 		if (ret == GUNYAH_RM_ERR_UNCERTAIN) {
@@ -840,14 +876,14 @@ free_mem_entries:
 	kfree(parcel->mem_entries);
 	parcel->mem_entries = NULL;
 	parcel->n_mem_entries = 0;
-	account_locked_vm(current->mm, remaining, false);
+	account_locked_vm(ghvm->mm_s, remaining, false);
 	for (i = 0; i < pinned; i++)
 		if (pages[i])
 			unpin_user_page(pages[i]);
 	kfree(pages);
 	return ret;
 unaccount_remaining:
-	account_locked_vm(current->mm, remaining, false);
+	account_locked_vm(ghvm->mm_s, remaining, false);
 unpin_all:
 	for (i = 0; i < pinned; i++)
 		if (pages[i])
