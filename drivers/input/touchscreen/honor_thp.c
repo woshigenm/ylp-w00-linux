@@ -28,6 +28,7 @@
 #include <linux/platform_device.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/spi/spi.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
@@ -342,6 +343,7 @@ struct thp_state {
 	struct mutex frame_lock;
 	struct mutex event_lock;
 	struct mutex cb_lock;
+	spinlock_t status_lock;
 	struct mutex hw_owner_lock;
 	struct thp_file *hw_lock_owner;
 	struct list_head frame_list;
@@ -354,7 +356,7 @@ struct thp_state {
 	bool suspended;
 	bool panel_on;
 	bool reset_flag;
-	u32 status;
+	unsigned long status;
 	struct thp_scene_info scene_info;
 	struct thp_window_info window;
 	struct thp_input_dev_config input_cfg;
@@ -409,15 +411,30 @@ struct thp_state {
 
 static struct thp_state *g_thp;
 
+static bool thp_status_test(struct thp_state *st, int type)
+{
+	unsigned long flags;
+	bool set;
+
+	spin_lock_irqsave(&st->status_lock, flags);
+	set = type >= 0 && type < BITS_PER_LONG && test_bit(type, &st->status);
+	spin_unlock_irqrestore(&st->status_lock, flags);
+	return set;
+}
+
 static void thp_set_status(struct thp_state *st, int type, int value)
 {
-	if (!st)
+	unsigned long flags;
+
+	if (!st || type < 0 || type >= BITS_PER_LONG)
 		return;
+	spin_lock_irqsave(&st->status_lock, flags);
 	if (value)
-		set_bit(type, (unsigned long *)&st->status);
+		__set_bit(type, &st->status);
 	else
-		clear_bit(type, (unsigned long *)&st->status);
+		__clear_bit(type, &st->status);
 	st->status_updated = true;
+	spin_unlock_irqrestore(&st->status_lock, flags);
 	wake_up_interruptible(&st->wrapper_wq);
 }
 
@@ -1212,13 +1229,17 @@ static long thp_wrapper_ioctl(struct file *file, unsigned int cmd,
 		return 0;
 	}
 	case THP_INPUT_MT_WRAPPER_IOCTL_READ_STATUS: {
-		u32 status = st->status;
+		unsigned long flags;
+		u32 status;
 
 		if (!uarg)
 			return -EINVAL;
+		spin_lock_irqsave(&st->status_lock, flags);
+		status = (u32)st->status;
+		st->status_updated = false;
+		spin_unlock_irqrestore(&st->status_lock, flags);
 		if (copy_to_user(uarg, &status, sizeof(status)))
 			return -EFAULT;
-		st->status_updated = false;
 		return 0;
 	}
 	case THP_INPUT_MT_WRAPPER_IOCTL_READ_INPUT_CONFIG:
@@ -1586,7 +1607,7 @@ static unsigned int thp_wrapper_poll(struct file *file, poll_table *wait)
 	if (!st)
 		return POLLERR;
 	poll_wait(file, &st->wrapper_wq, wait);
-	if (st->status_updated)
+	if (READ_ONCE(st->status_updated))
 		mask |= POLLIN | POLLRDNORM;
 	return mask;
 }
@@ -1608,7 +1629,7 @@ static ssize_t thp_status_show(struct device *dev,
 
 	if (!st)
 		return -ENODEV;
-	return sysfs_emit(buf, "status=0x%x\n", st->status);
+	return sysfs_emit(buf, "status=0x%lx\n", READ_ONCE(st->status));
 }
 static DEVICE_ATTR(thp_status, 0444, thp_status_show, NULL);
 
@@ -1652,8 +1673,7 @@ static ssize_t thp_touch_switch_store(struct device *dev,
 	st->scene_info.status = status;
 	st->scene_info.parameter = parameter;
 	thp_set_status(st, THP_STATUS_TOUCH_SCENE,
-		       !test_bit(THP_STATUS_TOUCH_SCENE,
-				 (unsigned long *)&st->status));
+		       !thp_status_test(st, THP_STATUS_TOUCH_SCENE));
 	return count;
 }
 static DEVICE_ATTR(touch_switch, 0660, thp_touch_switch_show,
@@ -1679,8 +1699,7 @@ static ssize_t thp_touch_window_show(struct device *dev,
 	if (!st)
 		return -ENODEV;
 	return sysfs_emit(buf, "%d %d %d %d %d\n",
-			  test_bit(THP_STATUS_HOLSTER,
-				   (unsigned long *)&st->status),
+			  thp_status_test(st, THP_STATUS_HOLSTER),
 			  st->window.x0, st->window.y0,
 			  st->window.x1, st->window.y1);
 }
@@ -1702,8 +1721,7 @@ static ssize_t thp_touch_window_store(struct device *dev,
 	st->window.x1 = x1;
 	st->window.y1 = y1;
 	thp_set_status(st, THP_STATUS_WINDOW_UPDATE,
-		       !test_bit(THP_STATUS_WINDOW_UPDATE,
-				 (unsigned long *)&st->status));
+		       !thp_status_test(st, THP_STATUS_WINDOW_UPDATE));
 	return count;
 }
 static DEVICE_ATTR(touch_window, 0660, thp_touch_window_show,
@@ -1718,8 +1736,7 @@ static ssize_t thp_touch_resume_info_show(struct device *dev,
 	if (!st)
 		return -ENODEV;
 	return sysfs_emit(buf, "%u\n",
-			  test_bit(THP_STATUS_POWER,
-				   (unsigned long *)&st->status));
+			  thp_status_test(st, THP_STATUS_POWER));
 }
 static DEVICE_ATTR(touch_resume_info, 0660, thp_touch_resume_info_show,
 		   thp_generic_store);
@@ -1733,8 +1750,7 @@ static ssize_t thp_charger_state_show(struct device *dev,
 	if (!st)
 		return -ENODEV;
 	return sysfs_emit(buf, "%u\n",
-			  test_bit(THP_STATUS_CHARGER,
-				   (unsigned long *)&st->status));
+			  thp_status_test(st, THP_STATUS_CHARGER));
 }
 
 static ssize_t thp_charger_state_store(struct device *dev,
@@ -2276,6 +2292,7 @@ static int thp_probe(struct spi_device *spi)
 	st->dev = dev;
 	st->spi = spi;
 	mutex_init(&st->spi_lock);
+	spin_lock_init(&st->status_lock);
 	mutex_init(&st->hw_owner_lock);
 	mutex_init(&st->frame_lock);
 	mutex_init(&st->event_lock);
