@@ -788,6 +788,7 @@ static long gunyah_vm_set_boot_context(struct gunyah_vm *ghvm,
 {
 	u8 reg_set, reg_index; /* to check values are reasonable */
 	u64 *value;
+	void *old;
 	int ret;
 
 	if (boot_ctx->reg & ~BOOT_CONTEXT_REG_MASK)
@@ -813,7 +814,7 @@ static long gunyah_vm_set_boot_context(struct gunyah_vm *ghvm,
 		return -EINVAL;
 	}
 
-	ret = down_read_interruptible(&ghvm->status_lock);
+	ret = down_write_killable(&ghvm->status_lock);
 	if (ret)
 		return ret;
 
@@ -833,12 +834,16 @@ static long gunyah_vm_set_boot_context(struct gunyah_vm *ghvm,
 	}
 	*value = boot_ctx->value;
 
-	ret = xa_err(xa_store(&ghvm->boot_context, boot_ctx->reg,
-			      value, GFP_KERNEL));
-	if (ret)
+	old = xa_store(&ghvm->boot_context, boot_ctx->reg, value, GFP_KERNEL);
+	if (xa_is_err(old)) {
+		ret = xa_err(old);
 		kfree(value);
+	} else {
+		kfree(old);
+		ret = 0;
+	}
 out:
-	up_read(&ghvm->status_lock);
+	up_write(&ghvm->status_lock);
 	return ret;
 }
 
@@ -1061,14 +1066,21 @@ static long gunyah_vm_ioctl(struct file *filp, unsigned int cmd,
 		struct gunyah_vm_dtb_config dtb_config;
 		u64 end;
 
+		if (ghvm->mm_s != current->mm)
+			return -EPERM;
 		if (copy_from_user(&dtb_config, argp, sizeof(dtb_config)))
 			return -EFAULT;
-
 		if (check_add_overflow(dtb_config.guest_phys_addr,
 				       dtb_config.size, &end))
 			return -EOVERFLOW;
 
+		down_write(&ghvm->status_lock);
+		if (ghvm->vm_status != GUNYAH_RM_VM_STATUS_NO_STATE) {
+			up_write(&ghvm->status_lock);
+			return -EINVAL;
+		}
 		ghvm->dtb.config = dtb_config;
+		up_write(&ghvm->status_lock);
 
 		r = 0;
 		break;
@@ -1077,17 +1089,24 @@ static long gunyah_vm_ioctl(struct file *filp, unsigned int cmd,
 		struct gunyah_vm_firmware_config fw_config;
 		u64 end;
 
+		if (ghvm->mm_s != current->mm)
+			return -EPERM;
 		if (copy_from_user(&fw_config, argp, sizeof(fw_config)))
 			return -EFAULT;
-
 		if (check_add_overflow(fw_config.guest_phys_addr,
 				       fw_config.size, &end))
 			return -EOVERFLOW;
 
+		down_write(&ghvm->status_lock);
+		if (ghvm->vm_status != GUNYAH_RM_VM_STATUS_NO_STATE) {
+			up_write(&ghvm->status_lock);
+			return -EINVAL;
+		}
 		ghvm->fw.config = fw_config;
 		/* Set new auth type only if type was not set until now */
 		if (ghvm->auth == GUNYAH_RM_VM_AUTH_NONE)
 			ghvm->auth = GUNYAH_RM_VM_AUTH_QCOM_ANDROID_PVM;
+		up_write(&ghvm->status_lock);
 
 		r = 0;
 		break;
@@ -1187,6 +1206,8 @@ static long gunyah_vm_ioctl(struct file *filp, unsigned int cmd,
 	case GUNYAH_VM_SET_BOOT_CONTEXT: {
 		struct gunyah_vm_boot_context boot_ctx;
 
+		if (ghvm->mm_s != current->mm)
+			return -EPERM;
 		if (copy_from_user(&boot_ctx, argp, sizeof(boot_ctx)))
 			return -EFAULT;
 
@@ -1195,6 +1216,8 @@ static long gunyah_vm_ioctl(struct file *filp, unsigned int cmd,
 	case GH_VM_ANDROID_SET_AUTH_TYPE: {
 		struct gunyah_auth_desc auth_desc;
 
+		if (ghvm->mm_s != current->mm)
+			return -EPERM;
 		if (copy_from_user(&auth_desc, argp, sizeof(auth_desc)))
 			return -EFAULT;
 
