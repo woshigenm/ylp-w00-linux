@@ -20,6 +20,10 @@ struct drm_dsc_picture_parameter_set;
 #define MIPI_DSI_MSG_REQ_ACK	BIT(0)
 /* use Low Power Mode to transmit message */
 #define MIPI_DSI_MSG_USE_LPM	BIT(1)
+/* batch several DCS packets into one command DMA transfer */
+#define MIPI_DSI_MSG_BATCH_COMMAND	BIT(2)
+#define MIPI_DSI_MSG_BATCH_START		BIT(3)
+#define MIPI_DSI_MSG_BATCH_END		BIT(4)
 
 /**
  * struct mipi_dsi_msg - read/write DSI buffer
@@ -336,6 +340,9 @@ enum mipi_dsi_dcs_tear_mode {
 
 ssize_t mipi_dsi_dcs_write_buffer(struct mipi_dsi_device *dsi,
 				  const void *data, size_t len);
+ssize_t mipi_dsi_dcs_write_buffer_flags(struct mipi_dsi_device *dsi,
+					const void *data, size_t len,
+					u16 flags);
 int mipi_dsi_dcs_write_buffer_chatty(struct mipi_dsi_device *dsi,
 				     const void *data, size_t len);
 void mipi_dsi_dcs_write_buffer_multi(struct mipi_dsi_multi_context *ctx,

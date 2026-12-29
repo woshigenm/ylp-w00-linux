@@ -920,11 +920,13 @@ EXPORT_SYMBOL(drm_mipi_dsi_get_input_bus_fmt);
  * Return: The number of bytes successfully transmitted or a negative error
  * code on failure.
  */
-ssize_t mipi_dsi_dcs_write_buffer(struct mipi_dsi_device *dsi,
-				  const void *data, size_t len)
+ssize_t mipi_dsi_dcs_write_buffer_flags(struct mipi_dsi_device *dsi,
+					const void *data, size_t len,
+					u16 flags)
 {
 	struct mipi_dsi_msg msg = {
 		.channel = dsi->channel,
+		.flags = flags,
 		.tx_buf = data,
 		.tx_len = len
 	};
@@ -947,6 +949,13 @@ ssize_t mipi_dsi_dcs_write_buffer(struct mipi_dsi_device *dsi,
 	}
 
 	return mipi_dsi_device_transfer(dsi, &msg);
+}
+EXPORT_SYMBOL(mipi_dsi_dcs_write_buffer_flags);
+
+ssize_t mipi_dsi_dcs_write_buffer(struct mipi_dsi_device *dsi,
+				  const void *data, size_t len)
+{
+	return mipi_dsi_dcs_write_buffer_flags(dsi, data, len, 0);
 }
 EXPORT_SYMBOL(mipi_dsi_dcs_write_buffer);
 
