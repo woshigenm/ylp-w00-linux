@@ -468,6 +468,38 @@ static DEVICE_ATTR(state, 0644, show_fbstate, store_fbstate);
 static DEVICE_ATTR(bl_curve, 0644, show_bl_curve, store_bl_curve);
 #endif
 
+static ssize_t show_lcd_fps_scence(struct device *device,
+				    struct device_attribute *attr, char *buf)
+{
+	/*
+	 * Honor's hwdisplay AIDL service reports panel refresh capabilities
+	 * to AGPService as "current_fps:<n>;default_fps:<n>;support_fps_list:<list>".
+	 * AGP refuses to parse dynamic_fps_config and rejects app frame rate
+	 * requests above 60 Hz when this node is missing.
+	 */
+	return sysfs_emit(buf,
+		"current_fps:120;default_fps:60;support_fps_list:60,90,120,144,165");
+}
+
+static ssize_t store_lcd_fps_scence(struct device *device,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	/* Mode switching is driven through DRM/SurfaceFlinger; accept writes. */
+	return count;
+}
+
+static DEVICE_ATTR(lcd_fps_scence, 0644, show_lcd_fps_scence,
+		   store_lcd_fps_scence);
+
+static ssize_t show_lcd_display_type(struct device *device,
+				     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "panel_index:0");
+}
+
+static DEVICE_ATTR(lcd_display_type, 0444, show_lcd_display_type, NULL);
+
 static struct attribute *fb_device_attrs[] = {
 	&dev_attr_bits_per_pixel.attr,
 	&dev_attr_blank.attr,
@@ -481,6 +513,8 @@ static struct attribute *fb_device_attrs[] = {
 	&dev_attr_stride.attr,
 	&dev_attr_rotate.attr,
 	&dev_attr_state.attr,
+	&dev_attr_lcd_fps_scence.attr,
+	&dev_attr_lcd_display_type.attr,
 #if IS_ENABLED(CONFIG_FB_BACKLIGHT)
 	&dev_attr_bl_curve.attr,
 #endif
