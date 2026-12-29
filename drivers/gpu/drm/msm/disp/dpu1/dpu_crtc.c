@@ -754,7 +754,12 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
  */
 void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
+	struct drm_encoder *encoder;
+
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+	drm_for_each_encoder_mask(encoder, crtc->dev,
+				  crtc->state->encoder_mask)
+		dpu_encoder_complete_commit(encoder);
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
 }
@@ -1535,8 +1540,8 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
  * Modes that differ only in the vertical front porch: a DSI video-mode
  * pipeline switches between them in place, without an encoder/panel off-on.
  */
-static bool dpu_crtc_vfp_only(const struct drm_display_mode *a,
-			      const struct drm_display_mode *b)
+bool dpu_crtc_mode_is_vfp_only(const struct drm_display_mode *a,
+			       const struct drm_display_mode *b)
 {
 	u32 ac = a->clock, bc = b->clock;
 	u32 diff = ac > bc ? ac - bc : bc - ac;
@@ -1555,22 +1560,56 @@ static bool dpu_crtc_vfp_only(const struct drm_display_mode *a,
 	       a->vtotal != b->vtotal;
 }
 
-static bool dpu_crtc_can_update_vfp(struct drm_crtc *crtc,
-				    struct drm_atomic_commit *state,
-				    struct drm_crtc_state *new)
+/*
+ * Modes of the same display timing family: active area, sync pulse widths,
+ * vertical back porch, skew and polarity stay fixed, while the horizontal
+ * timing/pixel clock and any front porch may change.  The DPU INTF timing
+ * generator can be reprogrammed for these modes in place, provided the DSI
+ * hosts can switch their link clock/PHY and timing without a panel reset.
+ */
+static bool dpu_crtc_mode_is_timing_family(const struct drm_display_mode *a,
+					   const struct drm_display_mode *b)
+{
+	bool changed = !drm_mode_match(a, b, DRM_MODE_MATCH_TIMINGS |
+					DRM_MODE_MATCH_CLOCK |
+					DRM_MODE_MATCH_FLAGS);
+
+	return changed &&
+	       a->hdisplay == b->hdisplay && a->vdisplay == b->vdisplay &&
+	       a->hskew == b->hskew && a->vscan == b->vscan &&
+	       a->flags == b->flags &&
+	       a->hsync_end - a->hsync_start == b->hsync_end - b->hsync_start &&
+	       a->vsync_end - a->vsync_start == b->vsync_end - b->vsync_start &&
+	       a->vtotal - a->vsync_end == b->vtotal - b->vsync_end;
+}
+
+static bool dpu_crtc_can_update_timing(struct drm_crtc *crtc,
+				       struct drm_atomic_commit *state,
+				       struct drm_crtc_state *new)
 {
 	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
+	const struct drm_display_mode *old_mode = &old->adjusted_mode;
+	const struct drm_display_mode *new_mode = &new->adjusted_mode;
 	struct drm_encoder *enc;
+	bool vfp_only;
 
 	if (!new->mode_changed || new->active_changed ||
-	    new->connectors_changed || !old->active || !new->active ||
+	    new->connectors_changed || new->color_mgmt_changed ||
+	    old->self_refresh_active || new->self_refresh_active ||
+	    !old->active || !new->active ||
 	    new->encoder_mask != old->encoder_mask || !new->encoder_mask)
 		return false;
-	if (!dpu_crtc_vfp_only(&old->adjusted_mode, &new->adjusted_mode))
+
+	vfp_only = dpu_crtc_mode_is_vfp_only(old_mode, new_mode);
+	if (!vfp_only && !dpu_crtc_mode_is_timing_family(old_mode, new_mode))
 		return false;
+
 	drm_for_each_encoder_mask(enc, crtc->dev, new->encoder_mask) {
 		if (enc->encoder_type != DRM_MODE_ENCODER_DSI ||
 		    dpu_encoder_get_intf_mode(enc) != INTF_MODE_VIDEO)
+			return false;
+		if (!vfp_only &&
+		    !dpu_encoder_can_update_timing(enc, old_mode, new_mode))
 			return false;
 	}
 	return true;
@@ -1591,8 +1630,8 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
 
-	if (dpu_crtc_can_update_vfp(crtc, state, crtc_state)) {
-		DRM_DEBUG_ATOMIC("crtc%d: vfp-only mode change, no modeset\n",
+	if (dpu_crtc_can_update_timing(crtc, state, crtc_state)) {
+		DRM_DEBUG_ATOMIC("crtc%d: seamless mode change, no modeset\n",
 				 crtc->base.id);
 		crtc_state->mode_changed = false;
 	}

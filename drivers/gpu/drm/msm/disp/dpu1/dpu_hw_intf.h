@@ -88,6 +88,15 @@ struct dpu_hw_intf_ops {
 	 */
 	void (*update_vtotal)(struct dpu_hw_intf *intf, u32 vtotal);
 
+	/**
+	 * @update_timing: reprogram all timing-dependent registers of the
+	 * running timing engine (horizontal/vertical totals, sync widths,
+	 * porches, data HCTL) for an in-place mode change; takes effect after
+	 * a CTL INTF flush
+	 */
+	void (*update_timing)(struct dpu_hw_intf *intf,
+			const struct dpu_hw_intf_timing_params *p);
+
 	void (*setup_prg_fetch)(struct dpu_hw_intf *intf,
 			const struct dpu_hw_intf_prog_fetch *fetch);
 

@@ -257,14 +257,16 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
 }
 
 /*
- * Seamless refresh-rate change: only the vertical front porch differs from the
- * running mode (dpu_crtc_vfp_only()). Rewrite the vsync period, redo the
- * programmable fetch (its start depends on the vertical total) and mark the
- * INTF for the next CTL flush -- the timing engine latches the new period at
- * the following vsync, without being stopped.
+ * Seamless mode change: reprogram the running INTF timing generator without
+ * stopping it.  A vertical-front-porch-only change only needs the vsync
+ * period, while a cross-cluster change (horizontal timing and pixel clock)
+ * rewrites every timing register.  The programmable fetch start depends on
+ * both totals and is always redone; the INTF flush bit makes the timing
+ * engine latch the new values at the next frame boundary.
  */
-static void dpu_encoder_phys_vid_update_vfp(struct dpu_encoder_phys *phys_enc,
-					    const struct drm_display_mode *mode)
+static void dpu_encoder_phys_vid_update_timing_common(
+		struct dpu_encoder_phys *phys_enc,
+		const struct drm_display_mode *mode, bool vfp_only)
 {
 	struct dpu_hw_intf_timing_params timing = { 0 };
 	struct drm_display_mode m;
@@ -272,8 +274,15 @@ static void dpu_encoder_phys_vid_update_vfp(struct dpu_encoder_phys *phys_enc,
 	unsigned long lock_flags;
 	u32 fmt_fourcc;
 
-	if (!phys_enc->hw_intf || !phys_enc->hw_intf->ops.update_vtotal)
+	if (!phys_enc->hw_intf || !ctl)
 		return;
+	if (vfp_only) {
+		if (!phys_enc->hw_intf->ops.update_vtotal)
+			return;
+	} else {
+		if (!phys_enc->hw_intf->ops.update_timing)
+			return;
+	}
 
 	drm_mode_copy(&phys_enc->cached_mode, mode);
 	drm_mode_init(&m, mode);
@@ -288,12 +297,29 @@ static void dpu_encoder_phys_vid_update_vfp(struct dpu_encoder_phys *phys_enc,
 	drm_mode_to_intf_timing_params(phys_enc, &m, &timing);
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
-	phys_enc->hw_intf->ops.update_vtotal(phys_enc->hw_intf, mode->vtotal);
+	if (vfp_only)
+		phys_enc->hw_intf->ops.update_vtotal(phys_enc->hw_intf,
+						     mode->vtotal);
+	else
+		phys_enc->hw_intf->ops.update_timing(phys_enc->hw_intf,
+						     &timing);
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 	programmable_fetch_config(phys_enc, &timing);
 
 	if (ctl->ops.update_pending_flush_intf)
 		ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+}
+
+static void dpu_encoder_phys_vid_update_vfp(struct dpu_encoder_phys *phys_enc,
+					    const struct drm_display_mode *mode)
+{
+	dpu_encoder_phys_vid_update_timing_common(phys_enc, mode, true);
+}
+
+static void dpu_encoder_phys_vid_update_timing(struct dpu_encoder_phys *phys_enc,
+					       const struct drm_display_mode *mode)
+{
+	dpu_encoder_phys_vid_update_timing_common(phys_enc, mode, false);
 }
 
 static void dpu_encoder_phys_vid_setup_timing_engine(
@@ -799,6 +825,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->irq_disable = dpu_encoder_phys_vid_irq_disable;
 	ops->prepare_for_kickoff = dpu_encoder_phys_vid_prepare_for_kickoff;
 	ops->update_vfp = dpu_encoder_phys_vid_update_vfp;
+	ops->update_timing = dpu_encoder_phys_vid_update_timing;
 	ops->handle_post_kickoff = dpu_encoder_phys_vid_handle_post_kickoff;
 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;

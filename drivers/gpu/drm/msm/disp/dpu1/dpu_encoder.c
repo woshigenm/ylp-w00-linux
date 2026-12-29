@@ -9,6 +9,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/math.h>
 #include <linux/of.h>
@@ -17,6 +18,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_vblank.h>
 #include <drm/drm_file.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_framebuffer.h>
@@ -38,6 +40,37 @@
 #include "dpu_trace.h"
 #include "dpu_core_irq.h"
 #include "disp/msm_disp_snapshot.h"
+
+/*
+ * Proposed DSI/PHY interface for in-place cross-cluster timing changes.
+ * Weak fallbacks keep taking a full modeset until the DSI/PHY side provides
+ * strong definitions of these hooks.
+ */
+int msm_dsi_can_update_timing(struct msm_dsi *msm_dsi,
+			      const struct drm_display_mode *old_mode,
+			      const struct drm_display_mode *new_mode);
+int msm_dsi_update_timing(struct msm_dsi *msm_dsi,
+			  const struct drm_display_mode *old_mode,
+			  const struct drm_display_mode *new_mode);
+void msm_dsi_finish_timing_update(struct msm_dsi *msm_dsi);
+
+int __weak msm_dsi_can_update_timing(struct msm_dsi *msm_dsi,
+				     const struct drm_display_mode *old_mode,
+				     const struct drm_display_mode *new_mode)
+{
+	return -EOPNOTSUPP;
+}
+
+int __weak msm_dsi_update_timing(struct msm_dsi *msm_dsi,
+				 const struct drm_display_mode *old_mode,
+				 const struct drm_display_mode *new_mode)
+{
+	return -EOPNOTSUPP;
+}
+
+void __weak msm_dsi_finish_timing_update(struct msm_dsi *msm_dsi)
+{
+}
 
 #define DPU_DEBUG_ENC(e, fmt, ...) DRM_DEBUG_ATOMIC("enc%d " fmt,\
 		(e) ? (e)->base.base.id : -1, ##__VA_ARGS__)
@@ -755,6 +788,41 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
 	}
 
 	return false;
+}
+
+bool dpu_encoder_can_update_timing(struct drm_encoder *drm_enc,
+				   const struct drm_display_mode *old_mode,
+				   const struct drm_display_mode *new_mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	unsigned int i;
+
+	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    dpu_enc->disp_info.is_cmd_mode || !dpu_enc->num_phys_encs)
+		return false;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys->intf_mode != INTF_MODE_VIDEO ||
+		    !phys->ops.update_timing)
+			return false;
+	}
+
+	if (dpu_crtc_mode_is_vfp_only(old_mode, new_mode))
+		return true;
+
+	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
+		int tile = dpu_enc->disp_info.h_tile_instance[i];
+		struct msm_dsi *dsi = priv->kms->dsi[tile];
+
+		if (!dsi ||
+		    msm_dsi_can_update_timing(dsi, old_mode, new_mode))
+			return false;
+	}
+
+	return true;
 }
 
 static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
@@ -2180,35 +2248,145 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 }
 
 /*
- * A commit whose CRTC mode differs from the running one only in the vertical
- * front porch arrives here without a modeset (dpu_crtc_atomic_check() cleared
- * mode_changed): reprogram the vertical total on the DSI hosts and the INTFs.
+ * Wait for the start of a new frame so DSI/INTF timing shadow updates and
+ * the hardware-scheduled panel command all target the same frame boundary.
  */
-static void dpu_encoder_update_vfp(struct drm_encoder *drm_enc)
+static void dpu_encoder_wait_frame_start(struct drm_encoder *drm_enc)
+{
+	if (drm_enc->crtc && drm_enc->crtc->state &&
+	    drm_enc->crtc->state->active &&
+	    !drm_crtc_wait_one_vblank(drm_enc->crtc))
+		return;
+
+	/* Fallback: poll the interface line counter for the next frame start. */
+	{
+		struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+		unsigned int i;
+		int tries;
+
+		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+			struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+			int line;
+
+			if (!phys->ops.get_line_count)
+				continue;
+			line = phys->ops.get_line_count(phys);
+			if (line < 0)
+				continue;
+			for (tries = 0; tries < 15000; tries++) {
+				if ((line & 0xffff) < 8)
+					return;
+				udelay(2);
+				line = phys->ops.get_line_count(phys);
+				if (line < 0)
+					return;
+			}
+			return;
+		}
+	}
+}
+
+/*
+ * A commit whose CRTC mode differs from the running one in timing/clock
+ * arrives here without a modeset (dpu_crtc_atomic_check() cleared
+ * mode_changed): reprogram the DSI hosts (vertical total only, or full
+ * timing + link clock through the DSI/PHY hook) and the INTFs in place.
+ */
+static void dpu_encoder_update_timing(struct drm_encoder *drm_enc)
 {
 	struct msm_drm_private *priv = drm_enc->dev->dev_private;
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	const struct drm_display_mode *old_mode;
 	const struct drm_display_mode *mode;
+	struct dpu_encoder_phys *master;
+	bool vfp_only;
 	unsigned int i;
 
-	if (!drm_enc->crtc || !drm_enc->crtc->state || !dpu_enc->num_phys_encs)
-		return;
-	mode = &drm_enc->crtc->state->adjusted_mode;
-	if (dpu_enc->phys_encs[0]->cached_mode.vtotal == mode->vtotal ||
+	if (!drm_enc->crtc || !drm_enc->crtc->state || !dpu_enc->num_phys_encs ||
 	    dpu_enc->disp_info.intf_type != INTF_DSI)
 		return;
 
-	DPU_DEBUG_ENC(dpu_enc, "seamless vtotal %d -> %d\n",
-		      dpu_enc->phys_encs[0]->cached_mode.vtotal, mode->vtotal);
-	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++)
-		msm_dsi_update_vtotal(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[i]], mode);
+	master = dpu_enc->phys_encs[0];
+	if (master->enable_state != DPU_ENC_ENABLED)
+		return;
+
+	mode = &drm_enc->crtc->state->adjusted_mode;
+	old_mode = &master->cached_mode;
+	if (drm_mode_match(old_mode, mode, DRM_MODE_MATCH_TIMINGS |
+			   DRM_MODE_MATCH_CLOCK | DRM_MODE_MATCH_FLAGS))
+		return;
+
+	vfp_only = dpu_crtc_mode_is_vfp_only(old_mode, mode);
+	DPU_DEBUG_ENC(dpu_enc, "seamless %s timing change %ux%u@%d -> %ux%u@%d\n",
+		      vfp_only ? "vfp-only" : "cross-cluster",
+		      old_mode->hdisplay, old_mode->vdisplay,
+		      drm_mode_vrefresh(old_mode),
+		      mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode));
+
+	if (vfp_only) {
+		for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
+			int tile = dpu_enc->disp_info.h_tile_instance[i];
+
+			msm_dsi_update_vtotal(priv->kms->dsi[tile], mode);
+		}
+	} else {
+		int ret;
+
+		dpu_encoder_wait_frame_start(drm_enc);
+
+		/*
+		 * Match stock ordering: program the DSI timing shadow first, then
+		 * queue the panel timing-group command (hardware-scheduled to VFP),
+		 * then reprogram the DPU INTF timing before the shared CTL flush.
+		 */
+		for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
+			int tile = dpu_enc->disp_info.h_tile_instance[i];
+
+			ret = msm_dsi_update_timing(priv->kms->dsi[tile],
+						    old_mode, mode);
+			if (ret) {
+				DPU_ERROR_ENC(dpu_enc,
+					      "DSI timing update failed: %d\n",
+					      ret);
+				return;
+			}
+		}
+
+		ret = ylp_panel_set_mode_cmd(mode);
+		if (ret)
+			DPU_ERROR_ENC(dpu_enc,
+				      "panel fps command failed: %d\n", ret);
+	}
+
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
 
-		if (phys->ops.update_vfp)
-			phys->ops.update_vfp(phys, mode);
+		if (vfp_only) {
+			if (phys->ops.update_vfp)
+				phys->ops.update_vfp(phys, mode);
+		} else if (phys->ops.update_timing) {
+			phys->ops.update_timing(phys, mode);
+		}
 	}
 	ylp_panel_set_mode(mode);
+}
+
+void dpu_encoder_complete_commit(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	unsigned int i;
+
+	if (dpu_enc->disp_info.intf_type != INTF_DSI || !priv->kms)
+		return;
+
+	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
+		int tile = dpu_enc->disp_info.h_tile_instance[i];
+		struct msm_dsi *dsi = priv->kms->dsi[tile];
+
+		if (dsi)
+			msm_dsi_finish_timing_update(dsi);
+	}
 }
 
 /**
@@ -2268,7 +2446,7 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 		}
 	}
 
-	dpu_encoder_update_vfp(drm_enc);
+	dpu_encoder_update_timing(drm_enc);
 }
 
 /**
