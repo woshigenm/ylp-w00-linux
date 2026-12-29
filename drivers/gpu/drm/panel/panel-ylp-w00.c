@@ -35,7 +35,9 @@ struct ylp_panel {
 	struct gpio_desc *vsn_gpio;
 	struct regulator_bulk_data *supplies;
 	bool first_prepare_done;
+	bool enabled;
 	unsigned int target_fps;
+	u8 cmd_group;
 };
 
 static struct ylp_panel *ylp_panel_ctx;
@@ -213,6 +215,7 @@ static int ylp_panel_unprepare(struct drm_panel *panel)
 	struct mipi_dsi_device *dsi = ylp_primary_dsi(ctx);
 	int ret;
 
+	WRITE_ONCE(ctx->enabled, false);
 	ylp_panel_notify_power(false);
 	ret = ylp_send_cmd_table(dsi, ylp_off_cmd, sizeof(ylp_off_cmd));
 	if (ret < 0)
@@ -268,23 +271,99 @@ static const unsigned int ylp_mode_fps[] = {
 	120, 165, 144, 90, 60, 48, 30,
 };
 
-int ylp_panel_set_mode(const struct drm_display_mode *mode)
+static unsigned int ylp_mode_fps_from_mode(const struct drm_display_mode *mode)
 {
-	struct ylp_panel *ctx = READ_ONCE(ylp_panel_ctx);
-	unsigned int fps = 0;
 	unsigned int i;
 
-	if (!ctx || !mode)
-		return -ENODEV;
+	if (!mode)
+		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(ylp_modes); i++) {
 		if (mode->clock == ylp_modes[i].clock &&
 		    mode->htotal == ylp_modes[i].htotal &&
-		    mode->vtotal == ylp_modes[i].vtotal) {
-			fps = ylp_mode_fps[i];
-			break;
-		}
+		    mode->vtotal == ylp_modes[i].vtotal)
+			return ylp_mode_fps[i];
 	}
+	return 0;
+}
+
+static u8 ylp_fps_cmd_group(unsigned int fps)
+{
+	switch (fps) {
+	case 165:
+		return 0x30;
+	case 144:
+	case 48:
+		return 0x10;
+	case 90:
+	case 30:
+		return 0x20;
+	default:
+		return 0x00;
+	}
+}
+
+static int ylp_send_fps_cmd(struct mipi_dsi_device *dsi, unsigned int fps);
+static int ylp_send_cmd_table_batch(struct mipi_dsi_device *dsi,
+				    const u8 *data, size_t len)
+{
+	size_t off = 0;
+
+	while (off + 7 <= len) {
+		u8 type = data[off];
+		u8 wait = data[off + 4];
+		u16 plen = (data[off + 5] << 8) | data[off + 6];
+		const u8 *payload = &data[off + 7];
+		bool first = (off == 0);
+		bool last = (off + 7 + plen == len);
+		u16 flags = MIPI_DSI_MSG_BATCH_COMMAND;
+		int ret;
+
+		if (off + 7 + plen > len)
+			return -EINVAL;
+
+		switch (type) {
+		case MIPI_DSI_DCS_LONG_WRITE:
+		case MIPI_DSI_DCS_SHORT_WRITE:
+		case MIPI_DSI_DCS_SHORT_WRITE_PARAM:
+			break;
+		default:
+			dev_err(&dsi->dev, "unsupported batch command type 0x%02x\n",
+				type);
+			return -EINVAL;
+		}
+
+		if (first)
+			flags |= MIPI_DSI_MSG_BATCH_START;
+		if (last)
+			flags |= MIPI_DSI_MSG_BATCH_END;
+
+		ret = mipi_dsi_dcs_write_buffer_flags(dsi, payload, plen,
+						      flags);
+		if (ret < 0) {
+			dev_err(&dsi->dev, "batch cmd idx %zu type 0x%02x failed: %d\n",
+				off, type, ret);
+			return ret;
+		}
+
+		if (wait)
+			msleep(wait);
+
+		off += 7 + plen;
+	}
+
+	return off == len ? 0 : -EINVAL;
+}
+
+int ylp_panel_set_mode(const struct drm_display_mode *mode)
+{
+	struct ylp_panel *ctx = READ_ONCE(ylp_panel_ctx);
+	unsigned int fps;
+
+	if (!ctx || !mode)
+		return -ENODEV;
+
+	fps = ylp_mode_fps_from_mode(mode);
 	if (!fps)
 		return -EINVAL;
 
@@ -293,6 +372,48 @@ int ylp_panel_set_mode(const struct drm_display_mode *mode)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ylp_panel_set_mode);
+
+/*
+ * Live mode switch: queue the DDIC timing-group command after the DSI
+ * timing shadow update.  The DSI host schedules the batched command DMA in
+ * the vertical front porch, matching stock DFPS ordering.  Same-group
+ * switches (120<->60, 144<->48, 90<->30) share the 0x1b value and need no
+ * command.
+ */
+int ylp_panel_set_mode_cmd(const struct drm_display_mode *mode)
+{
+	struct ylp_panel *ctx = READ_ONCE(ylp_panel_ctx);
+	unsigned int fps;
+	u8 group;
+	int ret;
+
+	if (!ctx || !mode)
+		return -ENODEV;
+
+	fps = ylp_mode_fps_from_mode(mode);
+	if (!fps)
+		return -EINVAL;
+
+	if (!READ_ONCE(ctx->enabled))
+		return 0;
+
+	group = ylp_fps_cmd_group(fps);
+	if (group == READ_ONCE(ctx->cmd_group))
+		return 0;
+
+	ret = ylp_send_fps_cmd(ylp_primary_dsi(ctx), fps);
+	if (ret < 0) {
+		dev_err(ctx->panel.dev, "failed to send %ufps command: %d\n",
+			fps, ret);
+		return ret;
+	}
+
+	WRITE_ONCE(ctx->cmd_group, group);
+	WRITE_ONCE(ctx->target_fps, fps);
+	dev_info(ctx->panel.dev, "sent %ufps command (live)\n", fps);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ylp_panel_set_mode_cmd);
 
 static int ylp_panel_get_modes(struct drm_panel *panel,
 			       struct drm_connector *connector)
@@ -359,7 +480,7 @@ static int ylp_send_fps_cmd(struct mipi_dsi_device *dsi, unsigned int fps)
 	/* Stock marks these commands dsi_hs_mode; keep the rest in LP. */
 	mode_flags = dsi->mode_flags;
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	ret = ylp_send_cmd_table(dsi, cmd, len);
+	ret = ylp_send_cmd_table_batch(dsi, cmd, len);
 	dsi->mode_flags = mode_flags;
 
 	return ret;
@@ -378,6 +499,9 @@ static int ylp_panel_enable(struct drm_panel *panel)
 			fps, ret);
 	else
 		dev_info(panel->dev, "sent %ufps command\n", fps);
+
+	WRITE_ONCE(ctx->cmd_group, ylp_fps_cmd_group(fps));
+	WRITE_ONCE(ctx->enabled, true);
 
 	return 0;
 }
