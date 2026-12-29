@@ -298,6 +298,13 @@ static inline void __exit msm_hdmi_unregister(void) {}
 #endif
 
 struct msm_dsi;
+int msm_dsi_can_update_timing(struct msm_dsi *msm_dsi,
+			      const struct drm_display_mode *old_mode,
+			      const struct drm_display_mode *new_mode);
+int msm_dsi_update_timing(struct msm_dsi *msm_dsi,
+			  const struct drm_display_mode *old_mode,
+			  const struct drm_display_mode *new_mode);
+void msm_dsi_finish_timing_update(struct msm_dsi *msm_dsi);
 #ifdef CONFIG_DRM_MSM_DSI
 int dsi_dev_attach(struct platform_device *pdev);
 void dsi_dev_detach(struct platform_device *pdev);

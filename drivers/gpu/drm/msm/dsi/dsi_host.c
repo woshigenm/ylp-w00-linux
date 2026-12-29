@@ -103,6 +103,8 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 #define REG_DSI_MISR_VIDEO_CTRL		0x000000a0
 #define REG_DSI_DSI_TIMING_FLUSH	0x000001e0
 #define REG_DSI_DSI_TIMING_DB_MODE	0x000001e4
+#define REG_DSI_DMA_SCHEDULE_CTRL	0x000000fc
+#define REG_DSI_DMA_SCHEDULE_CTRL2	0x00000100
 
 struct msm_dsi_host {
 	struct mipi_dsi_host base;
@@ -154,6 +156,8 @@ struct msm_dsi_host {
 	u32 err_work_state;
 	struct work_struct err_work;
 	struct workqueue_struct *workqueue;
+	bool timing_db_active;
+	bool xfer_fast;
 
 	/* DSI 6G TX buffer*/
 	struct drm_gem_object *tx_gem_obj;
@@ -165,6 +169,7 @@ struct msm_dsi_host {
 	dma_addr_t tx_buf_paddr;
 
 	int tx_size;
+	u32 cmd_batch_len;
 
 	u8 *rx_buf;
 
@@ -1350,7 +1355,8 @@ void dsi_tx_buf_put_6g(struct msm_dsi_host *msm_host)
  * prepare cmd buffer to be txed
  */
 static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
-			   const struct mipi_dsi_msg *msg)
+			   const struct mipi_dsi_msg *msg,
+			   u32 offset, bool last)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	struct mipi_dsi_packet packet;
@@ -1365,8 +1371,9 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
 	}
 	len = (packet.size + 3) & (~0x3);
 
-	if (len > msm_host->tx_size) {
-		pr_err("%s: packet size is too big\n", __func__);
+	if (offset + len > msm_host->tx_size) {
+		pr_err("%s: packet size is too big (offset=%u len=%d size=%d)\n",
+		       __func__, offset, len, msm_host->tx_size);
 		return -EINVAL;
 	}
 
@@ -1377,11 +1384,13 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
 		return ret;
 	}
 
+	data += offset;
+
 	/* MSM specific command format in memory */
 	data[0] = packet.header[1];
 	data[1] = packet.header[2];
 	data[2] = packet.header[0];
-	data[3] = BIT(7); /* Last packet */
+	data[3] = last ? BIT(7) : 0; /* Last packet */
 	if (mipi_dsi_packet_format_is_long(msg->type))
 		data[3] |= BIT(6);
 	if (msg->rx_buf && msg->rx_len)
@@ -1465,7 +1474,7 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
 	return 0;
 }
 
-static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len, bool wait_video)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
@@ -1480,7 +1489,8 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 
 	reinit_completion(&msm_host->dma_comp);
 
-	dsi_wait4video_eng_busy(msm_host);
+	if (wait_video)
+		dsi_wait4video_eng_busy(msm_host);
 
 	triggered = msm_dsi_manager_cmd_xfer_trigger(
 						msm_host->id, dma_base, len);
@@ -1497,6 +1507,23 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	}
 
 	return ret;
+}
+
+static int dsi_cmd_dma_tx_async(struct msm_dsi_host *msm_host, int len)
+{
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	uint64_t dma_base;
+	int ret;
+
+	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
+	if (ret) {
+		pr_err("%s: failed to get iova: %d\n", __func__, ret);
+		return ret;
+	}
+
+	reinit_completion(&msm_host->dma_comp);
+	msm_dsi_manager_cmd_xfer_trigger(msm_host->id, dma_base, len);
+	return len;
 }
 
 static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
@@ -1551,16 +1578,37 @@ static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 				const struct mipi_dsi_msg *msg)
 {
+	bool batch = msg->flags & MIPI_DSI_MSG_BATCH_COMMAND;
+	bool first = msg->flags & MIPI_DSI_MSG_BATCH_START;
+	bool last = !batch || (msg->flags & MIPI_DSI_MSG_BATCH_END);
+	u32 offset = 0;
 	int len, ret;
 	int bllp_len = msm_host->mode->hdisplay *
 			mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8;
 
-	len = dsi_cmd_dma_add(msm_host, msg);
+	if (batch && first)
+		msm_host->cmd_batch_len = 0;
+	else if (!batch)
+		msm_host->cmd_batch_len = 0;
+
+	if (batch)
+		offset = msm_host->cmd_batch_len;
+
+	len = dsi_cmd_dma_add(msm_host, msg, offset, last);
 	if (len < 0) {
 		pr_err("%s: failed to add cmd type = 0x%x\n",
 			__func__,  msg->type);
+		msm_host->cmd_batch_len = 0;
 		return len;
 	}
+	offset += len;
+
+	if (!last) {
+		msm_host->cmd_batch_len = offset;
+		return offset;
+	}
+
+	msm_host->cmd_batch_len = 0;
 
 	/*
 	 * for video mode, do not send cmds more than
@@ -1572,24 +1620,33 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 	 * actively streaming, we need to check more carefully if the
 	 * command can be fit into one BLLP.
 	 */
-	if ((msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) && (len > bllp_len)) {
-		pr_err("%s: cmd cannot fit into BLLP period, len=%d\n",
-			__func__, len);
+	if ((msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) && (offset > bllp_len)) {
+		pr_err("%s: cmd cannot fit into BLLP period, len=%u\n",
+			__func__, offset);
 		return -EINVAL;
 	}
 
-	ret = dsi_cmd_dma_tx(msm_host, len);
+	if (batch && msm_host->xfer_fast)
+		ret = dsi_cmd_dma_tx_async(msm_host, offset);
+	else if (batch)
+		/* Batched panel timing commands are scheduled by hardware
+		 * through DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME; avoid the
+		 * multi-ms software video wait.
+		 */
+		ret = dsi_cmd_dma_tx(msm_host, offset, false);
+	else
+		ret = dsi_cmd_dma_tx(msm_host, offset, true);
 	if (ret < 0) {
-		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, len=%d, ret=%d\n",
-			__func__, msg->type, (*(u8 *)(msg->tx_buf)), len, ret);
+		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, len=%u, ret=%d\n",
+			__func__, msg->type, (*(u8 *)(msg->tx_buf)), offset, ret);
 		return ret;
-	} else if (ret < len) {
-		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, ret=%d len=%d\n",
-			__func__, msg->type, (*(u8 *)(msg->tx_buf)), ret, len);
+	} else if (ret < offset) {
+		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, ret=%d len=%u\n",
+			__func__, msg->type, (*(u8 *)(msg->tx_buf)), ret, offset);
 		return -EIO;
 	}
 
-	return len;
+	return offset;
 }
 
 static void dsi_err_worker(struct work_struct *work)
@@ -2207,25 +2264,56 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
-
-	/* TODO: make sure dsi_cmd_mdp is idle.
-	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
-	 * to ask H/W to wait until cmd mdp is idle. S/W wait is not needed.
-	 * How to handle the old versions? Wait for mdp cmd done?
-	 */
+	bool fast;
 
 	/*
-	 * mdss interrupt is generated in mdp core clock domain
-	 * mdp clock need to be enabled to receive dsi interrupt
+	 * Batched panel timing command while video is already streaming:
+	 * the host runtime PM, link clocks and clock rates are already active
+	 * and must stay untouched.  Avoid the costly rate/enable/disable path
+	 * so the whole command burst fits inside the vertical blanking window.
 	 */
-	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
-	cfg_hnd->ops->link_clk_enable(msm_host);
+	fast = (msg->flags & MIPI_DSI_MSG_BATCH_COMMAND) &&
+	       (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+	       msm_host->power_on && msm_host->enabled;
+	msm_host->xfer_fast = fast;
 
-	/* TODO: vote for bus bandwidth */
+	if (!fast) {
+		/* TODO: make sure dsi_cmd_mdp is idle.
+		 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
+		 * to ask H/W to wait until cmd mdp is idle. S/W wait is not needed.
+		 * How to handle the old versions? Wait for mdp cmd done?
+		 */
 
-	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
-		dsi_set_tx_power_mode(0, msm_host);
+		/*
+		 * mdss interrupt is generated in mdp core clock domain
+		 * mdp clock need to be enabled to receive dsi interrupt
+		 */
+		pm_runtime_get_sync(&msm_host->pdev->dev);
+		cfg_hnd->ops->link_clk_set_rate(msm_host);
+		cfg_hnd->ops->link_clk_enable(msm_host);
+
+		/* TODO: vote for bus bandwidth */
+
+		if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
+			dsi_set_tx_power_mode(0, msm_host);
+	} else {
+		u32 line = 0;
+
+		if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
+			dsi_set_tx_power_mode(0, msm_host);
+
+		if (msm_host->mode) {
+			line = msm_host->mode->vtotal -
+			       (msm_host->mode->vsync_start -
+				msm_host->mode->vdisplay) + 1;
+			if (!line || line >= msm_host->mode->vtotal)
+				line = msm_host->mode->vtotal - 1;
+		}
+		dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL2, 0);
+		dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL,
+			  BIT(28) | (line & 0xffff));
+		wmb();
+	}
 
 	msm_host->dma_cmd_ctrl_restore = dsi_read(msm_host, REG_DSI_CTRL);
 	dsi_write(msm_host, REG_DSI_CTRL,
@@ -2246,6 +2334,15 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
 	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
 
+	if (msm_host->xfer_fast) {
+		msm_host->xfer_fast = false;
+		dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL, 0);
+		dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL2, 0);
+		if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
+			dsi_set_tx_power_mode(1, msm_host);
+		return;
+	}
+
 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
 		dsi_set_tx_power_mode(1, msm_host);
 
@@ -2261,6 +2358,28 @@ int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	return dsi_cmds2buf_tx(msm_host, msg);
+}
+
+bool msm_dsi_host_can_async_cmd(struct mipi_dsi_host *host,
+				const struct mipi_dsi_msg *msg)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	return (msg->flags & MIPI_DSI_MSG_BATCH_COMMAND) &&
+	       (msg->flags & MIPI_DSI_MSG_BATCH_END) &&
+	       (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+	       msm_host->power_on && msm_host->enabled;
+}
+
+void msm_dsi_host_wait_cmd_done(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	unsigned long ret;
+
+	ret = wait_for_completion_timeout(&msm_host->dma_comp,
+					  msecs_to_jiffies(200));
+	if (!ret)
+		DRM_DEV_ERROR(&msm_host->pdev->dev, "async cmd timed out\n");
 }
 
 int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
@@ -2598,6 +2717,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
 	mutex_lock(&msm_host->dev_mutex);
+	WRITE_ONCE(msm_host->timing_db_active, false);
 	if (!msm_host->power_on) {
 		DBG("dsi host already off");
 		goto unlock_ret;
@@ -2654,6 +2774,320 @@ void msm_dsi_host_update_vtotal(struct mipi_dsi_host *host,
 	dsi_write(msm_host, REG_DSI_TOTAL, total | DSI_TOTAL_V_TOTAL(mode->vtotal - 1));
 	dsi_write(msm_host, REG_DSI_DSI_TIMING_FLUSH, 1);
 	wmb();
+}
+
+/*
+ * Compressed video timing programmed into the DSI host for one link.  This
+ * mirrors the video-mode calculation in dsi_timing_setup() so a cross-cluster
+ * timing switch writes exactly what a full enable would have written.
+ */
+struct dsi_host_video_timing {
+	u32 h_total;
+	u32 v_total;
+	u32 hs_end;
+	u32 vs_end;
+	u32 ha_start;
+	u32 ha_end;
+	u32 va_start;
+	u32 va_end;
+	u32 hdisplay;
+};
+
+static void dsi_host_calc_video_timing(struct msm_dsi_host *msm_host,
+				       const struct drm_display_mode *mode,
+				       bool is_bonded_dsi,
+				       struct dsi_host_video_timing *t)
+{
+	bool wide_bus_enabled = msm_dsi_host_is_wide_bus_enabled(&msm_host->base);
+	u32 h_total = mode->htotal;
+	u32 v_total = mode->vtotal;
+	u32 hdisplay = mode->hdisplay;
+
+	t->hs_end = mode->hsync_end - mode->hsync_start;
+	t->vs_end = mode->vsync_end - mode->vsync_start;
+	t->ha_start = h_total - mode->hsync_start;
+	t->ha_end = t->ha_start + mode->hdisplay;
+	t->va_start = v_total - mode->vsync_start;
+	t->va_end = t->va_start + mode->vdisplay;
+
+	if (is_bonded_dsi) {
+		h_total /= 2;
+		t->hs_end /= 2;
+		t->ha_start /= 2;
+		t->ha_end /= 2;
+		hdisplay /= 2;
+	}
+
+	if (msm_host->dsc) {
+		struct drm_dsc_config *dsc = msm_host->dsc;
+		u32 bits_per_pclk;
+
+		h_total -= hdisplay;
+		if (wide_bus_enabled) {
+			if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
+				bits_per_pclk = dsc->bits_per_component * 3;
+			else
+				bits_per_pclk = 48;
+		} else {
+			bits_per_pclk = 24;
+		}
+		hdisplay = DIV_ROUND_UP(msm_dsc_get_bytes_per_line(dsc) * 8,
+					bits_per_pclk);
+		h_total += hdisplay;
+		t->ha_end = t->ha_start + hdisplay;
+	}
+
+	t->h_total = h_total;
+	t->v_total = v_total;
+	t->hdisplay = hdisplay;
+}
+
+static bool dsi_host_timing_valid(const struct dsi_host_video_timing *t)
+{
+	if (!t->h_total || !t->v_total || !t->hdisplay)
+		return false;
+	if (t->h_total - 1 > 0xffff || t->v_total - 1 > 0xffff)
+		return false;
+	if (t->ha_start > 0xffff || t->ha_end > 0xffff)
+		return false;
+	if (t->va_start > 0xffff || t->va_end > 0xffff)
+		return false;
+	if (t->hs_end > 0xffff || t->vs_end > 0xffff)
+		return false;
+	return true;
+}
+
+static bool dsi_host_mode_same_timing(const struct drm_display_mode *a,
+				      const struct drm_display_mode *b)
+{
+	if (!a || !b)
+		return false;
+	return a->clock == b->clock && a->hdisplay == b->hdisplay &&
+	       a->hsync_start == b->hsync_start &&
+	       a->hsync_end == b->hsync_end && a->htotal == b->htotal &&
+	       a->hskew == b->hskew && a->vdisplay == b->vdisplay &&
+	       a->vsync_start == b->vsync_start &&
+	       a->vsync_end == b->vsync_end && a->vtotal == b->vtotal &&
+	       a->vscan == b->vscan && a->flags == b->flags;
+}
+
+/* The DSI link runs from the DSC-compressed pixel clock; YLP-W00 modes keep
+ * that link rate virtually constant and only change the raster timing.
+ */
+static bool dsi_host_rate_close(unsigned long a, unsigned long b)
+{
+	u64 diff, max;
+
+	if (!a || !b)
+		return false;
+	diff = a > b ? a - b : b - a;
+	max = a > b ? a : b;
+	/* 0.2%: absorbs stock kHz rounding and clock framework rounding. */
+	return diff * 1000 <= max * 2;
+}
+
+static void dsi_host_copy_mode_timing(struct drm_display_mode *dst,
+				      const struct drm_display_mode *src)
+{
+	dst->clock = src->clock;
+	dst->hdisplay = src->hdisplay;
+	dst->hsync_start = src->hsync_start;
+	dst->hsync_end = src->hsync_end;
+	dst->htotal = src->htotal;
+	dst->hskew = src->hskew;
+	dst->vdisplay = src->vdisplay;
+	dst->vsync_start = src->vsync_start;
+	dst->vsync_end = src->vsync_end;
+	dst->vtotal = src->vtotal;
+	dst->vscan = src->vscan;
+	dst->flags = src->flags;
+}
+
+
+/**
+ * msm_dsi_host_can_update_timing() - validate an in-place timing switch
+ * @host: DSI host
+ * @old_mode: currently programmed mode
+ * @new_mode: mode to switch to
+ * @is_bonded_dsi: host is part of a bonded dual-DSI link
+ *
+ * A cross-cluster switch rewrites the DSI host video timing registers in
+ * place.  The YLP-W00 modes only differ in the raster timing: because DSC is
+ * enabled, their compressed DSI pixel/byte/bit clock is the same to within
+ * 0.08%.  Keep the running PHY PLL and byte/pixel clocks untouched and reject
+ * modes whose link clock differs more than 0.2% so the caller can fall back to
+ * a full modeset (which reprograms the PHY PLL).
+ */
+int msm_dsi_host_can_update_timing(struct mipi_dsi_host *host,
+				   const struct drm_display_mode *old_mode,
+				   const struct drm_display_mode *new_mode,
+				   bool is_bonded_dsi)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct dsi_host_video_timing t;
+	unsigned long pclk, byte_clk;
+
+	if (!old_mode || !new_mode || !msm_host->mode || !msm_host->power_on ||
+	    !msm_host->enabled)
+		return -EOPNOTSUPP;
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+		return -EOPNOTSUPP;
+
+	if (old_mode->hdisplay != new_mode->hdisplay ||
+	    old_mode->vdisplay != new_mode->vdisplay ||
+	    old_mode->hskew != new_mode->hskew ||
+	    old_mode->vscan != new_mode->vscan ||
+	    old_mode->flags != new_mode->flags)
+		return -EOPNOTSUPP;
+	if (old_mode->hsync_end - old_mode->hsync_start !=
+	    new_mode->hsync_end - new_mode->hsync_start)
+		return -EOPNOTSUPP;
+	if (old_mode->vsync_end - old_mode->vsync_start !=
+	    new_mode->vsync_end - new_mode->vsync_start)
+		return -EOPNOTSUPP;
+	if (old_mode->vtotal - old_mode->vsync_end !=
+	    new_mode->vtotal - new_mode->vsync_end)
+		return -EOPNOTSUPP;
+
+	if (new_mode->hdisplay <= 0 || new_mode->vdisplay <= 0 ||
+	    new_mode->htotal <= new_mode->hsync_end ||
+	    new_mode->hsync_start < new_mode->hdisplay ||
+	    new_mode->vtotal <= new_mode->vsync_end ||
+	    new_mode->vsync_start < new_mode->vdisplay)
+		return -EINVAL;
+
+	pclk = dsi_get_pclk_rate(new_mode, msm_host->dsc, is_bonded_dsi);
+	byte_clk = dsi_byte_clk_get_rate(host, is_bonded_dsi, new_mode);
+	if (!dsi_host_rate_close(pclk, msm_host->pixel_clk_rate) ||
+	    !dsi_host_rate_close(byte_clk, msm_host->byte_clk_rate))
+		return -EOPNOTSUPP;
+
+	dsi_host_calc_video_timing(msm_host, new_mode, is_bonded_dsi, &t);
+	if (!dsi_host_timing_valid(&t))
+		return -EINVAL;
+
+	return 0;
+}
+
+/**
+ * msm_dsi_host_update_timing() - switch video timing in place
+ * @host: DSI host
+ * @old_mode: currently programmed mode
+ * @new_mode: mode to switch to
+ * @is_bonded_dsi: host is part of a bonded dual-DSI link
+ *
+ * The DSI link rate, PHY PLL and PHY timing are shared with the other bonded
+ * host and stay unchanged (see msm_dsi_host_can_update_timing()).  The video
+ * raster registers are written through the timing shadow and latched with
+ * DSI_DSI_TIMING_FLUSH, matching the vendor async timing update used for DFPS.
+ * The shadow mode is disabled by a short delayed work after the caller's MDP
+ * interface flush has kicked off.
+ */
+int msm_dsi_host_update_timing(struct mipi_dsi_host *host,
+			       const struct drm_display_mode *old_mode,
+			       const struct drm_display_mode *new_mode,
+			       bool is_bonded_dsi)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct dsi_host_video_timing t;
+	int ret;
+
+	if (!old_mode || !new_mode || !msm_host->mode)
+		return -EINVAL;
+	if (dsi_host_mode_same_timing(msm_host->mode, new_mode))
+		return 0;
+
+	ret = msm_dsi_host_can_update_timing(host, old_mode, new_mode,
+					     is_bonded_dsi);
+	if (ret)
+		return ret;
+
+	mutex_lock(&msm_host->dev_mutex);
+	if (dsi_host_mode_same_timing(msm_host->mode, new_mode)) {
+		ret = 0;
+		goto unlock;
+	}
+
+	if (msm_host->dsc) {
+		msm_host->dsc->pic_width = new_mode->hdisplay;
+		msm_host->dsc->pic_height = new_mode->vdisplay;
+		ret = dsi_populate_dsc_params(msm_host, msm_host->dsc);
+		if (ret)
+			goto unlock;
+	}
+
+	dsi_host_calc_video_timing(msm_host, new_mode, is_bonded_dsi, &t);
+	if (!dsi_host_timing_valid(&t)) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	/* Same sequence as the vendor async timing update: shadow the video
+	 * timing registers, then flush them at the next frame boundary.
+	 */
+	dsi_write(msm_host, REG_DSI_DSI_TIMING_DB_MODE, 1);
+	wmb(); /* ensure timing DB mode is set before shadowed writes */
+
+	if (msm_host->dsc)
+		dsi_update_dsc_timing(msm_host, false);
+
+	dsi_write(msm_host, REG_DSI_ACTIVE_H,
+		  DSI_ACTIVE_H_START(t.ha_start) |
+		  DSI_ACTIVE_H_END(t.ha_end));
+	dsi_write(msm_host, REG_DSI_ACTIVE_V,
+		  DSI_ACTIVE_V_START(t.va_start) |
+		  DSI_ACTIVE_V_END(t.va_end));
+	dsi_write(msm_host, REG_DSI_TOTAL,
+		  DSI_TOTAL_H_TOTAL(t.h_total - 1) |
+		  DSI_TOTAL_V_TOTAL(t.v_total - 1));
+	dsi_write(msm_host, REG_DSI_ACTIVE_HSYNC,
+		  DSI_ACTIVE_HSYNC_START(0) |
+		  DSI_ACTIVE_HSYNC_END(t.hs_end));
+	dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_HPOS, 0);
+	dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_VPOS,
+		  DSI_ACTIVE_VSYNC_VPOS_START(0) |
+		  DSI_ACTIVE_VSYNC_VPOS_END(t.vs_end));
+	dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL, 0x3fd08);
+	dsi_write(msm_host, REG_DSI_MISR_VIDEO_CTRL, 0x10100);
+	dsi_write(msm_host, REG_DSI_DSI_TIMING_FLUSH, 1);
+	wmb(); /* ensure the new video timing is flushed to the timing engine */
+
+	dsi_host_copy_mode_timing(msm_host->mode, new_mode);
+	WRITE_ONCE(msm_host->timing_db_active, true);
+
+	dev_dbg(&msm_host->pdev->dev,
+		"seamless timing %ux%u@%d -> %ux%u@%d htotal=%u/%u vtotal=%u/%u\n",
+		old_mode->hdisplay, old_mode->vdisplay,
+		drm_mode_vrefresh(old_mode), new_mode->hdisplay,
+		new_mode->vdisplay, drm_mode_vrefresh(new_mode),
+		old_mode->htotal, new_mode->htotal,
+		old_mode->vtotal, new_mode->vtotal);
+	ret = 0;
+unlock:
+	mutex_unlock(&msm_host->dev_mutex);
+	return ret;
+}
+
+void msm_dsi_host_finish_timing_update(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (!READ_ONCE(msm_host->timing_db_active))
+		return;
+
+	mutex_lock(&msm_host->dev_mutex);
+	if (msm_host->timing_db_active) {
+		if (msm_host->power_on && msm_host->enabled) {
+			/* Match the vendor post-flush delay before clearing the
+			 * timing database mode (recommended prefetch cap 2 ms).
+			 */
+			usleep_range(2000, 2010);
+			dsi_write(msm_host, REG_DSI_DSI_TIMING_DB_MODE, 0);
+			wmb();
+		}
+		WRITE_ONCE(msm_host->timing_db_active, false);
+	}
+	mutex_unlock(&msm_host->dev_mutex);
 }
 
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,

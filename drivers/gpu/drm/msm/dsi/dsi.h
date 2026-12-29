@@ -55,6 +55,7 @@ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len);
 int msm_dsi_manager_register(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_tpg_enable(void);
+struct msm_dsi *msm_dsi_manager_get_peer(struct msm_dsi *msm_dsi);
 
 /* dsi host */
 struct msm_dsi_host;
@@ -64,6 +65,9 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
 int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
+bool msm_dsi_host_can_async_cmd(struct mipi_dsi_host *host,
+				const struct mipi_dsi_msg *msg);
+void msm_dsi_host_wait_cmd_done(struct mipi_dsi_host *host);
 int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
 void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,
@@ -78,6 +82,15 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 int msm_dsi_host_power_off(struct mipi_dsi_host *host);
 void msm_dsi_host_update_vtotal(struct mipi_dsi_host *host,
 				const struct drm_display_mode *mode);
+int msm_dsi_host_can_update_timing(struct mipi_dsi_host *host,
+				   const struct drm_display_mode *old_mode,
+				   const struct drm_display_mode *new_mode,
+				   bool is_bonded_dsi);
+int msm_dsi_host_update_timing(struct mipi_dsi_host *host,
+			       const struct drm_display_mode *old_mode,
+			       const struct drm_display_mode *new_mode,
+			       bool is_bonded_dsi);
+void msm_dsi_host_finish_timing_update(struct mipi_dsi_host *host);
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,

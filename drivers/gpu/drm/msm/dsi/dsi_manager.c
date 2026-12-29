@@ -29,6 +29,11 @@ struct msm_dsi_manager {
 	bool is_bonded_dsi;
 	bool is_sync_needed;
 	int master_dsi_link_id;
+	struct work_struct async_restore_work;
+	struct mipi_dsi_host *async_host;
+	struct mipi_dsi_host *async_peer;
+	u16 async_msg_flags;
+	bool async_work_init;
 };
 
 static struct msm_dsi_manager msm_dsim_glb;
@@ -504,6 +509,24 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	return 0;
 }
 
+static void msm_dsi_manager_async_restore_work(struct work_struct *work)
+{
+	struct msm_dsi_manager *m = &msm_dsim_glb;
+	struct mipi_dsi_msg restore_msg = { .flags = m->async_msg_flags };
+	struct mipi_dsi_host *host = m->async_host;
+	struct mipi_dsi_host *peer = m->async_peer;
+
+	if (host) {
+		msm_dsi_host_wait_cmd_done(host);
+		msm_dsi_host_xfer_restore(host, &restore_msg);
+	}
+	if (peer)
+		msm_dsi_host_xfer_restore(peer, &restore_msg);
+
+	m->async_host = NULL;
+	m->async_peer = NULL;
+}
+
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
@@ -515,6 +538,9 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 
 	if (!msg->tx_buf || !msg->tx_len)
 		return 0;
+
+	if (msm_dsim_glb.async_host)
+		flush_work(&msm_dsim_glb.async_restore_work);
 
 	/* In bonded master case, panel requires the same commands sent to
 	 * both DSI links. Host issues the command trigger to both links
@@ -536,6 +562,20 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 	if (ret) {
 		pr_err("%s: failed to prepare host, %d\n", __func__, ret);
 		goto restore_host0;
+	}
+
+	if (!is_read && msm_dsi_host_can_async_cmd(host, msg)) {
+		ret = msm_dsi_host_cmd_tx(host, msg);
+		if (ret < 0) {
+			msm_dsi_host_xfer_restore(host, msg);
+			goto restore_host0;
+		}
+		msm_dsim_glb.async_host = host;
+		msm_dsim_glb.async_peer = (need_sync && msm_dsi0) ?
+					  msm_dsi0->host : NULL;
+		msm_dsim_glb.async_msg_flags = msg->flags;
+		schedule_work(&msm_dsim_glb.async_restore_work);
+		return ret;
 	}
 
 	ret = is_read ? msm_dsi_host_cmd_rx(host, msg) :
@@ -573,6 +613,12 @@ int msm_dsi_manager_register(struct msm_dsi *msm_dsi)
 	int id = msm_dsi->id;
 	int ret;
 
+	if (!msm_dsim->async_work_init) {
+		INIT_WORK(&msm_dsim->async_restore_work,
+			  msm_dsi_manager_async_restore_work);
+		msm_dsim->async_work_init = true;
+	}
+
 	if (id >= DSI_MAX) {
 		pr_err("%s: invalid id %d\n", __func__, id);
 		return -EINVAL;
@@ -609,6 +655,8 @@ void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi)
 {
 	struct msm_dsi_manager *msm_dsim = &msm_dsim_glb;
 
+	if (msm_dsim->async_host)
+		flush_work(&msm_dsim->async_restore_work);
 	if (msm_dsi->host)
 		msm_dsi_host_unregister(msm_dsi->host);
 
@@ -624,6 +672,15 @@ bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi)
 bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi)
 {
 	return IS_MASTER_DSI_LINK(msm_dsi->id);
+}
+
+/* Peer link of a bonded dual-DSI pair, or NULL for a single-link display. */
+struct msm_dsi *msm_dsi_manager_get_peer(struct msm_dsi *msm_dsi)
+{
+	if (!msm_dsi || !IS_BONDED_DSI())
+		return NULL;
+
+	return dsi_mgr_get_other_dsi(msm_dsi->id);
 }
 
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)

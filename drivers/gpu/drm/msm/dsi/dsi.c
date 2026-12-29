@@ -26,6 +26,102 @@ void msm_dsi_update_vtotal(struct msm_dsi *msm_dsi,
 		msm_dsi_host_update_vtotal(msm_dsi->host, mode);
 }
 
+static int
+__msm_dsi_can_update_timing(struct msm_dsi *msm_dsi,
+			    const struct drm_display_mode *old_mode,
+			    const struct drm_display_mode *new_mode,
+			    bool bonded)
+{
+	struct msm_dsi *peer;
+	int ret;
+
+	if (!msm_dsi || !msm_dsi->host)
+		return -EINVAL;
+
+	ret = msm_dsi_host_can_update_timing(msm_dsi->host, old_mode,
+					     new_mode, bonded);
+	if (ret)
+		return ret;
+
+	if (bonded) {
+		peer = msm_dsi_manager_get_peer(msm_dsi);
+		if (!peer || !peer->host)
+			return -ENODEV;
+		ret = msm_dsi_host_can_update_timing(peer->host, old_mode,
+						     new_mode, bonded);
+	}
+
+	return ret;
+}
+
+int msm_dsi_can_update_timing(struct msm_dsi *msm_dsi,
+			      const struct drm_display_mode *old_mode,
+			      const struct drm_display_mode *new_mode)
+{
+	bool bonded;
+
+	if (!msm_dsi || !old_mode || !new_mode)
+		return -EINVAL;
+
+	bonded = msm_dsi_is_bonded_dsi(msm_dsi);
+	return __msm_dsi_can_update_timing(msm_dsi, old_mode, new_mode,
+					   bonded);
+}
+
+int msm_dsi_update_timing(struct msm_dsi *msm_dsi,
+			  const struct drm_display_mode *old_mode,
+			  const struct drm_display_mode *new_mode)
+{
+	struct msm_dsi *peer, *first, *second;
+	bool bonded;
+	int ret;
+
+	if (!msm_dsi || !msm_dsi->host || !old_mode || !new_mode)
+		return -EINVAL;
+
+	bonded = msm_dsi_is_bonded_dsi(msm_dsi);
+	ret = __msm_dsi_can_update_timing(msm_dsi, old_mode, new_mode,
+					  bonded);
+	if (ret)
+		return ret;
+
+	peer = bonded ? msm_dsi_manager_get_peer(msm_dsi) : NULL;
+	/* Update the clock master link first, matching the vendor sequence. */
+	if (bonded && peer && peer->id == DSI_0) {
+		first = peer;
+		second = msm_dsi;
+	} else {
+		first = msm_dsi;
+		second = peer;
+	}
+
+	ret = msm_dsi_host_update_timing(first->host, old_mode, new_mode,
+					 bonded);
+	if (ret)
+		return ret;
+
+	if (second && second->host)
+		ret = msm_dsi_host_update_timing(second->host, old_mode,
+						 new_mode, bonded);
+
+	return ret;
+}
+
+void msm_dsi_finish_timing_update(struct msm_dsi *msm_dsi)
+{
+	struct msm_dsi *peer;
+
+	if (!msm_dsi || !msm_dsi->host)
+		return;
+
+	msm_dsi_host_finish_timing_update(msm_dsi->host);
+	if (msm_dsi_is_bonded_dsi(msm_dsi)) {
+		peer = msm_dsi_manager_get_peer(msm_dsi);
+		if (peer && peer->host)
+			msm_dsi_host_finish_timing_update(peer->host);
+	}
+}
+
 bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
 {
 	return msm_dsi_host_is_wide_bus_enabled(msm_dsi->host);
