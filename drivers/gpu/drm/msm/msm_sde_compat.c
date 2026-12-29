@@ -586,32 +586,55 @@ static int sde_build_mode_properties(struct drm_device *dev,
 				     struct drm_property_blob **out)
 {
 	/*
-	 * Matches the single fixed panel mode exposed by panel-ylp-w00.
-	 * topology "sde_dualpipe" reflects the two mixers used by the
-	 * mainline DPU for the 3200x2136@120 video mode.
-	 *
-	 * Keep preferred_submode_idx last, matching vendor sde_kms_info
-	 * dumps.  The sde_drm parser tests "submode_idx=" before
-	 * "preferred_submode_idx=", so a preferred line placed earlier
-	 * would start a new empty submode and leave submode 0 with an
-	 * UNKNOWN topology.
+	 * Keep this order in sync with panel-ylp-w00's mode table: the
+	 * sde_drm userspace parser consumes one mode_info block per
+	 * connector mode in list order.
 	 */
-	static const char mode_props[] =
-		"mode_name=3200x2136\n"
-		"submode_idx=0\n"
-		"panel_mode_capabilities=1\n"
-		"dsc_mode=0\n"
-		"topology=sde_dualpipe\n"
-		"bit_clk_rate=998523000\n"
-		"qsync_min_fps=0\n"
-		"mdp_transfer_time_us=0\n"
-		"has_cwb_crop=0\n"
-		"has_dedicated_cwb_support=0\n"
-		"allowed_mode_switch=0\n"
-		"preferred_submode_idx=0\n";
+	static const struct {
+		const char *name;
+		unsigned int clock;
+	} modes[] = {
+		{ "3200x2136x120vid", 998523 },
+		{ "3200x2136x165vid", 1200295 },
+		{ "3200x2136x144vid", 1102730 },
+		{ "3200x2136x90vid", 852294 },
+		{ "3200x2136x60vid", 998750 },
+		{ "3200x2136x48vid", 1102898 },
+		{ "3200x2136x30vid", 852164 },
+	};
+	unsigned int allowed = (1U << ARRAY_SIZE(modes)) - 1;
+	size_t len = 0, cap = 4096;
+	char *buf;
+	unsigned int i;
+	int ret;
 
-	*out = sde_create_text_blob(dev, mode_props);
-	return IS_ERR(*out) ? PTR_ERR(*out) : 0;
+	buf = kzalloc(cap, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(modes); i++) {
+		len += scnprintf(buf + len, cap - len,
+			"mode_name=%s\n"
+			"submode_idx=0\n"
+			"panel_mode_capabilities=1\n"
+			"dsc_mode=0\n"
+			"topology=sde_dualpipe\n"
+			"bit_clk_rate=%llu\n"
+			"qsync_min_fps=0\n"
+			"mdp_transfer_time_us=0\n"
+			"has_cwb_crop=0\n"
+			"has_dedicated_cwb_support=0\n"
+			"allowed_mode_switch=%u\n"
+			"preferred_submode_idx=0\n",
+			modes[i].name,
+			(unsigned long long)modes[i].clock * 1000,
+			allowed);
+	}
+
+	*out = sde_create_text_blob(dev, buf);
+	ret = IS_ERR(*out) ? PTR_ERR(*out) : 0;
+	kfree(buf);
+	return ret;
 }
 
 static int msm_sde_compat_ensure_props(struct drm_device *dev)

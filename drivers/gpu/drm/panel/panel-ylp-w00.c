@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/ylp-panel-notify.h>
+#include <linux/ylp-panel.h>
 #include <linux/regulator/consumer.h>
 #include <linux/rt4539-backlight.h>
 
@@ -34,7 +35,10 @@ struct ylp_panel {
 	struct gpio_desc *vsn_gpio;
 	struct regulator_bulk_data *supplies;
 	bool first_prepare_done;
+	unsigned int target_fps;
 };
+
+static struct ylp_panel *ylp_panel_ctx;
 
 static const struct regulator_bulk_data ylp_supplies[] = {
 	{ .supply = "vddio" },
@@ -227,31 +231,160 @@ static int ylp_panel_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
-static const struct drm_display_mode ylp_display_mode = {
-	/* Dual DSI, 1600x2136 per link, 120 Hz */
-	.clock = 3772 * 2206 * 120 / 1000,
-	.hdisplay = 3200,
-	.hsync_start = 2 * (1600 + 22),
-	.hsync_end = 2 * (1600 + 22 + 20),
-	.htotal = 2 * (1600 + 22 + 20 + 244),
-	.vdisplay = 2136,
-	.vsync_start = 2136 + 43,
-	.vsync_end = 2136 + 43 + 2,
-	.vtotal = 2136 + 43 + 2 + 25,
-	.type = DRM_MODE_TYPE_DRIVER,
-	.width_mm = 278,
-	.height_mm = 187,
+/*
+ * Stock timing lists from qcom,mdss_dsi_170_570_13p25_cphy_video_ver_000.
+ * Horizontal porches are already doubled for the dual-DSI full-width mode.
+ * Keep this order in sync with msm_sde_compat's mode_properties blob.
+ */
+#define YLP_MODE(_name, _fps, _hfp, _hbp, _hsync, _vfp, _vbp, _vsync) \
+	{ \
+		.clock = ((3200 + (_hfp) + (_hbp) + (_hsync)) * \
+			  (2136 + (_vfp) + (_vbp) + (_vsync)) * (_fps)) / 1000, \
+		.hdisplay = 3200, \
+		.hsync_start = 3200 + (_hfp), \
+		.hsync_end = 3200 + (_hfp) + (_hsync), \
+		.htotal = 3200 + (_hfp) + (_hsync) + (_hbp), \
+		.vdisplay = 2136, \
+		.vsync_start = 2136 + (_vfp), \
+		.vsync_end = 2136 + (_vfp) + (_vsync), \
+		.vtotal = 2136 + (_vfp) + (_vsync) + (_vbp), \
+		.type = DRM_MODE_TYPE_DRIVER, \
+		.width_mm = 278, \
+		.height_mm = 187, \
+		.name = _name, \
+	}
+
+static const struct drm_display_mode ylp_modes[] = {
+	YLP_MODE("3200x2136x120vid", 120, 44, 488, 40, 43, 25, 2),
+	YLP_MODE("3200x2136x165vid", 165, 48, 52, 40, 15, 25, 2),
+	YLP_MODE("3200x2136x144vid", 144, 44, 232, 40, 15, 25, 2),
+	YLP_MODE("3200x2136x90vid", 90, 52, 1056, 40, 15, 25, 2),
+	YLP_MODE("3200x2136x60vid", 60, 44, 488, 40, 2250, 25, 2),
+	YLP_MODE("3200x2136x48vid", 48, 44, 232, 40, 4372, 25, 2),
+	YLP_MODE("3200x2136x30vid", 30, 52, 1056, 40, 4370, 25, 2),
 };
+
+static const unsigned int ylp_mode_fps[] = {
+	120, 165, 144, 90, 60, 48, 30,
+};
+
+int ylp_panel_set_mode(const struct drm_display_mode *mode)
+{
+	struct ylp_panel *ctx = READ_ONCE(ylp_panel_ctx);
+	unsigned int fps = 0;
+	unsigned int i;
+
+	if (!ctx || !mode)
+		return -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(ylp_modes); i++) {
+		if (mode->clock == ylp_modes[i].clock &&
+		    mode->htotal == ylp_modes[i].htotal &&
+		    mode->vtotal == ylp_modes[i].vtotal) {
+			fps = ylp_mode_fps[i];
+			break;
+		}
+	}
+	if (!fps)
+		return -EINVAL;
+
+	WRITE_ONCE(ctx->target_fps, fps);
+	dev_info(ctx->panel.dev, "mode %s -> %uHz\n", mode->name, fps);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ylp_panel_set_mode);
 
 static int ylp_panel_get_modes(struct drm_panel *panel,
 			       struct drm_connector *connector)
 {
-	return drm_connector_helper_get_modes_fixed(connector,
-						    &ylp_display_mode);
+	struct drm_display_mode *mode;
+	unsigned int i;
+	int count;
+
+	count = drm_connector_helper_get_modes_fixed(connector, &ylp_modes[0]);
+	if (count <= 0)
+		return count;
+
+	for (i = 1; i < ARRAY_SIZE(ylp_modes); i++) {
+		mode = drm_mode_duplicate(connector->dev, &ylp_modes[i]);
+		if (!mode)
+			break;
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
+
+	return count;
+}
+
+static int ylp_send_fps_cmd(struct mipi_dsi_device *dsi, unsigned int fps)
+{
+	const u8 *cmd;
+	size_t len;
+	u32 mode_flags;
+	int ret;
+
+	switch (fps) {
+	case 120:
+		cmd = ylp_set_120fps_cmd;
+		len = sizeof(ylp_set_120fps_cmd);
+		break;
+	case 165:
+		cmd = ylp_set_165fps_cmd;
+		len = sizeof(ylp_set_165fps_cmd);
+		break;
+	case 144:
+		cmd = ylp_set_144fps_cmd;
+		len = sizeof(ylp_set_144fps_cmd);
+		break;
+	case 90:
+		cmd = ylp_set_90fps_cmd;
+		len = sizeof(ylp_set_90fps_cmd);
+		break;
+	case 60:
+		cmd = ylp_set_60fps_cmd;
+		len = sizeof(ylp_set_60fps_cmd);
+		break;
+	case 48:
+		cmd = ylp_set_48fps_cmd;
+		len = sizeof(ylp_set_48fps_cmd);
+		break;
+	case 30:
+		cmd = ylp_set_30fps_cmd;
+		len = sizeof(ylp_set_30fps_cmd);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* Stock marks these commands dsi_hs_mode; keep the rest in LP. */
+	mode_flags = dsi->mode_flags;
+	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ret = ylp_send_cmd_table(dsi, cmd, len);
+	dsi->mode_flags = mode_flags;
+
+	return ret;
+}
+
+static int ylp_panel_enable(struct drm_panel *panel)
+{
+	struct ylp_panel *ctx = to_ylp_panel(panel);
+	struct mipi_dsi_device *dsi = ylp_primary_dsi(ctx);
+	unsigned int fps = READ_ONCE(ctx->target_fps);
+	int ret;
+
+	ret = ylp_send_fps_cmd(dsi, fps);
+	if (ret < 0)
+		dev_err(panel->dev, "failed to send %ufps command: %d\n",
+			fps, ret);
+	else
+		dev_info(panel->dev, "sent %ufps command\n", fps);
+
+	return 0;
 }
 
 static const struct drm_panel_funcs ylp_panel_funcs = {
 	.prepare = ylp_panel_prepare,
+	.enable = ylp_panel_enable,
 	.unprepare = ylp_panel_unprepare,
 	.get_modes = ylp_panel_get_modes,
 };
@@ -308,6 +441,7 @@ static int ylp_panel_probe(struct mipi_dsi_device *dsi)
 				     "failed to register secondary DSI device\n");
 
 	ctx->dsi[0] = dsi;
+	ctx->target_fps = 120;
 	mipi_dsi_set_drvdata(dsi, ctx);
 	mipi_dsi_set_drvdata(ctx->dsi[1], ctx);
 
@@ -347,6 +481,7 @@ static int ylp_panel_probe(struct mipi_dsi_device *dsi)
 					     "failed to attach DSI %d\n", i);
 	}
 
+	WRITE_ONCE(ylp_panel_ctx, ctx);
 	return 0;
 }
 
