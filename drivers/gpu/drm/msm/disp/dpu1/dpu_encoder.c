@@ -13,6 +13,7 @@
 #include <linux/math.h>
 #include <linux/of.h>
 #include <linux/seq_file.h>
+#include <linux/ylp-panel.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_crtc.h>
@@ -2178,6 +2179,38 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 					 dsc, dsc_common_mode, initial_lines);
 }
 
+/*
+ * A commit whose CRTC mode differs from the running one only in the vertical
+ * front porch arrives here without a modeset (dpu_crtc_atomic_check() cleared
+ * mode_changed): reprogram the vertical total on the DSI hosts and the INTFs.
+ */
+static void dpu_encoder_update_vfp(struct drm_encoder *drm_enc)
+{
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	const struct drm_display_mode *mode;
+	unsigned int i;
+
+	if (!drm_enc->crtc || !drm_enc->crtc->state || !dpu_enc->num_phys_encs)
+		return;
+	mode = &drm_enc->crtc->state->adjusted_mode;
+	if (dpu_enc->phys_encs[0]->cached_mode.vtotal == mode->vtotal ||
+	    dpu_enc->disp_info.intf_type != INTF_DSI)
+		return;
+
+	DPU_DEBUG_ENC(dpu_enc, "seamless vtotal %d -> %d\n",
+		      dpu_enc->phys_encs[0]->cached_mode.vtotal, mode->vtotal);
+	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++)
+		msm_dsi_update_vtotal(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[i]], mode);
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys->ops.update_vfp)
+			phys->ops.update_vfp(phys, mode);
+	}
+	ylp_panel_set_mode(mode);
+}
+
 /**
  * dpu_encoder_prepare_for_kickoff - schedule double buffer flip of the ctl
  *	path (i.e. ctl flush and start) at next appropriate time.
@@ -2234,6 +2267,8 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 			dpu_enc->dsc_configured = true;
 		}
 	}
+
+	dpu_encoder_update_vfp(drm_enc);
 }
 
 /**

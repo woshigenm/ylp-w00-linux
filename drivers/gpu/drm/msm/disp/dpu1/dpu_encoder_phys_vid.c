@@ -256,6 +256,46 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 }
 
+/*
+ * Seamless refresh-rate change: only the vertical front porch differs from the
+ * running mode (dpu_crtc_vfp_only()). Rewrite the vsync period, redo the
+ * programmable fetch (its start depends on the vertical total) and mark the
+ * INTF for the next CTL flush -- the timing engine latches the new period at
+ * the following vsync, without being stopped.
+ */
+static void dpu_encoder_phys_vid_update_vfp(struct dpu_encoder_phys *phys_enc,
+					    const struct drm_display_mode *mode)
+{
+	struct dpu_hw_intf_timing_params timing = { 0 };
+	struct drm_display_mode m;
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+	unsigned long lock_flags;
+	u32 fmt_fourcc;
+
+	if (!phys_enc->hw_intf || !phys_enc->hw_intf->ops.update_vtotal)
+		return;
+
+	drm_mode_copy(&phys_enc->cached_mode, mode);
+	drm_mode_init(&m, mode);
+	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
+	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
+		m.hdisplay >>= 1;
+		m.htotal >>= 1;
+		m.hsync_start >>= 1;
+		m.hsync_end >>= 1;
+		m.hskew >>= 1;
+	}
+	drm_mode_to_intf_timing_params(phys_enc, &m, &timing);
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	phys_enc->hw_intf->ops.update_vtotal(phys_enc->hw_intf, mode->vtotal);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+	programmable_fetch_config(phys_enc, &timing);
+
+	if (ctl->ops.update_pending_flush_intf)
+		ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+}
+
 static void dpu_encoder_phys_vid_setup_timing_engine(
 		struct dpu_encoder_phys *phys_enc)
 {
@@ -758,6 +798,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->irq_enable = dpu_encoder_phys_vid_irq_enable;
 	ops->irq_disable = dpu_encoder_phys_vid_irq_disable;
 	ops->prepare_for_kickoff = dpu_encoder_phys_vid_prepare_for_kickoff;
+	ops->update_vfp = dpu_encoder_phys_vid_update_vfp;
 	ops->handle_post_kickoff = dpu_encoder_phys_vid_handle_post_kickoff;
 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;

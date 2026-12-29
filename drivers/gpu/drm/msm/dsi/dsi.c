@@ -19,6 +19,13 @@ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
 	return msm_dsi_host_get_dsc_config(msm_dsi->host);
 }
 
+void msm_dsi_update_vtotal(struct msm_dsi *msm_dsi,
+			   const struct drm_display_mode *mode)
+{
+	if (msm_dsi && msm_dsi->host)
+		msm_dsi_host_update_vtotal(msm_dsi->host, mode);
+}
+
 bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
 {
 	return msm_dsi_host_is_wide_bus_enabled(msm_dsi->host);

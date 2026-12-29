@@ -2624,6 +2624,38 @@ unlock_ret:
 	return 0;
 }
 
+/**
+ * msm_dsi_host_update_vtotal() - change only the vertical front porch of the
+ * running video-mode timing
+ * @host: DSI host
+ * @mode: the new mode; same as the current one except for vtotal and the
+ *        vsync position (see dpu_crtc_vfp_only())
+ *
+ * Rewrites V_TOTAL in DSI_TOTAL; ACTIVE_V and the vsync position are counted
+ * from the end of the frame (va_start = vtotal - vsync_start) and do not
+ * change. The stored mode is updated too, so the next power-on programs it.
+ */
+void msm_dsi_host_update_vtotal(struct mipi_dsi_host *host,
+				const struct drm_display_mode *mode)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	u32 total;
+
+	if (msm_host->mode) {
+		msm_host->mode->vsync_start = mode->vsync_start;
+		msm_host->mode->vsync_end = mode->vsync_end;
+		msm_host->mode->vtotal = mode->vtotal;
+		msm_host->mode->clock = mode->clock;
+	}
+	if (!msm_host->power_on)
+		return;
+	total = dsi_read(msm_host, REG_DSI_TOTAL);
+	total &= ~DSI_TOTAL_V_TOTAL__MASK;
+	dsi_write(msm_host, REG_DSI_TOTAL, total | DSI_TOTAL_V_TOTAL(mode->vtotal - 1));
+	dsi_write(msm_host, REG_DSI_DSI_TIMING_FLUSH, 1);
+	wmb();
+}
+
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode)
 {

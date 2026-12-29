@@ -281,6 +281,14 @@ static void dpu_hw_intf_enable_timing_engine(
 	DPU_REG_WRITE(c, INTF_TIMING_ENGINE_EN, enable != 0);
 }
 
+static void dpu_hw_intf_update_vtotal(struct dpu_hw_intf *intf, u32 vtotal)
+{
+	u32 hsync_period = DPU_REG_READ(&intf->hw, INTF_HSYNC_CTL) >> 16;
+
+	/* double buffered: latched at the next vsync after a CTL INTF flush */
+	DPU_REG_WRITE(&intf->hw, INTF_VSYNC_PERIOD_F0, vtotal * hsync_period);
+}
+
 static void dpu_hw_intf_setup_prg_fetch(
 		struct dpu_hw_intf *intf,
 		const struct dpu_hw_intf_prog_fetch *fetch)
@@ -637,6 +645,7 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 	c->mdss_ver = mdss_rev;
 
 	c->ops.setup_timing_gen = dpu_hw_intf_setup_timing_engine;
+	c->ops.update_vtotal = dpu_hw_intf_update_vtotal;
 	c->ops.setup_prg_fetch  = dpu_hw_intf_setup_prg_fetch;
 	c->ops.get_status = dpu_hw_intf_get_status;
 	c->ops.enable_timing = dpu_hw_intf_enable_timing_engine;

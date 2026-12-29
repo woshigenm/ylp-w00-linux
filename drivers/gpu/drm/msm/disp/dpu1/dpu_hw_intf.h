@@ -82,6 +82,12 @@ struct dpu_hw_intf_ops {
 			const struct dpu_hw_intf_timing_params *p,
 			const struct msm_format *fmt);
 
+	/**
+	 * @update_vtotal: change only the vertical total (vertical front porch)
+	 * of the running timing engine; takes effect after a CTL INTF flush
+	 */
+	void (*update_vtotal)(struct dpu_hw_intf *intf, u32 vtotal);
+
 	void (*setup_prg_fetch)(struct dpu_hw_intf *intf,
 			const struct dpu_hw_intf_prog_fetch *fetch);
 
