@@ -292,7 +292,7 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 	 * users write an empty string.  Accept both spellings; an already
 	 * unbound gadget is treated as success so the action is idempotent.
 	 */
-	if (!strlen(name) || !strcmp(name, "none")) {
+	if (android_usb_configfs_udc_is_unbind(name)) {
 		ret = unregister_gadget(gi);
 		if (ret == -ENODEV)
 			ret = 0;

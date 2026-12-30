@@ -218,7 +218,8 @@ struct ffs_data {
 	struct ffs_function		*func;
 
 	/*
-	 * Pending endpoint enable for a no_disconnect instance that stayed
+	 * Android/YLP-W00 no_disconnect continuity state (f_fs-quirk.h):
+	 * pending endpoint enable for a no_disconnect instance that stayed
 	 * bound across a host reset and daemon close/reopen.  The daemon
 	 * rewrites descriptors asynchronously; endpoints are enabled once the
 	 * instance becomes FFS_ACTIVE again.

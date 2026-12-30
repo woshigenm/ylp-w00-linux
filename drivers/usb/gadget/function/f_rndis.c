@@ -25,6 +25,7 @@
 #include "u_ether.h"
 #include "u_ether_configfs.h"
 #include "u_rndis.h"
+#include "f_rndis-quirk.h"
 #include "rndis.h"
 #include "configfs.h"
 
@@ -694,25 +695,9 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 	}
 
 	scoped_guard(mutex, &rndis_opts->lock) {
-		if (rndis_opts->wceis) {
-			/* "Wireless" RNDIS; auto-detected by Windows */
-			rndis_iad_descriptor.bFunctionClass =
-					USB_CLASS_WIRELESS_CONTROLLER;
-			rndis_iad_descriptor.bFunctionSubClass = 0x01;
-			rndis_iad_descriptor.bFunctionProtocol = 0x03;
-			rndis_control_intf.bInterfaceClass =
-					USB_CLASS_WIRELESS_CONTROLLER;
-			rndis_control_intf.bInterfaceSubClass = 0x01;
-			rndis_control_intf.bInterfaceProtocol = 0x03;
-		} else {
-			rndis_iad_descriptor.bFunctionClass = rndis_opts->class;
-			rndis_iad_descriptor.bFunctionSubClass = rndis_opts->subclass;
-			rndis_iad_descriptor.bFunctionProtocol = rndis_opts->protocol;
-			rndis_control_intf.bInterfaceClass = USB_CLASS_COMM;
-			rndis_control_intf.bInterfaceSubClass = USB_CDC_SUBCLASS_ACM;
-			rndis_control_intf.bInterfaceProtocol =
-					USB_CDC_ACM_PROTO_VENDOR;
-		}
+		f_rndis_quirk_set_class_descriptors(rndis_opts,
+						    &rndis_control_intf,
+						    &rndis_iad_descriptor);
 
 		if (rndis_opts->bind_count == 0 && !rndis_opts->borrowed_net) {
 			if (!device_is_registered(&rndis_opts->net->dev)) {
@@ -851,12 +836,6 @@ void rndis_borrow_net(struct usb_function_instance *f, struct net_device *net)
 }
 EXPORT_SYMBOL_GPL(rndis_borrow_net);
 
-static inline struct f_rndis_opts *to_f_rndis_opts(struct config_item *item)
-{
-	return container_of(to_config_group(item), struct f_rndis_opts,
-			    func_inst.group);
-}
-
 /* f_rndis_item_ops */
 USB_ETHERNET_CONFIGFS_ITEM(rndis);
 
@@ -880,41 +859,6 @@ USB_ETHER_CONFIGFS_ITEM_ATTR_U8_RW(rndis, subclass);
 
 /* f_rndis_opts_protocol */
 USB_ETHER_CONFIGFS_ITEM_ATTR_U8_RW(rndis, protocol);
-
-/* f_rndis_opts_wceis */
-static ssize_t rndis_opts_wceis_show(struct config_item *item, char *page)
-{
-	struct f_rndis_opts *opts = to_f_rndis_opts(item);
-	int ret;
-
-	mutex_lock(&opts->lock);
-	ret = sysfs_emit(page, "%d\n", opts->wceis);
-	mutex_unlock(&opts->lock);
-	return ret;
-}
-
-static ssize_t rndis_opts_wceis_store(struct config_item *item,
-				      const char *page, size_t len)
-{
-	struct f_rndis_opts *opts = to_f_rndis_opts(item);
-	u8 val;
-	int ret;
-
-	mutex_lock(&opts->lock);
-	if (opts->refcnt) {
-		ret = -EBUSY;
-		goto out;
-	}
-	ret = kstrtou8(page, 0, &val);
-	if (ret)
-		goto out;
-	opts->wceis = !!val;
-	ret = len;
-out:
-	mutex_unlock(&opts->lock);
-	return ret;
-}
-CONFIGFS_ATTR(rndis_opts_, wceis);
 
 static struct configfs_attribute *rndis_attrs[] = {
 	&rndis_opts_attr_dev_addr,

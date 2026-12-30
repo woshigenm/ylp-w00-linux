@@ -44,6 +44,7 @@
 #include "u_fs.h"
 #include "u_os_desc.h"
 #include "configfs.h"
+#include "f_fs-quirk.h"
 
 #define FUNCTIONFS_MAGIC	0xa647361 /* Chosen by a honest dice roll ;) */
 #define MAX_ALT_SETTINGS	2		  /* Allow up to 2 alt settings to be set. */
@@ -411,9 +412,7 @@ static ssize_t ffs_ep0_write(struct file *file, const char __user *buf,
 			 * them.  The daemon rewrites the same descriptors on
 			 * every ep0 reopen; discard the copy.
 			 */
-			if (ffs->no_disconnect &&
-			    test_bit(FFS_FL_BOUND, &ffs->flags) &&
-			    ffs->raw_descs_data) {
+			if (ffs_quirk_keep_descs(ffs)) {
 				kfree(data);
 				ret = len;
 			} else {
@@ -426,9 +425,7 @@ static ssize_t ffs_ep0_write(struct file *file, const char __user *buf,
 			ret = len;
 		} else {
 			pr_vdebug("read strings\n");
-			if (ffs->no_disconnect &&
-			    test_bit(FFS_FL_BOUND, &ffs->flags) &&
-			    ffs->raw_descs_data) {
+			if (ffs_quirk_keep_descs(ffs)) {
 				kfree(data);
 				ret = 0;
 			} else {
@@ -681,7 +678,6 @@ done_mutex:
 
 
 static void ffs_data_reset(struct ffs_data *ffs);
-static void ffs_data_resume_deactivated(struct ffs_data *ffs);
 
 static int ffs_ep0_open(struct inode *inode, struct file *file)
 {
@@ -693,13 +689,12 @@ static int ffs_ep0_open(struct inode *inode, struct file *file)
 		return -EBUSY;
 	}
 	if (!ffs->opened++ && ffs->state == FFS_DEACTIVATED) {
-		bool keep_bound = ffs->no_disconnect &&
-			test_bit(FFS_FL_BOUND, &ffs->flags);
+		bool keep_bound = ffs_quirk_keep_bound(ffs);
 
 		ffs->state = FFS_CLOSING;
 		spin_unlock_irq(&ffs->eps_lock);
 		if (keep_bound)
-			ffs_data_resume_deactivated(ffs);
+			ffs_quirk_resume_deactivated(ffs);
 		else
 			ffs_data_reset(ffs);
 	} else {
@@ -2312,17 +2307,9 @@ static void ffs_data_closed(struct ffs_data *ffs)
 	}
 	if (ffs->no_disconnect) {
 		struct ffs_epfile *epfiles;
-		struct ffs_function *func = NULL;
+		struct ffs_function *func;
 
-		ffs->state = FFS_DEACTIVATED;
-		if (ffs->func) {
-			func = ffs->func;
-			ffs->func = NULL;
-			if (test_bit(FFS_FL_BOUND, &ffs->flags)) {
-				ffs->pending_func = func;
-				ffs->enable_pending = true;
-			}
-		}
+		func = ffs_quirk_closed_suspend(ffs);
 		epfiles = ffs->epfiles;
 		ffs->epfiles = NULL;
 		spin_unlock_irq(&ffs->eps_lock);
@@ -2339,16 +2326,7 @@ static void ffs_data_closed(struct ffs_data *ffs)
 		 * restore the ready state for the still-bound gadget so
 		 * configfs rebind does not spuriously fail.
 		 */
-		if (ffs->no_disconnect &&
-		    test_bit(FFS_FL_BOUND, &ffs->flags) &&
-		    ffs->raw_descs_data && ffs->private_data) {
-			struct ffs_dev *ffs_obj = ffs->private_data;
-
-			ffs_dev_lock();
-			if (ffs_obj->ffs_data == ffs)
-				ffs_obj->desc_ready = true;
-			ffs_dev_unlock();
-		}
+		ffs_quirk_restore_desc_ready(ffs);
 
 		if (ffs->setup_state == FFS_SETUP_PENDING)
 			__ffs_ep0_stall(ffs);
@@ -2421,32 +2399,6 @@ static void ffs_data_clear(struct ffs_data *ffs)
 	kfree(ffs->stringtabs);
 }
 
-/*
- * Reset only the per-connection FunctionFS state when a no_disconnect
- * instance that is still bound to a configfs gadget reopens ep0.
- * Descriptors, strings, endpoint map and FFS_FL_BOUND must stay intact
- * because the bound usb_function still points at them; tearing down the
- * gadget here would disconnect every function (including adb) whenever a
- * host bus reset makes adbd/hdbd reopen their FunctionFS files.
- */
-static void ffs_data_resume_deactivated(struct ffs_data *ffs)
-{
-	struct ffs_dev *ffs_obj = ffs->private_data;
-
-	if (ffs_obj) {
-		ffs_dev_lock();
-		ffs_obj->desc_ready = false;
-		ffs_dev_unlock();
-	}
-
-	spin_lock_irq(&ffs->eps_lock);
-	ffs->ev.count = 0;
-	ffs->state = FFS_READ_DESCRIPTORS;
-	ffs->setup_state = FFS_NO_SETUP;
-	ffs->flags &= ~BIT(FFS_FL_CALL_CLOSED_CALLBACK);
-	spin_unlock_irq(&ffs->eps_lock);
-}
-
 static void ffs_data_reset(struct ffs_data *ffs)
 {
 	ffs_data_clear(ffs);
@@ -2472,8 +2424,7 @@ static void ffs_data_reset(struct ffs_data *ffs)
 	ffs->setup_state = FFS_NO_SETUP;
 	ffs->flags = 0;
 	ffs->func = NULL;
-	ffs->pending_func = NULL;
-	ffs->enable_pending = false;
+	ffs_quirk_clear_pending(ffs);
 
 	ffs->ms_os_descs_ext_prop_count = 0;
 	ffs->ms_os_descs_ext_prop_name_len = 0;
@@ -4008,8 +3959,7 @@ static int ffs_try_enable_pending(struct ffs_data *ffs)
 
 	spin_lock_irqsave(&ffs->eps_lock, flags);
 	if (!test_bit(FFS_FL_BOUND, &ffs->flags)) {
-		ffs->pending_func = NULL;
-		ffs->enable_pending = false;
+		ffs_quirk_clear_pending(ffs);
 		spin_unlock_irqrestore(&ffs->eps_lock, flags);
 		return 0;
 	}
@@ -4019,8 +3969,7 @@ static int ffs_try_enable_pending(struct ffs_data *ffs)
 		return 0;
 	}
 	func = ffs->pending_func;
-	ffs->pending_func = NULL;
-	ffs->enable_pending = false;
+	ffs_quirk_clear_pending(ffs);
 	ffs->func = func;
 	spin_unlock_irqrestore(&ffs->eps_lock, flags);
 
@@ -4029,8 +3978,7 @@ static int ffs_try_enable_pending(struct ffs_data *ffs)
 		spin_lock_irqsave(&ffs->eps_lock, flags);
 		if (ffs->func == func)
 			ffs->func = NULL;
-		ffs->pending_func = func;
-		ffs->enable_pending = true;
+		ffs_quirk_set_pending(ffs, func);
 		spin_unlock_irqrestore(&ffs->eps_lock, flags);
 		return ret;
 	}
@@ -4073,8 +4021,7 @@ static int ffs_func_set_alt(struct usb_function *f,
 	if (ffs->func)
 		ffs_func_eps_disable(ffs->func);
 
-	keep_bound = ffs->no_disconnect &&
-		test_bit(FFS_FL_BOUND, &ffs->flags);
+	keep_bound = ffs_quirk_keep_bound(ffs);
 
 	spin_lock_irqsave(&ffs->eps_lock, flags);
 	if (ffs->state != FFS_ACTIVE) {
@@ -4086,8 +4033,7 @@ static int ffs_func_set_alt(struct usb_function *f,
 			 * ffs_ep0_write() enables endpoints once the daemon
 			 * finishes writing descriptors and strings.
 			 */
-			ffs->pending_func = func;
-			ffs->enable_pending = true;
+			ffs_quirk_set_pending(ffs, func);
 			ffs->func = NULL;
 			func->cur_alt[interface] = alt;
 			spin_unlock_irqrestore(&ffs->eps_lock, flags);
@@ -4102,8 +4048,7 @@ static int ffs_func_set_alt(struct usb_function *f,
 		spin_unlock_irqrestore(&ffs->eps_lock, flags);
 		return -ENODEV;
 	}
-	ffs->pending_func = NULL;
-	ffs->enable_pending = false;
+	ffs_quirk_clear_pending(ffs);
 	ffs->func = func;
 	spin_unlock_irqrestore(&ffs->eps_lock, flags);
 
@@ -4131,11 +4076,9 @@ static void ffs_func_disable(struct usb_function *f)
 		ffs_func_eps_disable(ffs->func);
 
 	spin_lock_irqsave(&ffs->eps_lock, flags);
-	ffs->pending_func = NULL;
-	ffs->enable_pending = false;
+	ffs_quirk_clear_pending(ffs);
 	if (ffs->state == FFS_DEACTIVATED) {
-		if (ffs->no_disconnect &&
-		    test_bit(FFS_FL_BOUND, &ffs->flags)) {
+		if (ffs_quirk_keep_bound(ffs)) {
 			ffs->func = NULL;
 			spin_unlock_irqrestore(&ffs->eps_lock, flags);
 			return;
@@ -4425,10 +4368,7 @@ static void ffs_func_unbind(struct usb_configuration *c,
 	bool disable_eps = false;
 
 	spin_lock_irqsave(&ffs->eps_lock, flags);
-	if (ffs->pending_func == func) {
-		ffs->pending_func = NULL;
-		ffs->enable_pending = false;
-	}
+	ffs_quirk_unbind(ffs, func);
 	if (ffs->func == func) {
 		ffs->func = NULL;
 		disable_eps = true;
