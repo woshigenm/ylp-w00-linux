@@ -33,6 +33,8 @@
  * @class: USB class.
  * @subclass: USB subclass.
  * @protocol: USB protocol.
+ * @wceis: True to expose the "Wireless" RNDIS class descriptors used by
+ *         Windows auto-detection instead of the CDC ACM class.
  * @lock: Protects the data from concurrent access by configfs read/write
  *        and create symlink/remove symlink operations.
  * @refcnt: Reference counter for the function instance.
@@ -52,6 +54,7 @@ struct f_rndis_opts {
 	u8				class;
 	u8				subclass;
 	u8				protocol;
+	bool				wceis;
 	struct mutex			lock;
 	int				refcnt;
 };
