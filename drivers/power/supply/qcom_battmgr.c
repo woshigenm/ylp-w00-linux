@@ -22,6 +22,7 @@
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
+#include <linux/jiffies.h>
 #include <linux/kstrtox.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -136,6 +137,16 @@ MODULE_PARM_DESC(ylp_max_charge_power_mw, "YLP-W00 battery charge power ceiling 
 #define YLP_GUARD_HYST		30	/* 3.0 C recovery hysteresis */
 #define YLP_GUARD_POLL_MS	5000
 #define YLP_POLL_MS		5000
+/* BATT_TEMP is in tenths of C; external thermal zones in millidegrees C. */
+#define YLP_BATT_TEMP_VALID_MIN	-400
+#define YLP_BATT_TEMP_VALID_MAX	1000
+#define YLP_TZ_TEMP_VALID_MIN	-40000
+#define YLP_TZ_TEMP_VALID_MAX	150000
+/* Diagnostic guard self-test overrides expire to stay low-risk. */
+#define YLP_SELFTEST_TIMEOUT_MS	120000
+/* Keep the last good prop7 snapshot across short OEM link glitches. */
+#define YLP_PROP7_MAX_MISS	6
+#define YLP_POWER_FAIL_MAX_STREAK	2
 
 /* Direct-charge guard thresholds, in tenths of a degree Celsius. */
 #define YLP_DC_GUARD_TEMP_MIN	150
@@ -929,15 +940,25 @@ struct qcom_battmgr {
 	bool oem_dc_guard_enabled;
 	bool oem_dc_guard_off;
 	int oem_dc_guard_temp;
+	u8 oem_dc_prearm_failures;
+	int oem_dc_real_rc;
+	u32 oem_dc_real_fail;
 	bool ylp_power_guard_off;
 	int ylp_last_power_mw;
 	int ylp_last_current_ma;
 	unsigned int ylp_last_voltage_uv;
+	u32 ylp_power_guard_trips;
+	u32 ylp_power_guard_recovers;
+	u8 ylp_power_fail_streak;
 	u32 ylp_cap_events;
 	u32 ylp_cap_last_percent;
 	u32 ylp_cap_last_counter;
 	bool ylp_cap_valid;
 	bool ylp_status_fresh;
+	u32 ylp_prop7_ok;
+	u32 ylp_prop7_fail;
+	u32 ylp_prop7_streak;
+	u32 ylp_prop7_fallbacks;
 	bool ylp_online_valid;
 	int ylp_online_last;
 	u32 oem_last_16_size;
@@ -990,6 +1011,23 @@ struct qcom_battmgr {
 	int ylp_tz_temp[YLP_TZ_COUNT];
 	int ylp_ext_guard_state;
 	bool ylp_ext_dc_off;
+	u8 ylp_temp_fail_streak;
+	u32 ylp_guard_apply_fail;
+	u32 ylp_guard_dc_fallback;
+	unsigned long ylp_cooling_retry;
+	struct mutex cooling_setup_lock;
+
+	/* YLP-W00 guard diagnostic self-test overrides (auto-expire). */
+	bool ylp_test_active;
+	bool ylp_test_temp_valid;
+	bool ylp_test_temp_invalid;
+	s32 ylp_test_temp_dc;
+	bool ylp_test_no_cooling;
+	bool ylp_test_power_valid;
+	u32 ylp_test_power_mw;
+	s8 ylp_test_tz_idx;
+	s32 ylp_test_tz_temp_mc;
+	unsigned long ylp_test_expires;
 
 	/* Read-only YLP-W00 battery request/notification diagnostics. */
 	atomic64_t req_total;
@@ -1176,15 +1214,16 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
 		return -EINVAL;
 
 	/*
-	 * On YLP-W00 the SoCCP BATT_CAPACITY/BATT_CHG_COUNTER property GET
-	 * responses can stay frozen while discharging until charger
-	 * insertion.  ylp_poll_work refreshes BAT_STATUS via opcode 0x1; keep
-	 * those refreshed cache values instead of overwriting them with the
-	 * stale property values on every sysfs read.
+	 * On YLP-W00 the SoCCP BATT_CAPACITY/BATT_CHG_COUNTER/BATT_CHG_FULL
+	 * property GET responses can stay frozen while discharging until
+	 * charger insertion.  ylp_poll_work refreshes them from OEM glink
+	 * property 7; keep those live cache values instead of overwriting them
+	 * with the stale property values on every sysfs read.
 	 */
-	if (battmgr->ylp_status_fresh &&
+	if (READ_ONCE(battmgr->ylp_status_fresh) &&
 	    (psp == POWER_SUPPLY_PROP_CAPACITY ||
-	     psp == POWER_SUPPLY_PROP_CHARGE_COUNTER))
+	     psp == POWER_SUPPLY_PROP_CHARGE_COUNTER ||
+	     psp == POWER_SUPPLY_PROP_CHARGE_FULL))
 		return 0;
 
 	prop = sm8350_bat_prop_map[psp];
@@ -2767,13 +2806,18 @@ static int qcom_battmgr_ylp_read_tz(struct qcom_battmgr *battmgr, int idx,
 		WRITE_ONCE(battmgr->ylp_tz_temp[idx], -1);
 		return ret;
 	}
+	if (*temp < YLP_TZ_TEMP_VALID_MIN || *temp > YLP_TZ_TEMP_VALID_MAX) {
+		WRITE_ONCE(battmgr->ylp_tz_temp[idx], -1);
+		return -ERANGE;
+	}
 	WRITE_ONCE(battmgr->ylp_tz_temp[idx], *temp);
 
 	return 0;
 }
 
 static int qcom_battmgr_ylp_ext_guard_update(struct qcom_battmgr *battmgr,
-					     int max, bool *dc_off)
+					     int max, bool *dc_off,
+					     int test_idx, int test_temp_mc)
 {
 	bool invalid = false;
 	int target = 0;
@@ -2783,14 +2827,22 @@ static int qcom_battmgr_ylp_ext_guard_update(struct qcom_battmgr *battmgr,
 		const struct ylp_thermal_zone_guard *guard = &ylp_tz_guards[i];
 		int state, temp, ret;
 
-		ret = qcom_battmgr_ylp_read_tz(battmgr, i, &temp);
+		if (i == test_idx && test_idx >= 0) {
+			ret = 0;
+			temp = test_temp_mc;
+			WRITE_ONCE(battmgr->ylp_tz_temp[i], temp);
+		} else {
+			ret = qcom_battmgr_ylp_read_tz(battmgr, i, &temp);
+		}
 		if (ret) {
-			if (battmgr->ylp_tz[i]) {
-				invalid = true;
-				dev_warn_ratelimited(battmgr->dev,
-						     "YLP %s thermal zone read failed: %d\n",
-						     guard->name, ret);
-			}
+			/*
+			 * Missing or unreadable thermistors must fail closed so
+			 * direct charge cannot stay enabled without sensing.
+			 */
+			invalid = true;
+			dev_warn_ratelimited(battmgr->dev,
+					     "YLP %s thermal zone unavailable/failed: %d\n",
+					     guard->name, ret);
 			/* Do not clear an existing throttle on a read error. */
 			target = max(target, battmgr->ylp_tz_state[i]);
 			continue;
@@ -2833,8 +2885,12 @@ static int qcom_battmgr_ylp_read_batt_temp(struct qcom_battmgr *battmgr,
 	ret = qcom_battmgr_request_property(battmgr,
 					    BATTMGR_BAT_PROPERTY_GET,
 					    BATT_TEMP, 0);
-	if (!ret)
-		*temp = battmgr->status.temperature;
+	if (!ret) {
+		*temp = (int)battmgr->status.temperature;
+		if (*temp < YLP_BATT_TEMP_VALID_MIN ||
+		    *temp > YLP_BATT_TEMP_VALID_MAX)
+			ret = -ERANGE;
+	}
 	mutex_unlock(&battmgr->lock);
 	return ret;
 }
@@ -2845,6 +2901,8 @@ static void qcom_battmgr_ylp_dc_guard_update(struct qcom_battmgr *battmgr,
 static int qcom_battmgr_oem_get_prop(struct qcom_battmgr *battmgr, u32 session,
 				     u32 property, u32 size, u8 *out,
 				     u32 *out_size);
+
+static int qcom_battmgr_setup_cooling(struct qcom_battmgr *battmgr);
 
 static void qcom_battmgr_ylp_poll_work(struct work_struct *work)
 {
@@ -2896,34 +2954,61 @@ static void qcom_battmgr_ylp_poll_work(struct work_struct *work)
 			    rm > 0 && rm <= 1000000 &&
 			    fcc > 0 && fcc <= 100000) {
 				mutex_lock(&battmgr->lock);
-				battmgr->ylp_status_fresh = true;
+				WRITE_ONCE(battmgr->ylp_status_fresh, true);
 				cap_percent = soc / 100;
 				cap_counter = rm * 1000U;
 				battmgr->status.percent = cap_percent;
 				battmgr->status.capacity = cap_counter;
 				battmgr->info.charge_count = cap_counter;
 				battmgr->info.last_full_capacity = fcc * 1000U;
+				battmgr->ylp_prop7_ok++;
+				battmgr->ylp_prop7_streak = 0;
 				mutex_unlock(&battmgr->lock);
 				ret_cap = 0;
 				ret_cnt = 0;
 			} else {
 				ret_oem = -ERANGE;
 			}
+		} else if (!ret_oem) {
+			ret_oem = -EMSGSIZE;
 		}
 		if (ret_oem) {
-			mutex_lock(&battmgr->lock);
-			battmgr->ylp_status_fresh = false;
-			ret_cap = qcom_battmgr_request_property(battmgr,
-								BATTMGR_BAT_PROPERTY_GET,
-								BATT_CAPACITY, 0);
-			if (!ret_cap)
+			battmgr->ylp_prop7_fail++;
+			/*
+			 * A transient OEM link/property failure must not make the
+			 * battery report jump back to the frozen property-GET
+			 * snapshot.  Keep the last live prop7 values for a bounded
+			 * window, then fall back to the legacy property path.
+			 */
+			if (READ_ONCE(battmgr->ylp_status_fresh) &&
+			    battmgr->ylp_prop7_streak < YLP_PROP7_MAX_MISS) {
+				battmgr->ylp_prop7_streak++;
+				mutex_lock(&battmgr->lock);
 				cap_percent = battmgr->status.percent;
-			ret_cnt = qcom_battmgr_request_property(battmgr,
-								BATTMGR_BAT_PROPERTY_GET,
-								BATT_CHG_COUNTER, 0);
-			if (!ret_cnt)
 				cap_counter = battmgr->info.charge_count;
-			mutex_unlock(&battmgr->lock);
+				mutex_unlock(&battmgr->lock);
+				ret_cap = 0;
+				ret_cnt = 0;
+				dev_warn_ratelimited(battmgr->dev,
+						     "YLP prop7 read failed (%d), keeping live capacity (miss %u/%u)\n",
+						     ret_oem, battmgr->ylp_prop7_streak,
+						     YLP_PROP7_MAX_MISS);
+			} else {
+				mutex_lock(&battmgr->lock);
+				WRITE_ONCE(battmgr->ylp_status_fresh, false);
+				battmgr->ylp_prop7_fallbacks++;
+				ret_cap = qcom_battmgr_request_property(battmgr,
+									BATTMGR_BAT_PROPERTY_GET,
+									BATT_CAPACITY, 0);
+				if (!ret_cap)
+					cap_percent = battmgr->status.percent;
+				ret_cnt = qcom_battmgr_request_property(battmgr,
+									BATTMGR_BAT_PROPERTY_GET,
+									BATT_CHG_COUNTER, 0);
+				if (!ret_cnt)
+					cap_counter = battmgr->info.charge_count;
+				mutex_unlock(&battmgr->lock);
+			}
 		}
 	}
 
@@ -2973,26 +3058,90 @@ reschedule:
 			 msecs_to_jiffies(YLP_POLL_MS));
 }
 
+static bool qcom_battmgr_ylp_test_active(struct qcom_battmgr *battmgr)
+{
+	unsigned long expires;
+
+	if (!READ_ONCE(battmgr->ylp_test_active))
+		return false;
+	expires = READ_ONCE(battmgr->ylp_test_expires);
+	if (time_before(jiffies, expires))
+		return true;
+
+	WRITE_ONCE(battmgr->ylp_test_active, false);
+	WRITE_ONCE(battmgr->ylp_test_temp_valid, false);
+	WRITE_ONCE(battmgr->ylp_test_temp_invalid, false);
+	WRITE_ONCE(battmgr->ylp_test_no_cooling, false);
+	WRITE_ONCE(battmgr->ylp_test_power_valid, false);
+	WRITE_ONCE(battmgr->ylp_test_tz_idx, -1);
+	dev_warn(battmgr->dev, "YLP guard selftest overrides expired\n");
+	return false;
+}
+
 static void qcom_battmgr_thermal_work(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
 						    struct qcom_battmgr,
 						    thermal_work);
-	int temp, voltage_uv = 0;
-	int ret, ret_v, ret_c;
-	int target, max, guard_max, ext_target;
+	int temp = 0, voltage_uv = 0;
+	int ret, ret_t, ret_v, ret_c;
+	int target = 0, max, guard_max, ext_target;
 	int current_ma = 0;
 	u32 power_mw = 0;
 	bool ext_dc_off = false;
+	bool temp_valid, power_valid = false;
+	bool test_active, test_temp_valid = false, test_temp_invalid = false;
+	bool test_no_cooling = false, test_power_valid = false;
+	int test_tz_idx = -1, test_tz_temp_mc = 0;
+	u32 test_power_mw = 0;
+	bool cooling_ok, apply_failed = false;
 
 	if (!battmgr->service_up || !battmgr->ylp_guard_enabled)
 		goto reschedule;
 
+	test_active = qcom_battmgr_ylp_test_active(battmgr);
+	if (test_active) {
+		test_temp_valid = READ_ONCE(battmgr->ylp_test_temp_valid);
+		test_temp_invalid = READ_ONCE(battmgr->ylp_test_temp_invalid);
+		test_no_cooling = READ_ONCE(battmgr->ylp_test_no_cooling);
+		test_power_valid = READ_ONCE(battmgr->ylp_test_power_valid);
+		test_power_mw = READ_ONCE(battmgr->ylp_test_power_mw);
+		test_tz_idx = READ_ONCE(battmgr->ylp_test_tz_idx);
+		test_tz_temp_mc = READ_ONCE(battmgr->ylp_test_tz_temp_mc);
+	}
+
+	/*
+	 * If cooling registration failed earlier (e.g. a transient firmware
+	 * property read error), retry with a bounded backoff so the software
+	 * guard can start applying FCC steps instead of staying degraded.
+	 */
+	if (!battmgr->cooling_dev && !battmgr->cooling_setup_done &&
+	    time_after_eq(jiffies, battmgr->ylp_cooling_retry)) {
+		battmgr->ylp_cooling_retry = jiffies + msecs_to_jiffies(30000);
+		ret = qcom_battmgr_setup_cooling(battmgr);
+		if (ret)
+			dev_warn_ratelimited(battmgr->dev,
+					     "YLP cooling setup retry failed: %d\n",
+					     ret);
+	}
+
 	mutex_lock(&battmgr->lock);
-	ret = qcom_battmgr_request_property(battmgr,
-					    BATTMGR_BAT_PROPERTY_GET,
-					    BATT_TEMP, 0);
-	temp = ret ? 0 : battmgr->status.temperature;
+	if (test_temp_valid) {
+		ret_t = 0;
+		temp = (int)READ_ONCE(battmgr->ylp_test_temp_dc);
+	} else if (test_temp_invalid) {
+		ret_t = -EIO;
+	} else {
+		ret_t = qcom_battmgr_request_property(battmgr,
+						      BATTMGR_BAT_PROPERTY_GET,
+						      BATT_TEMP, 0);
+		if (!ret_t) {
+			temp = (int)battmgr->status.temperature;
+			if (temp < YLP_BATT_TEMP_VALID_MIN ||
+			    temp > YLP_BATT_TEMP_VALID_MAX)
+				ret_t = -ERANGE;
+		}
+	}
 	ret_v = qcom_battmgr_request_property(battmgr,
 					      BATTMGR_BAT_PROPERTY_GET,
 					      BATT_VOLT_NOW, 0);
@@ -3004,18 +3153,34 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 	if (!ret_c)
 		current_ma = battmgr->status.current_now;
 	mutex_unlock(&battmgr->lock);
-	if (ret) {
-		qcom_battmgr_ylp_dc_guard_update(battmgr, 0, false, false);
+
+	temp_valid = ret_t == 0;
+	if (!temp_valid)
+		temp = 0;
+	if (ret_t) {
+		if (battmgr->ylp_temp_fail_streak < 255)
+			battmgr->ylp_temp_fail_streak++;
 		dev_warn_ratelimited(battmgr->dev,
-				     "YLP thermal guard temp read failed: %d\n",
-				     ret);
-		goto reschedule;
+				     "YLP thermal guard temp read failed: %d (streak=%u)\n",
+				     ret_t, battmgr->ylp_temp_fail_streak);
+	} else {
+		battmgr->ylp_temp_fail_streak = 0;
 	}
 
-	if (!ret_v && !ret_c && voltage_uv > 0 && current_ma > 0) {
-		power_mw = (u32)((u64)voltage_uv * current_ma / 1000000ULL);
-		WRITE_ONCE(battmgr->ylp_last_voltage_uv, voltage_uv);
-		WRITE_ONCE(battmgr->ylp_last_current_ma, current_ma);
+	if (test_power_valid) {
+		power_valid = true;
+		power_mw = test_power_mw;
+	} else if (!ret_v && !ret_c && voltage_uv > 0) {
+		power_valid = true;
+		power_mw = current_ma > 0 ?
+			(u32)((u64)voltage_uv * current_ma / 1000000ULL) : 0;
+	}
+	if (power_valid) {
+		battmgr->ylp_power_fail_streak = 0;
+		if (!ret_v && !ret_c && voltage_uv > 0) {
+			WRITE_ONCE(battmgr->ylp_last_voltage_uv, voltage_uv);
+			WRITE_ONCE(battmgr->ylp_last_current_ma, current_ma);
+		}
 		WRITE_ONCE(battmgr->ylp_last_power_mw, (int)power_mw);
 		if (ylp_max_charge_power_mw) {
 			u32 recover_mw = ylp_max_charge_power_mw > YLP_POWER_GUARD_HYST_MW ?
@@ -3024,62 +3189,113 @@ static void qcom_battmgr_thermal_work(struct work_struct *work)
 			if (!READ_ONCE(battmgr->ylp_power_guard_off) &&
 			    power_mw > ylp_max_charge_power_mw) {
 				WRITE_ONCE(battmgr->ylp_power_guard_off, true);
+				battmgr->ylp_power_guard_trips++;
 				dev_warn(battmgr->dev,
 					 "YLP power guard %u mW > %u mW: disable SC/HSC\n",
 					 power_mw, ylp_max_charge_power_mw);
 			} else if (READ_ONCE(battmgr->ylp_power_guard_off) &&
 				   power_mw <= recover_mw) {
 				WRITE_ONCE(battmgr->ylp_power_guard_off, false);
+				battmgr->ylp_power_guard_recovers++;
 				dev_info(battmgr->dev,
 					 "YLP power guard recovered: %u mW <= %u mW\n",
 					 power_mw, recover_mw);
 			}
 		}
-	} else if (ret_v || ret_c) {
+	} else {
+		if (battmgr->ylp_power_fail_streak < 255)
+			battmgr->ylp_power_fail_streak++;
+		if (battmgr->ylp_power_fail_streak >= YLP_POWER_FAIL_MAX_STREAK &&
+		    ylp_max_charge_power_mw &&
+		    !READ_ONCE(battmgr->ylp_power_guard_off)) {
+			WRITE_ONCE(battmgr->ylp_power_guard_off, true);
+			battmgr->ylp_power_guard_trips++;
+			dev_warn(battmgr->dev,
+				 "YLP power guard read failed %u polls: disable SC/HSC\n",
+				 battmgr->ylp_power_fail_streak);
+		}
 		dev_warn_ratelimited(battmgr->dev,
-				     "YLP power guard read failed: v=%d c=%d\n",
-				     ret_v, ret_c);
+				     "YLP power guard read failed: v=%d c=%d streak=%u\n",
+				     ret_v, ret_c, battmgr->ylp_power_fail_streak);
 	}
 
 	max = battmgr->num_thermal_levels;
 	guard_max = max > 0 ? max : 1;
 	ext_target = qcom_battmgr_ylp_ext_guard_update(battmgr, guard_max,
-						      &ext_dc_off);
+						      &ext_dc_off,
+						      test_active ? test_tz_idx : -1,
+						      test_tz_temp_mc);
+	cooling_ok = battmgr->cooling_dev && max > 0 && !test_no_cooling;
 
-	qcom_battmgr_ylp_dc_guard_update(battmgr, (int)temp, true,
-					 READ_ONCE(battmgr->ylp_power_guard_off) ||
-					 ext_dc_off);
-
-	target = qcom_battmgr_ylp_guard_target((int)temp,
-					       battmgr->thermal_guard_state,
-					       guard_max);
+	mutex_lock(&battmgr->thermal_lock);
+	if (temp_valid) {
+		target = qcom_battmgr_ylp_guard_target(temp,
+						       battmgr->thermal_guard_state,
+						       guard_max);
+	} else if (battmgr->ylp_temp_fail_streak >= 2) {
+		/* Sensor invalid for >=2 polls: fail safe to minimum FCC. */
+		target = guard_max;
+	} else {
+		/* Do not clear an existing throttle on the first read error. */
+		target = battmgr->thermal_guard_state;
+	}
 	target = max(target, ext_target);
-	if (target != battmgr->thermal_guard_state) {
-		if (!battmgr->cooling_dev || !max) {
-			battmgr->thermal_guard_state = target;
-			dev_warn_ratelimited(battmgr->dev,
-					     "YLP guard temp=%u.%uC ext_state=%d guard_state=%d/%d (cooling unavailable)\n",
-					     temp / 10, temp % 10, ext_target,
-					     target, guard_max);
-		} else {
-			int actual;
+	if (cooling_ok) {
+		int actual = max_t(int, target, battmgr->thermal_core_level);
 
-			mutex_lock(&battmgr->thermal_lock);
-			actual = max_t(int, target, battmgr->thermal_core_level);
-			if (actual == battmgr->curr_thermal_level)
-				ret = 0;
-			else
-				ret = qcom_battmgr_apply_thermal_level(battmgr, actual);
-			if (!ret) {
-				battmgr->thermal_guard_state = target;
+		if (actual == battmgr->curr_thermal_level)
+			ret = 0;
+		else
+			ret = qcom_battmgr_apply_thermal_level(battmgr, actual);
+		if (!ret) {
+			if (target != battmgr->thermal_guard_state) {
+				int t_abs = temp < 0 ? -temp : temp;
+
 				dev_info(battmgr->dev,
-					 "YLP battery guard temp=%u.%uC ext_state=%d guard_state=%d/%d state=%d/%d fcc=%u\n",
-					 temp / 10, temp % 10, ext_target,
-					 target, max, actual, max,
-					 battmgr->info.charge_ctrl_limit);
+					 "YLP battery guard temp=%s%d.%uC ext_state=%d guard_state=%d/%d state=%d/%d fcc=%u\n",
+					 temp < 0 ? "-" : "", t_abs / 10,
+					 t_abs % 10, ext_target, target, max,
+					 actual, max,
+					 READ_ONCE(battmgr->info.charge_ctrl_limit));
 			}
-			mutex_unlock(&battmgr->thermal_lock);
+			battmgr->thermal_guard_state = target;
+		} else {
+			battmgr->ylp_guard_apply_fail++;
+			apply_failed = true;
+			dev_warn_ratelimited(battmgr->dev,
+					     "YLP guard apply state=%d failed: %d\n",
+					     actual, ret);
 		}
+	} else {
+		if (target > 0) {
+			int t_abs = temp < 0 ? -temp : temp;
+
+			dev_warn_ratelimited(battmgr->dev,
+					     "YLP guard temp=%s%d.%uC temp_valid=%u ext_state=%d guard_state=%d/%d (cooling unavailable, dc_force_off=1)\n",
+					     temp < 0 ? "-" : "", t_abs / 10,
+					     t_abs % 10, temp_valid, ext_target,
+					     target, guard_max);
+		}
+	}
+	mutex_unlock(&battmgr->thermal_lock);
+
+	/*
+	 * If the FCC step could not be applied (no cooling device, thermal
+	 * cooling levels unavailable, or a firmware set failure), disable the
+	 * SC/HSC direct-charge path as the conservative fallback.
+	 */
+	if ((!cooling_ok || apply_failed) && target > 0) {
+		if (!cooling_ok)
+			battmgr->ylp_guard_dc_fallback++;
+		qcom_battmgr_ylp_dc_guard_update(battmgr,
+						 temp_valid ? temp : 0,
+						 temp_valid, true);
+	} else {
+		qcom_battmgr_ylp_dc_guard_update(battmgr,
+						 temp_valid ? temp : 0,
+						 temp_valid,
+						 READ_ONCE(battmgr->ylp_power_guard_off) ||
+						 ext_dc_off);
 	}
 
 reschedule:
@@ -3093,7 +3309,7 @@ reschedule:
 				 msecs_to_jiffies(YLP_GUARD_POLL_MS));
 }
 
-static int qcom_battmgr_setup_cooling(struct qcom_battmgr *battmgr)
+static int qcom_battmgr_setup_cooling_locked(struct qcom_battmgr *battmgr)
 {
 	struct device_node *parent, *np;
 	struct thermal_cooling_device *cdev;
@@ -3192,6 +3408,16 @@ static int qcom_battmgr_setup_cooling(struct qcom_battmgr *battmgr)
 
 out:
 	of_node_put(np);
+	return ret;
+}
+
+static int qcom_battmgr_setup_cooling(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	mutex_lock(&battmgr->cooling_setup_lock);
+	ret = qcom_battmgr_setup_cooling_locked(battmgr);
+	mutex_unlock(&battmgr->cooling_setup_lock);
 	return ret;
 }
 
@@ -3450,9 +3676,22 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 	struct power_supply *psy = dev_get_drvdata(dev);
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	u64 last_ns, now_ns, age_ms = 0;
+	unsigned long expires;
+	bool selftest, cooling_ok;
+	int guard_max;
+	u32 remaining_ms = 0;
 
 	if (!battmgr)
 		return -ENODEV;
+
+	expires = READ_ONCE(battmgr->ylp_test_expires);
+	selftest = READ_ONCE(battmgr->ylp_test_active) &&
+		   time_before(jiffies, expires);
+	if (selftest)
+		remaining_ms = jiffies_to_msecs(expires - jiffies);
+	cooling_ok = battmgr->cooling_dev && battmgr->num_thermal_levels > 0;
+	guard_max = battmgr->num_thermal_levels > 0 ?
+		    battmgr->num_thermal_levels : 1;
 
 	last_ns = atomic64_read(&battmgr->last_notify_ns);
 	now_ns = ktime_get_boottime_ns();
@@ -3468,7 +3707,10 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		"ps_changed_bat=%lld ps_changed_usb=%lld ps_changed_wls=%lld\n"
 		"power_mw=%d max_power_mw=%u power_guard_off=%u last_current_ma=%d last_voltage_uv=%u\n"
 		"ext_state=%d ext_dc_off=%u charger_temp=%d usb_port_temp=%d hot_pock_temp=%d wireless_temp=%d\n"
-		"ylp_cap_poll=%u cap_events=%u cap_percent=%u cap_charge_counter=%u oem_fresh=%u status_capacity=%u info_last_full=%u\n",
+		"ylp_cap_poll=%u cap_events=%u cap_percent=%u cap_charge_counter=%u oem_fresh=%u status_capacity=%u info_last_full=%u\n"
+		"guard_state=%d guard_max=%d core_state=%d cooling_ok=%u cooling_levels=%d apply_fail=%u temp_fail_streak=%u power_trips=%u power_recovers=%u power_fail_streak=%u\n"
+		"tz_state=%d,%d,%d,%d selftest=%u selftest_ms=%u\n"
+		"prop7_ok=%u prop7_fail=%u prop7_streak=%u prop7_fallbacks=%u dc_fallback=%u\n",
 		atomic64_read(&battmgr->req_total),
 		atomic64_read(&battmgr->req_send_err),
 		atomic64_read(&battmgr->req_timeout),
@@ -3515,16 +3757,195 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		READ_ONCE(battmgr->ylp_cap_events),
 		READ_ONCE(battmgr->ylp_cap_last_percent),
 		READ_ONCE(battmgr->ylp_cap_last_counter),
-		battmgr->ylp_status_fresh,
+		READ_ONCE(battmgr->ylp_status_fresh),
 		READ_ONCE(battmgr->status.capacity),
-		READ_ONCE(battmgr->info.last_full_capacity));
+		READ_ONCE(battmgr->info.last_full_capacity),
+		battmgr->thermal_guard_state,
+		guard_max,
+		battmgr->thermal_core_level,
+		cooling_ok,
+		battmgr->num_thermal_levels,
+		battmgr->ylp_guard_apply_fail,
+		battmgr->ylp_temp_fail_streak,
+		battmgr->ylp_power_guard_trips,
+		battmgr->ylp_power_guard_recovers,
+		battmgr->ylp_power_fail_streak,
+		battmgr->ylp_tz_state[YLP_TZ_CHARGER],
+		battmgr->ylp_tz_state[YLP_TZ_USB_PORT],
+		battmgr->ylp_tz_state[YLP_TZ_HOT_POCK],
+		battmgr->ylp_tz_state[YLP_TZ_WIRELESS],
+		selftest,
+		remaining_ms,
+		battmgr->ylp_prop7_ok,
+		battmgr->ylp_prop7_fail,
+		battmgr->ylp_prop7_streak,
+		battmgr->ylp_prop7_fallbacks,
+		battmgr->ylp_guard_dc_fallback);
 }
 static DEVICE_ATTR_RO(ylp_batt_diag);
+
+static ssize_t ylp_guard_selftest_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+	unsigned long expires;
+	u32 remaining_ms = 0;
+	bool active;
+
+	if (!battmgr || !battmgr->ylp_guard_enabled)
+		return -ENODEV;
+	expires = READ_ONCE(battmgr->ylp_test_expires);
+	active = READ_ONCE(battmgr->ylp_test_active) &&
+		 time_before(jiffies, expires);
+	if (active)
+		remaining_ms = jiffies_to_msecs(expires - jiffies);
+
+	return sysfs_emit(buf,
+			  "active=%u remaining_ms=%u temp_valid=%u temp_invalid=%u temp_dc=%d no_cooling=%u power_valid=%u power_mw=%u ext_idx=%d ext_temp_mc=%d\n",
+			  active, remaining_ms,
+			  READ_ONCE(battmgr->ylp_test_temp_valid),
+			  READ_ONCE(battmgr->ylp_test_temp_invalid),
+			  READ_ONCE(battmgr->ylp_test_temp_dc),
+			  READ_ONCE(battmgr->ylp_test_no_cooling),
+			  READ_ONCE(battmgr->ylp_test_power_valid),
+			  READ_ONCE(battmgr->ylp_test_power_mw),
+			  READ_ONCE(battmgr->ylp_test_tz_idx),
+			  READ_ONCE(battmgr->ylp_test_tz_temp_mc));
+}
+
+static ssize_t ylp_guard_selftest_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+	char line[64], *rest, *cmd, *tok;
+	s32 sval;
+	u32 uval;
+	int idx;
+	bool active;
+	unsigned long expires;
+
+	if (!battmgr || !battmgr->ylp_guard_enabled)
+		return -ENODEV;
+	/* Drop any expired overrides before applying a new command. */
+	(void)qcom_battmgr_ylp_test_active(battmgr);
+	if (!count || count >= sizeof(line))
+		return -EINVAL;
+	memcpy(line, buf, count);
+	line[count] = '\0';
+	rest = strim(line);
+	cmd = strsep(&rest, " \t");
+	if (!cmd || !*cmd)
+		return -EINVAL;
+
+	if (!strcmp(cmd, "clear")) {
+		WRITE_ONCE(battmgr->ylp_test_active, false);
+		WRITE_ONCE(battmgr->ylp_test_temp_valid, false);
+		WRITE_ONCE(battmgr->ylp_test_temp_invalid, false);
+		WRITE_ONCE(battmgr->ylp_test_no_cooling, false);
+		WRITE_ONCE(battmgr->ylp_test_power_valid, false);
+		WRITE_ONCE(battmgr->ylp_test_tz_idx, -1);
+		dev_info(battmgr->dev, "YLP guard selftest cleared\n");
+		goto kick;
+	}
+	if (!strcmp(cmd, "kick")) {
+		/* No state change; just run the guard work immediately. */
+	} else if (!strcmp(cmd, "temp")) {
+		if (!rest)
+			return -EINVAL;
+		rest = strim(rest);
+		if (!strcmp(rest, "off")) {
+			WRITE_ONCE(battmgr->ylp_test_temp_valid, false);
+			WRITE_ONCE(battmgr->ylp_test_temp_invalid, false);
+		} else if (!strcmp(rest, "invalid")) {
+			WRITE_ONCE(battmgr->ylp_test_temp_invalid, true);
+			WRITE_ONCE(battmgr->ylp_test_temp_valid, false);
+		} else {
+			if (kstrtos32(rest, 10, &sval) ||
+			    sval < YLP_BATT_TEMP_VALID_MIN ||
+			    sval > YLP_BATT_TEMP_VALID_MAX)
+				return -EINVAL;
+			WRITE_ONCE(battmgr->ylp_test_temp_dc, sval);
+			WRITE_ONCE(battmgr->ylp_test_temp_valid, true);
+			WRITE_ONCE(battmgr->ylp_test_temp_invalid, false);
+		}
+	} else if (!strcmp(cmd, "no_cooling")) {
+		bool en;
+
+		if (!rest || kstrtobool(strim(rest), &en))
+			return -EINVAL;
+		WRITE_ONCE(battmgr->ylp_test_no_cooling, en);
+	} else if (!strcmp(cmd, "power")) {
+		if (!rest)
+			return -EINVAL;
+		rest = strim(rest);
+		if (!strcmp(rest, "off")) {
+			WRITE_ONCE(battmgr->ylp_test_power_valid, false);
+		} else {
+			if (kstrtou32(rest, 10, &uval) || uval > 200000)
+				return -EINVAL;
+			WRITE_ONCE(battmgr->ylp_test_power_mw, uval);
+			WRITE_ONCE(battmgr->ylp_test_power_valid, true);
+		}
+	} else if (!strcmp(cmd, "ext")) {
+		if (!rest)
+			return -EINVAL;
+		rest = strim(rest);
+		if (!strcmp(rest, "off")) {
+			WRITE_ONCE(battmgr->ylp_test_tz_idx, -1);
+		} else {
+			tok = strsep(&rest, " \t");
+			if (!tok || kstrtoint(tok, 10, &idx) ||
+			    idx < 0 || idx >= YLP_TZ_COUNT || !rest)
+				return -EINVAL;
+			rest = strim(rest);
+			if (kstrtos32(rest, 10, &sval) ||
+			    sval < YLP_TZ_TEMP_VALID_MIN ||
+			    sval > YLP_TZ_TEMP_VALID_MAX)
+				return -EINVAL;
+			WRITE_ONCE(battmgr->ylp_test_tz_idx, (s8)idx);
+			WRITE_ONCE(battmgr->ylp_test_tz_temp_mc, sval);
+		}
+	} else {
+		return -EINVAL;
+	}
+
+	active = READ_ONCE(battmgr->ylp_test_temp_valid) ||
+		 READ_ONCE(battmgr->ylp_test_temp_invalid) ||
+		 READ_ONCE(battmgr->ylp_test_no_cooling) ||
+		 READ_ONCE(battmgr->ylp_test_power_valid) ||
+		 READ_ONCE(battmgr->ylp_test_tz_idx) >= 0;
+	WRITE_ONCE(battmgr->ylp_test_active, active);
+	if (active > 0) {
+		expires = jiffies + msecs_to_jiffies(YLP_SELFTEST_TIMEOUT_MS);
+		WRITE_ONCE(battmgr->ylp_test_expires, expires);
+	}
+	dev_info(battmgr->dev,
+		 "YLP guard selftest command=%s active=%u temp_valid=%u temp_invalid=%u temp_dc=%d no_cooling=%u power_valid=%u power_mw=%u ext_idx=%d ext_temp_mc=%d\n",
+		 cmd, active,
+		 READ_ONCE(battmgr->ylp_test_temp_valid),
+		 READ_ONCE(battmgr->ylp_test_temp_invalid),
+		 READ_ONCE(battmgr->ylp_test_temp_dc),
+		 READ_ONCE(battmgr->ylp_test_no_cooling),
+		 READ_ONCE(battmgr->ylp_test_power_valid),
+		 READ_ONCE(battmgr->ylp_test_power_mw),
+		 READ_ONCE(battmgr->ylp_test_tz_idx),
+		 READ_ONCE(battmgr->ylp_test_tz_temp_mc));
+kick:
+	if (battmgr->thermal_work_inited && battmgr->service_up)
+		mod_delayed_work(system_unbound_wq, &battmgr->thermal_work,
+				 msecs_to_jiffies(50));
+	return count;
+}
+static DEVICE_ATTR_ADMIN_RW(ylp_guard_selftest);
 
 static struct attribute *qcom_battmgr_bat_extra_attrs[] = {
 	&dev_attr_charge_done_status.attr,
 	&dev_attr_capacity_level.attr,
 	&dev_attr_ylp_batt_diag.attr,
+	&dev_attr_ylp_guard_selftest.attr,
 	NULL,
 };
 static const struct attribute_group qcom_battmgr_bat_extra_group = {
@@ -5025,7 +5446,7 @@ static void qcom_battmgr_oem_dc_prearm_step(struct qcom_battmgr *battmgr,
 					    u32 session)
 {
 	unsigned long flags;
-	u8 old_state, old_attempts, new_state, new_attempts;
+	u8 old_state, old_attempts, old_failures, new_state, new_failures;
 	u32 prop, value;
 	bool fcp_step;
 	int ret;
@@ -5033,8 +5454,10 @@ static void qcom_battmgr_oem_dc_prearm_step(struct qcom_battmgr *battmgr,
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
 	old_state = battmgr->oem_dc_prearm_state;
 	old_attempts = battmgr->oem_dc_prearm_attempts;
+	old_failures = battmgr->oem_dc_prearm_failures;
 	if (old_state >= YLP_DC_PREARM_EXHAUSTED ||
-	    old_attempts >= YLP_DC_PREARM_MAX_ATTEMPTS) {
+	    old_attempts >= YLP_DC_PREARM_MAX_ATTEMPTS ||
+	    old_failures >= YLP_DC_PREARM_MAX_ATTEMPTS) {
 		if (old_state != YLP_DC_PREARM_EXHAUSTED) {
 			battmgr->oem_dc_prearm_state = YLP_DC_PREARM_EXHAUSTED;
 			spin_unlock_irqrestore(&battmgr->oem_lock, flags);
@@ -5052,13 +5475,19 @@ static void qcom_battmgr_oem_dc_prearm_step(struct qcom_battmgr *battmgr,
 	value = fcp_step ? 1 : YLP_OEM_CHG_TYPE_DCP;
 	ret = qcom_battmgr_oem_set_u32(battmgr, session, prop, value, NULL);
 
+	new_state = old_state;
+	new_failures = old_failures;
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
 	if (battmgr->oem_up) {
-		new_attempts = old_attempts + 1;
-		battmgr->oem_dc_prearm_attempts = new_attempts;
 		battmgr->oem_dc_prearm_rc = ret;
-		new_state = old_state;
 		if (!ret) {
+			/*
+			 * Count only successful state-machine writes so a
+			 * transient OEM_SET failure cannot exhaust the bounded
+			 * pre-arm sequence before the actual type switch.
+			 */
+			battmgr->oem_dc_prearm_attempts = old_attempts + 1;
+			battmgr->oem_dc_prearm_failures = 0;
 			if (fcp_step) {
 				new_state = YLP_DC_PREARM_FCP_ENABLED;
 			} else {
@@ -5066,6 +5495,11 @@ static void qcom_battmgr_oem_dc_prearm_step(struct qcom_battmgr *battmgr,
 				if (old_state != YLP_DC_PREARM_TYPE_SET)
 					battmgr->oem_dc_prearm_count++;
 			}
+		} else {
+			new_failures = old_failures + 1;
+			battmgr->oem_dc_prearm_failures = new_failures;
+			if (new_failures >= YLP_DC_PREARM_MAX_ATTEMPTS)
+				new_state = YLP_DC_PREARM_EXHAUSTED;
 		}
 		battmgr->oem_dc_prearm_state = new_state;
 	}
@@ -5073,8 +5507,12 @@ static void qcom_battmgr_oem_dc_prearm_step(struct qcom_battmgr *battmgr,
 
 	if (ret) {
 		dev_warn_ratelimited(battmgr->dev,
-				     "YLP OCP pre-arm prop=%#x value=%u failed: %d (try=%u)\n",
-				     prop, value, ret, old_attempts + 1);
+				     "YLP OCP pre-arm prop=%#x value=%u failed: %d (failures=%u)\n",
+				     prop, value, ret, new_failures);
+		if (new_state == YLP_DC_PREARM_EXHAUSTED)
+			dev_info(battmgr->dev,
+				 "YLP OCP pre-arm failed %u times, stopping retries\n",
+				 new_failures);
 		return;
 	}
 	if (fcp_step)
@@ -5096,6 +5534,7 @@ static void qcom_battmgr_oem_dc_prearm_reset(struct qcom_battmgr *battmgr,
 	old_state = battmgr->oem_dc_prearm_state;
 	battmgr->oem_dc_prearm_state = YLP_DC_PREARM_IDLE;
 	battmgr->oem_dc_prearm_attempts = 0;
+	battmgr->oem_dc_prearm_failures = 0;
 	battmgr->oem_dc_prearm_rc = 0;
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 
@@ -5112,7 +5551,7 @@ static void qcom_battmgr_oem_dc_prearm_reset(struct qcom_battmgr *battmgr,
 				     "YLP OCP pre-arm cleanup failed: %d\n", ret);
 	else
 		dev_info(battmgr->dev,
-			 "YLP OCP pre-arm overrides cleared on USB detach\n");
+			 "YLP OCP pre-arm overrides cleared\n");
 }
 
 static void qcom_battmgr_oem_dc_work(struct work_struct *work)
@@ -5176,18 +5615,27 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	}
 	if (sent)
 		goto reschedule;
+	if (!prearm_enabled)
+		qcom_battmgr_oem_dc_prearm_reset(battmgr, session);
 
 	ret_real = qcom_battmgr_oem_get_prop(battmgr, session,
 					     YLP_OEM_PROP_REAL_CHG_TYPE,
 					     sizeof(reply), reply, &reply_size);
-	if (!ret_real && reply_size == sizeof(reply))
-		memcpy(&real_type, reply, sizeof(real_type));
-	else
+	if (!ret_real && reply_size == sizeof(reply)) {
+		real_type = get_unaligned_le32(reply);
+	} else {
+		if (!ret_real)
+			ret_real = -EMSGSIZE;
 		real_type = 0;
+	}
 
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
-	if (battmgr->oem_up)
+	if (battmgr->oem_up) {
 		battmgr->oem_dc_auto_real_type = real_type;
+		battmgr->oem_dc_real_rc = ret_real;
+		if (ret_real)
+			battmgr->oem_dc_real_fail++;
+	}
 	spin_unlock_irqrestore(&battmgr->oem_lock, flags);
 
 	dc_capable = adap_type == POWER_SUPPLY_USB_TYPE_DCP ||
@@ -5202,6 +5650,23 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 
 	if (qcom_battmgr_ylp_dc_guard_blocked(battmgr))
 		goto reschedule;
+
+	/*
+	 * Confirm the battery temperature right before enabling SC/HSC so a
+	 * charger attach cannot use a guard state that is up to one 5 s poll
+	 * stale.
+	 */
+	if (battmgr->ylp_guard_enabled && battmgr->oem_dc_guard_enabled) {
+		int batt_temp = 0;
+		int temp_rc = qcom_battmgr_ylp_read_batt_temp(battmgr, &batt_temp);
+
+		if (temp_rc || !qcom_battmgr_ylp_dc_temp_allowed(batt_temp)) {
+			dev_warn_ratelimited(battmgr->dev,
+					     "YLP DC auto blocked by fresh battery temp=%d rc=%d\n",
+					     temp_rc ? -1 : batt_temp, temp_rc);
+			goto reschedule;
+		}
+	}
 
 	rc12 = qcom_battmgr_oem_update_config(battmgr, session, 12,
 					      ylp_dc_sc_sysfs_state,
@@ -5308,10 +5773,14 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		battmgr->oem_dc_sync_rc = 0;
 		battmgr->oem_dc_configs_sent = 0;
 		battmgr->oem_dc_auto_sent = false;
+		battmgr->oem_dc_auto_real_type = 0;
 		battmgr->oem_dc_prearm_state = YLP_DC_PREARM_IDLE;
 		battmgr->oem_dc_prearm_attempts = 0;
+		battmgr->oem_dc_prearm_failures = 0;
 		battmgr->oem_dc_prearm_rc = 0;
 		battmgr->oem_dc_prearm_count = 0;
+		battmgr->oem_dc_real_rc = 0;
+		battmgr->oem_dc_real_fail = 0;
 		battmgr->oem_dts_sync_rc = 0;
 		battmgr->oem_dts_configs_sent = 0;
 		battmgr->oem_batt_sent = false;
@@ -5333,10 +5802,17 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		battmgr->wls_aux_tx_status = 0;
 		battmgr->wls_prx = 0;
 		battmgr->wls_rx_type = 0;
-		WRITE_ONCE(battmgr->ylp_power_guard_off, false);
+		/*
+		 * Keep ylp_power_guard_off across a service transition until a
+		 * fresh valid power sample recovers it; clearing it here could
+		 * briefly re-enable direct charge while the pack is still hot or
+		 * over-power.  The thermal work poll clears it on recovery.
+		 */
 		WRITE_ONCE(battmgr->ylp_last_power_mw, 0);
 		WRITE_ONCE(battmgr->ylp_last_current_ma, 0);
 		WRITE_ONCE(battmgr->ylp_last_voltage_uv, 0);
+		WRITE_ONCE(battmgr->ylp_prop7_streak, 0);
+		WRITE_ONCE(battmgr->ylp_power_fail_streak, 0);
 		battmgr->oem_pending = false;
 	}
 	if (up && battmgr->oem_enabled && !battmgr->oem_attempted)
@@ -5375,8 +5851,9 @@ static ssize_t soccp_events_show(struct device *dev,
 	u32 retry_count, real_type;
 	u32 last_16_size, last_42_size, dump_len;
 	u32 config_id, config_size, dc_sent;
-	u32 prearm_count, prearm_attempts, prearm_state;
-	int prearm_rc;
+	u32 prearm_count, prearm_attempts, prearm_state, prearm_failures;
+	u32 real_fail;
+	int prearm_rc, real_rc;
 	u32 thermal_sent, notify_raw, notify_bad;
 	u32 notify_last_type, notify_last_len;
 	u32 batt_sent, batt_retries;
@@ -5418,8 +5895,11 @@ static ssize_t soccp_events_show(struct device *dev,
 	real_type = battmgr->oem_dc_auto_real_type;
 	prearm_state = battmgr->oem_dc_prearm_state;
 	prearm_attempts = battmgr->oem_dc_prearm_attempts;
+	prearm_failures = battmgr->oem_dc_prearm_failures;
 	prearm_rc = battmgr->oem_dc_prearm_rc;
 	prearm_count = battmgr->oem_dc_prearm_count;
+	real_rc = battmgr->oem_dc_real_rc;
+	real_fail = battmgr->oem_dc_real_fail;
 	dc_sync_rc = battmgr->oem_dc_sync_rc;
 	dc_sent = battmgr->oem_dc_configs_sent;
 	dts_sync_rc = battmgr->oem_dts_sync_rc;
@@ -5460,6 +5940,9 @@ static ssize_t soccp_events_show(struct device *dev,
 			   "dc_prearm=%u dc_prearm_state=%u dc_prearm_attempts=%u dc_prearm_rc=%d dc_prearm_count=%u\n",
 			   READ_ONCE(ylp_soccp_dc_prearm), prearm_state,
 			   prearm_attempts, prearm_rc, prearm_count);
+	n += sysfs_emit_at(buf, n,
+			   "dc_real_rc=%d dc_real_fail=%u dc_prearm_failures=%u\n",
+			   real_rc, real_fail, prearm_failures);
 	n += sysfs_emit_at(buf, n,
 			   "dts_sync_rc=%d dts_configs_sent=%u staged=%u id=%u size=%u\n",
 			   dts_sync_rc, dts_sent, config_staged, config_id,
@@ -5633,9 +6116,11 @@ static ssize_t soccp_set_store(struct device *dev,
 		return -EOPNOTSUPP;
 	}
 
+	mutex_lock(&battmgr->oem_policy_lock);
 	ret = qcom_battmgr_oem_set_u32(battmgr,
 				       pmic_glink_session(battmgr->oem_client),
 				       property, value, NULL);
+	mutex_unlock(&battmgr->oem_policy_lock);
 
 	spin_lock_irqsave(&battmgr->oem_lock, flags);
 	battmgr->oem_set_last_property = property;
@@ -5756,12 +6241,14 @@ static ssize_t soccp_config_apply_store(struct device *dev,
 	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
 	const u8 *data;
 	u32 id, size;
+	bool gate_dc;
 	int ret;
 
 	if (!battmgr || !battmgr->oem_client)
 		return -ENODEV;
 	if (kstrtou32(buf, 0, &id))
 		return -EINVAL;
+	gate_dc = id == 12 || id == 13;
 
 	mutex_lock(&battmgr->oem_config_lock);
 	if (battmgr->oem_config_staged && battmgr->oem_config_id == id) {
@@ -5781,9 +6268,26 @@ static ssize_t soccp_config_apply_store(struct device *dev,
 		return -ENOENT;
 	}
 
+	mutex_lock(&battmgr->oem_policy_lock);
+	if (gate_dc && battmgr->ylp_guard_enabled &&
+	    battmgr->oem_dc_guard_enabled) {
+		int batt_temp = 0;
+		int temp_rc = qcom_battmgr_ylp_read_batt_temp(battmgr, &batt_temp);
+
+		if (qcom_battmgr_ylp_dc_guard_blocked(battmgr) || temp_rc ||
+		    !qcom_battmgr_ylp_dc_temp_allowed(batt_temp)) {
+			mutex_unlock(&battmgr->oem_policy_lock);
+			mutex_unlock(&battmgr->oem_config_lock);
+			dev_warn_ratelimited(battmgr->dev,
+					     "YLP manual DC config %u blocked by guard (temp=%d rc=%d)\n",
+					     id, temp_rc ? -1 : batt_temp, temp_rc);
+			return -EBUSY;
+		}
+	}
 	ret = qcom_battmgr_oem_update_config(battmgr,
 					     pmic_glink_session(battmgr->oem_client),
 					     id, data, size, NULL);
+	mutex_unlock(&battmgr->oem_policy_lock);
 	mutex_unlock(&battmgr->oem_config_lock);
 	if (ret)
 		return ret;
@@ -5957,6 +6461,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	battmgr->restrict_fcc_ua = 1000000;
 	for (i = 0; i < YLP_TZ_COUNT; i++)
 		battmgr->ylp_tz_temp[i] = -1;
+	battmgr->ylp_test_tz_idx = -1;
 
 	psy_cfg.drv_data = battmgr;
 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
@@ -5967,6 +6472,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	psy_cfg_supply.num_supplicants = 1;
 
 	mutex_init(&battmgr->thermal_lock);
+	mutex_init(&battmgr->cooling_setup_lock);
 	mutex_init(&battmgr->lock);
 	init_completion(&battmgr->ack);
 	mutex_init(&battmgr->oem_policy_lock);
