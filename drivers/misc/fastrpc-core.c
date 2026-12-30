@@ -2,7 +2,6 @@
 // Copyright (c) 2011-2018, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
 
-#include <linux/compat.h>
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
@@ -30,6 +29,9 @@
 #include <linux/bitops.h>
 #include <linux/compiler.h>
 #include <linux/iopoll.h>
+
+#include "fastrpc-internal.h"
+#include "fastrpc-ylp.h"
 
 #define ADSP_DOMAIN_ID (0)
 #define MDSP_DOMAIN_ID (1)
@@ -250,23 +252,6 @@ struct fastrpc_dma_buf_attachment {
 	struct list_head node;
 };
 
-struct fastrpc_map {
-	struct list_head node;
-	struct fastrpc_user *fl;
-	int fd;
-	struct dma_buf *buf;
-	struct sg_table *table;
-	struct dma_buf_attachment *attach;
-	dma_addr_t dma_addr;
-	u64 size;
-	void *va;
-	u64 len;
-	u64 raddr;
-	u32 attr;
-	u32 flags;
-	struct kref refcount;
-};
-
 struct fastrpc_invoke_ctx {
 	int nscalars;
 	int nbufs;
@@ -429,7 +414,7 @@ static void fastrpc_free_map(struct kref *ref)
 	kfree(map);
 }
 
-static void fastrpc_map_put(struct fastrpc_map *map)
+void fastrpc_map_put(struct fastrpc_map *map)
 {
 	if (map)
 		kref_put(&map->refcount, fastrpc_free_map);
@@ -624,6 +609,11 @@ static void fastrpc_user_get(struct fastrpc_user *fl)
 static void fastrpc_user_put(struct fastrpc_user *fl)
 {
 	kref_put(&fl->refcount, fastrpc_user_free);
+}
+
+struct device *fastrpc_user_dev(struct fastrpc_user *fl)
+{
+	return fl->sctx->dev;
 }
 
 static void fastrpc_context_free(struct kref *ref)
@@ -1066,8 +1056,8 @@ get_err:
 	return err;
 }
 
-static int fastrpc_map_create(struct fastrpc_user *fl, int fd, u64 len, u32 attr,
-			      struct fastrpc_map **ppmap, bool take_ref, int mflags)
+int fastrpc_map_create(struct fastrpc_user *fl, int fd, u64 len, u32 attr,
+		       struct fastrpc_map **ppmap, bool take_ref, int mflags)
 {
 	if (!fastrpc_map_lookup(fl, fd, ppmap, take_ref))
 		return 0;
@@ -1999,7 +1989,7 @@ static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
 				       sc, &args[0]);
 }
 
-static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
+int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
 {
 	struct fastrpc_invoke_args *args = NULL;
 	struct fastrpc_invoke inv;
@@ -2151,7 +2141,7 @@ static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
 	return 0;
 }
 
-static int fastrpc_req_munmap_dsp(struct fastrpc_user *fl, u64 raddr, u64 size)
+int fastrpc_req_munmap_dsp(struct fastrpc_user *fl, u64 raddr, u64 size)
 {
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
 	struct fastrpc_munmap_req_msg req_msg;
@@ -2249,9 +2239,8 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 	return err;
 }
 
-static int fastrpc_req_map_dsp(struct fastrpc_user *fl, u64 phys,
-			       u64 size, u32 flag, u64 vaddrin,
-			       u64 *raddr)
+int fastrpc_req_map_dsp(struct fastrpc_user *fl, u64 phys, u64 size,
+			u32 flag, u64 vaddrin, u64 *raddr)
 {
 	struct fastrpc_invoke_args args[3] = { [0 ... 2] = { 0 } };
 	struct fastrpc_mmap_req_msg req_msg;
@@ -2344,51 +2333,6 @@ err_assign:
 	return err;
 }
 
-static int fastrpc_req_map_create(struct fastrpc_user *fl,
-				  struct fastrpc_req_mmap req,
-				  char __user *argp)
-{
-	struct fastrpc_map *map = NULL;
-	struct device *dev = fl->sctx->dev;
-	u64 raddr = 0;
-	int err;
-
-	if (req.fd < 0 || !req.size) {
-		dev_err(dev, "invalid map request: fd=%d size=0x%llx\n",
-			req.fd, req.size);
-		return -EINVAL;
-	}
-
-	err = fastrpc_map_create(fl, req.fd, req.size, 0, &map, true, 0);
-	if (err) {
-		dev_err(dev, "failed to map buffer, fd = %d\n", req.fd);
-		return err;
-	}
-
-	err = fastrpc_req_map_dsp(fl, map->dma_addr, map->len, req.flags,
-				  req.vaddrin, &raddr);
-	if (err)
-		goto err_invoke;
-
-	map->raddr = raddr;
-	req.vaddrout = raddr;
-	dev_dbg(dev, "mmap OK: fd=%d raddr=0x%09llx [len 0x%08llx]\n",
-		req.fd, raddr, map->len);
-
-	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
-		err = -EFAULT;
-		fastrpc_req_munmap_dsp(fl, map->raddr, map->len);
-		goto err_invoke;
-	}
-
-	return 0;
-
-err_invoke:
-	fastrpc_map_put(map);
-
-	return err;
-}
-
 static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 {
 	struct fastrpc_req_mmap req;
@@ -2409,12 +2353,7 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	if (req.flags == ADSP_MMAP_ADD_PAGES && !req.vaddrin)
 		return fastrpc_req_buf_alloc(fl, req, argp);
 
-	if (req.vaddrin && req.fd < 0) {
-		dev_err(fl->sctx->dev, "adding user allocated pages is not supported\n");
-		return -EINVAL;
-	}
-
-	return fastrpc_req_map_create(fl, req, argp);
+	return fastrpc_ylp_req_mmap(fl, &req, argp);
 }
 
 static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_mem_unmap *req)
@@ -2553,58 +2492,6 @@ err_invoke:
 	return err;
 }
 
-/*
- * Vendor fastrpc libraries use a 56-byte control wrapper for extended
- * invocations: req=2 carries a 72-byte invoke record whose first 16 bytes are
- * the standard fastrpc_invoke (handle, sc, args).  Upstream only exposes the
- * 32-byte SET_OPTION ABI for ioctl 12 (0xc020520c), so without this compat
- * entry the vendor domain invoke path returns -ENOTTY and cdsprpcd restarts in
- * a tight loop.  Translate the basic invoke record and ignore the extended
- * priority/metadata tail.
- */
-#define FASTRPC_IOCTL_VENDOR_INVOKE2	0xc038520c
-
-struct fastrpc_ioctl_vendor_invoke2 {
-	__u32 req;
-	__u32 reserved;
-	__u64 data;
-	__u32 len;
-	__u32 reserved2[9];
-};
-
-static int fastrpc_vendor_invoke2(struct fastrpc_user *fl, char __user *argp)
-{
-	struct fastrpc_ioctl_vendor_invoke2 ctrl;
-	char __user *data;
-	int i;
-
-	if (copy_from_user(&ctrl, argp, sizeof(ctrl)))
-		return -EFAULT;
-
-	if (ctrl.req != 2)
-		return -ENOTTY;
-	if (ctrl.reserved)
-		return -EINVAL;
-	for (i = 0; i < ARRAY_SIZE(ctrl.reserved2); i++) {
-		if (ctrl.reserved2[i])
-			return -EINVAL;
-	}
-
-	if (ctrl.len < sizeof(struct fastrpc_invoke) ||
-	    ctrl.len > PAGE_SIZE || !ctrl.data)
-		return -EINVAL;
-
-	if (in_compat_syscall()) {
-		if (upper_32_bits(ctrl.data))
-			return -EINVAL;
-		data = compat_ptr((compat_uptr_t)ctrl.data);
-	} else {
-		data = u64_to_user_ptr(ctrl.data);
-	}
-
-	return fastrpc_invoke(fl, data);
-}
-
 static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -2617,7 +2504,7 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 		err = fastrpc_invoke(fl, argp);
 		break;
 	case FASTRPC_IOCTL_VENDOR_INVOKE2:
-		err = fastrpc_vendor_invoke2(fl, argp);
+		err = fastrpc_ylp_vendor_invoke2(fl, argp);
 		break;
 	case FASTRPC_IOCTL_INIT_ATTACH:
 		err = fastrpc_init_attach(fl, ROOT_PD);
