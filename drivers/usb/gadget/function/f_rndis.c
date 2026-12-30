@@ -542,7 +542,10 @@ static int rndis_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
 			if (config_ep_by_speed(cdev->gadget, f, rndis->notify))
 				goto fail;
 		}
-		usb_ep_enable(rndis->notify);
+		if (usb_ep_enable(rndis->notify)) {
+			VDBG(cdev, "enable rndis notify failed\n");
+			goto fail;
+		}
 
 	} else if (intf == rndis->data_id) {
 		struct net_device	*net;
@@ -583,8 +586,11 @@ static int rndis_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
 
 		DBG(cdev, "RNDIS RX/TX early activation ... \n");
 		net = gether_connect(&rndis->port);
-		if (IS_ERR(net))
+		if (IS_ERR(net)) {
+			rndis->port.in_ep->desc = NULL;
+			rndis->port.out_ep->desc = NULL;
 			return PTR_ERR(net);
+		}
 
 		rndis_set_param_dev(rndis->params, net,
 				&rndis->port.cdc_filter);
@@ -601,15 +607,22 @@ static void rndis_disable(struct usb_function *f)
 	struct f_rndis		*rndis = func_to_rndis(f);
 	struct usb_composite_dev *cdev = f->config->cdev;
 
-	if (!rndis->notify->enabled)
+	if (!rndis->notify->enabled &&
+	    !rndis->port.in_ep->enabled && !rndis->port.out_ep->enabled)
 		return;
 
 	DBG(cdev, "rndis deactivated\n");
 
 	rndis_uninit(rndis->params);
-	gether_disconnect(&rndis->port);
+	if (rndis->port.in_ep->enabled || rndis->port.out_ep->enabled) {
+		gether_disconnect(&rndis->port);
+	} else {
+		rndis->port.in_ep->desc = NULL;
+		rndis->port.out_ep->desc = NULL;
+	}
 
-	usb_ep_disable(rndis->notify);
+	if (rndis->notify->enabled)
+		usb_ep_disable(rndis->notify);
 	rndis->notify->desc = NULL;
 }
 
