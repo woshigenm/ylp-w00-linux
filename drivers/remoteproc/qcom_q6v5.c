@@ -11,6 +11,7 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/string.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
@@ -123,11 +124,43 @@ int qcom_q6v5_unprepare(struct qcom_q6v5 *q6v5)
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_unprepare);
 
+static void q6v5_log_crash_reason(struct qcom_q6v5 *q6v5, const char *kind)
+{
+	size_t len = 0;
+	size_t slen;
+	char *msg;
+
+	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
+	if (IS_ERR(msg)) {
+		dev_err(q6v5->dev, "%s without message (smem error %ld)\n",
+			kind, PTR_ERR(msg));
+		return;
+	}
+
+	if (!len) {
+		dev_err(q6v5->dev, "%s without message (empty smem item)\n", kind);
+		return;
+	}
+
+	slen = strnlen(msg, len);
+	if (slen)
+		dev_err(q6v5->dev, "%s received: %.*s (len=%zu)\n", kind,
+			(int)min_t(size_t, slen, 512), msg, len);
+	else
+		dev_err(q6v5->dev, "%s without message (empty reason, len=%zu)\n",
+			kind, len);
+
+	if (!slen || slen == len) {
+		size_t hlen = min_t(size_t, len, 64);
+
+		dev_err(q6v5->dev, "%s raw reason[%zu]: %*ph\n", kind, hlen,
+			(int)hlen, msg);
+	}
+}
+
 static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 {
 	struct qcom_q6v5 *q6v5 = data;
-	size_t len;
-	char *msg;
 
 	/* Sometimes the stop triggers a watchdog rather than a stop-ack */
 	if (!q6v5->running) {
@@ -135,11 +168,7 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
-	if (!IS_ERR(msg) && len > 0 && msg[0])
-		dev_err(q6v5->dev, "watchdog received: %s\n", msg);
-	else
-		dev_err(q6v5->dev, "watchdog without message\n");
+	q6v5_log_crash_reason(q6v5, "watchdog");
 
 	q6v5->running = false;
 	rproc_report_crash(q6v5->rproc, RPROC_WATCHDOG);
@@ -150,17 +179,11 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 {
 	struct qcom_q6v5 *q6v5 = data;
-	size_t len;
-	char *msg;
 
 	if (!q6v5->running)
 		return IRQ_HANDLED;
 
-	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
-	if (!IS_ERR(msg) && len > 0 && msg[0])
-		dev_err(q6v5->dev, "fatal error received: %s\n", msg);
-	else
-		dev_err(q6v5->dev, "fatal error without message\n");
+	q6v5_log_crash_reason(q6v5, "fatal error");
 
 	q6v5->running = false;
 	rproc_report_crash(q6v5->rproc, RPROC_FATAL_ERROR);
