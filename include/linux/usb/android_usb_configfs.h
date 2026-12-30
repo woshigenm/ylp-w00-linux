@@ -28,7 +28,13 @@ android_usb_configfs_set_state(enum android_usb_configfs_state state)
 /* Android init.rc writes "none"; legacy users write an empty string. */
 static inline bool android_usb_configfs_udc_is_unbind(const char *name)
 {
-	return !name[0] || !strcmp(name, "none");
+	if (!name[0])
+		return true;
+#ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
+	if (!strcmp(name, "none"))
+		return true;
+#endif
+	return false;
 }
 
 #endif /* _LINUX_USB_ANDROID_USB_CONFIGFS_H */
