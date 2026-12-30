@@ -97,6 +97,7 @@ static struct qcomtee_object_operations qcomtee_mem_object_ops = {
 	.dispatch = qcomtee_mem_object_dispatch,
 };
 
+#ifdef CONFIG_QCOMTEE_SMCINVOKE_COMPAT
 /**
  * qcomtee_mem_object_from_dma_buf() - Create a memory object for a dma-buf.
  * @dma_buf: dma-buf reference owned by the caller.
@@ -139,6 +140,7 @@ struct dma_buf *qcomtee_mem_object_dma_buf(struct qcomtee_object *object)
 	mem_object = to_qcomtee_mem_object(object);
 	return mem_object->dma_buf;
 }
+#endif /* CONFIG_QCOMTEE_SMCINVOKE_COMPAT */
 
 /**
  * qcomtee_memobj_param_to_object() - OBJREF parameter to &struct qcomtee_object.

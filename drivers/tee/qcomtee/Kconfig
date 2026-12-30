@@ -11,3 +11,13 @@ config QCOMTEE
 	  driver. It provides an API to access services offered by QTEE and
 	  its loaded Trusted Applications (TAs). Additionally, it facilitates
 	  the export of userspace services provided by supplicants to QTEE.
+
+config QCOMTEE_SMCINVOKE_COMPAT
+	bool "Legacy smcinvoke userspace compatibility device"
+	depends on QCOMTEE
+	default y
+	help
+	  Expose the legacy /dev/smcinvoke vendor ioctl ABI on top of the
+	  qcomtee object transport.  Android vendor TEE userspace depends on
+	  this compatibility device; disable it for upstream-style qcomtee
+	  builds without the vendor ABI shim.
