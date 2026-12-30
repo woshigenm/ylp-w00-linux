@@ -257,10 +257,10 @@
 		qcom,bcm-voters = <&apps_bcm_voter>;
 	};
 
-	memory {
+	memory@a0000000 {
 		device_type = "memory";
-		/* Honor ABL updates /memory with the actual DDR layout */
-		reg = <0x0 0x0 0x0 0x0>;
+		/* We expect the bootloader to fill in the size */
+		reg = <0x0 0xa0000000 0x0 0x0>;
 	};
 
 	pmu {
@@ -3115,7 +3115,7 @@
 					compatible = "qcom,gpr";
 					qcom,glink-channels = "adsp_apps";
 					qcom,domain = <GPR_DOMAIN_ID_ADSP>;
-					qcom,intents = <512 20>, <1024 8>;
+					qcom,intents = <512 20>;
 					#address-cells = <1>;
 					#size-cells = <0>;
 

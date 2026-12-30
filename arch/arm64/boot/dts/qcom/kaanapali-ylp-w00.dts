@@ -31,6 +31,17 @@
 	qcom,board-id = <0x00 0x00>;
 	chassis-type = "tablet";
 
+	/*
+	 * Honor ABL fixes up the root /memory node with the actual DDR
+	 * layout, so keep that node name instead of memory@a0000000.
+	 */
+	/delete-node/ memory@a0000000;
+
+	memory {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x0>;
+	};
+
 	rootparam {
 	};
 
@@ -1236,6 +1247,10 @@
 			qcom,glink-channels = "IPCRTR";
 			qcom,net-id = <2>;
 			qcom,intents = <0x800 0x05 0x2000 0x03 0x4400 0x02>;
+		};
+
+		gpr {
+			qcom,intents = <512 20>, <1024 8>;
 		};
 	};
 };
