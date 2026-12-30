@@ -18,6 +18,7 @@
 #include "debug.h"
 #include "wmi.h"
 #include "wow.h"
+#include "ylp-w00.h"
 
 static const struct wiphy_wowlan_support ath12k_wowlan_support = {
 	.flags = WIPHY_WOWLAN_DISCONNECT |
@@ -1024,7 +1025,7 @@ EXPORT_SYMBOL(ath12k_wow_op_resume);
 int ath12k_wow_init(struct ath12k *ar)
 {
 	/* Peach uses the full mac80211 stop and PCI resume path. */
-	if (ar->ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+	if (ath12k_is_peach_hw(ar->ab))
 		return 0;
 
 	if (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map))

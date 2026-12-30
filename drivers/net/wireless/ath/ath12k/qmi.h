@@ -565,7 +565,6 @@ struct qmi_wlanfw_m3_info_resp_msg_v01 {
 	struct qmi_response_type_v01 resp;
 };
 
-#define ATH12K_PEACH_QDSS_FILE				"qdss_trace_config_v2.cfg"
 #define QMI_WLANFW_QDSS_CONFIG_REQ_V01			0x0044
 #define QMI_WLANFW_QDSS_CONFIG_REQ_V01_MAX_LEN		6167
 

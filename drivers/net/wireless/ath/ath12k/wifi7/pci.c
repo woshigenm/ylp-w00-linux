@@ -16,6 +16,7 @@
 #include "dp.h"
 #include "core.h"
 #include "hal.h"
+#include "../ylp-w00.h"
 
 #define QCN9274_DEVICE_ID		0x1109
 #define WCN7850_DEVICE_ID		0x1107
@@ -23,11 +24,6 @@
 
 #define ATH12K_PCI_W7_SOC_HW_VERSION_1	1
 #define ATH12K_PCI_W7_SOC_HW_VERSION_2	2
-
-/* CNSS reads this unwindowed MHI register before controller registration. */
-#define PEACH_MHI_SOC_INFO		0x224
-#define PEACH_HW_MAJOR			GENMASK(11, 8)
-#define PEACH_HW_MINOR			GENMASK(7, 0)
 
 #define TCSR_SOC_HW_VERSION		0x1B00000
 #define TCSR_SOC_HW_VERSION_MAJOR_MASK	GENMASK(11, 8)
@@ -167,11 +163,11 @@ static int ath12k_wifi7_pci_probe(struct pci_dev *pdev,
 		ab->static_window_map = false;
 		ab_pci->pci_ops = &ath12k_wifi7_pci_ops_wcn7850;
 		ab_pci->window_reg_addr = WINDOW_REG_ADDRESS_QCC2072;
-		info = ath12k_pci_read32(ab, PEACH_MHI_SOC_INFO);
-		soc_hw_version_major = u32_get_bits(info, PEACH_HW_MAJOR);
-		soc_hw_version_minor = u32_get_bits(info, PEACH_HW_MINOR);
-		dev_info(&pdev->dev, "Peach MHI SoC %u.%u, WLFW instance 1\n",
-			 soc_hw_version_major, soc_hw_version_minor);
+		info = ath12k_pci_read32(ab, ATH12K_PEACH_MHI_SOC_INFO);
+		soc_hw_version_major = u32_get_bits(info, ATH12K_PEACH_HW_MAJOR);
+		soc_hw_version_minor = u32_get_bits(info, ATH12K_PEACH_HW_MINOR);
+		dev_dbg(&pdev->dev, "Peach MHI SoC %u.%u, WLFW instance 1\n",
+			soc_hw_version_major, soc_hw_version_minor);
 		if (soc_hw_version_major != ATH12K_PCI_W7_SOC_HW_VERSION_2)
 			return -EOPNOTSUPP;
 		ab->target_mem_mode = ATH12K_QMI_MEMORY_MODE_DEFAULT;
@@ -200,7 +196,7 @@ static int ath12k_wifi7_pci_probe(struct pci_dev *pdev,
 		return ret;
 	}
 
-	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+	if (ath12k_is_peach_hw(ab))
 		return ath12k_core_peach_preflight(ab);
 
 	return 0;
@@ -257,7 +253,7 @@ out:
 static bool peach_check;
 module_param(peach_check, bool, 0400);
 MODULE_PARM_DESC(peach_check, "Check the Peach layout and firmware at module load");
-MODULE_FIRMWARE(ATH12K_FW_DIR "/WCN7861/hw2.0/*");
+MODULE_FIRMWARE(ATH12K_FW_DIR "/" ATH12K_PEACH_FW_DIR "/*");
 
 int ath12k_wifi7_pci_init(void)
 {

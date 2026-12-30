@@ -26,6 +26,7 @@
 #include "../testmode.h"
 #include "hal.h"
 #include "dp_tx.h"
+#include "../ylp-w00.h"
 
 static const guid_t wcn7850_uuid = GUID_INIT(0xf634f534, 0x6147, 0x11ec,
 					     0x90, 0xd6, 0x02, 0x42,
@@ -609,7 +610,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
 		.hw_rev = ATH12K_HW_WCN7861_HW20,
 
 		.fw = {
-			.dir = "WCN7861/hw2.0",
+			.dir = ATH12K_PEACH_FW_DIR,
 			.board_size = 256 * 1024,
 			.cal_offset = 256 * 1024,
 			.m3_loader = ath12k_m3_fw_loader_driver,

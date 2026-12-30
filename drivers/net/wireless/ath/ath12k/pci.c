@@ -8,7 +8,6 @@
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/msi.h>
-#include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/time.h>
 #include <linux/vmalloc.h>
@@ -20,7 +19,7 @@
 #include "debug.h"
 #include "hal.h"
 #include "qmi.h"
-#include <linux/soc/qcom/ylp-w00-quirks.h>
+#include "ylp-w00.h"
 
 #define ATH12K_PCI_BAR_NUM		0
 #define ATH12K_PCI_DMA_MASK		36
@@ -1598,9 +1597,7 @@ static int ath12k_pci_probe(struct pci_dev *pdev,
 	int ret;
 
 	if (pci_dev->device == WCN7861_DEVICE_ID &&
-	    (!ylp_w00_machine() ||
-	     !of_device_is_compatible(pdev->dev.of_node, "pci17cb,110e") ||
-	     !of_property_present(pdev->dev.of_node, "honor,radio-sequencer")))
+	    !ath12k_ylp_w00_pci_allowed(pdev->dev.of_node))
 		return -ENODEV;
 
 	ab = ath12k_core_alloc(&pdev->dev, sizeof(*ab_pci), ATH12K_BUS_PCI);
@@ -1744,7 +1741,7 @@ err_irq_affinity_cleanup:
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
 
 err_pci_msi_free:
-	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+	if (ath12k_is_peach_hw(ab))
 		ath12k_fw_unmap(ab);
 	ath12k_pci_msi_free(ab_pci);
 
