@@ -13,11 +13,9 @@
 #include <linux/gpio/consumer.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include "ucsi.h"
+#include "ucsi_glink-quirk.h"
 
 #define PMIC_GLINK_MAX_PORTS		3
-
-#define UCSI_BUF_V1_SIZE		(UCSI_MESSAGE_OUT + (UCSI_MESSAGE_OUT - UCSI_MESSAGE_IN))
-#define UCSI_BUF_V2_SIZE		(UCSIv2_MESSAGE_OUT + (UCSIv2_MESSAGE_OUT - UCSI_MESSAGE_IN))
 
 #define MSG_TYPE_REQ_RESP               1
 
@@ -28,15 +26,6 @@
 
 struct ucsi_read_buf_req_msg {
 	struct pmic_glink_hdr   hdr;
-};
-
-struct __packed ucsi_read_buf_resp_msg {
-	struct pmic_glink_hdr   hdr;
-	union {
-		u8 v2_buf[UCSI_BUF_V2_SIZE];
-		u8 v1_buf[UCSI_BUF_V1_SIZE];
-	} buf;
-	u32                     ret_code;
 };
 
 struct __packed ucsi_write_buf_req_msg {
@@ -240,27 +229,8 @@ static const struct ucsi_operations pmic_glink_ucsi_ops = {
 
 static void pmic_glink_ucsi_read_ack(struct pmic_glink_ucsi *ucsi, const void *data, int len)
 {
-	struct ucsi_read_buf_resp_msg resp = {};
-	size_t copy_len;
-
-	if (len < sizeof(struct pmic_glink_hdr))
-		return;
-
-	/*
-	 * Match the downstream qti_pmic_glink client: firmware may return a
-	 * shorter (v1) or full (v2) buffer, and ret_code sits at the end of
-	 * the fixed-size response struct. Zero-fill the remainder and always
-	 * complete the waiter, so a short response cannot turn into a 5 s
-	 * timeout and a stuck PPM initialization.
-	 */
-	copy_len = min_t(size_t, len, sizeof(resp));
-	memcpy(&resp, data, copy_len);
-	if (resp.ret_code)
-		dev_dbg(ucsi->dev, "UCSI read response ret_code=%u\n",
-			le32_to_cpu(resp.ret_code));
-
-	memcpy(ucsi->read_buf, resp.buf.v2_buf, sizeof(ucsi->read_buf));
-	complete(&ucsi->read_ack);
+	ucsi_glink_quirk_read_ack(ucsi->dev, ucsi->read_buf, &ucsi->read_ack,
+				  data, len);
 }
 
 static void pmic_glink_ucsi_write_ack(struct pmic_glink_ucsi *ucsi, const void *data, int len)
