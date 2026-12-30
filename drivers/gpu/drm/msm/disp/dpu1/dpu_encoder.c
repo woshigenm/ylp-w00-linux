@@ -810,9 +810,6 @@ bool dpu_encoder_can_update_timing(struct drm_encoder *drm_enc,
 			return false;
 	}
 
-	if (dpu_crtc_mode_is_vfp_only(old_mode, new_mode))
-		return true;
-
 	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
 		int tile = dpu_enc->disp_info.h_tile_instance[i];
 		struct msm_dsi *dsi = priv->kms->dsi[tile];
@@ -2289,8 +2286,9 @@ static void dpu_encoder_wait_frame_start(struct drm_encoder *drm_enc)
 /*
  * A commit whose CRTC mode differs from the running one in timing/clock
  * arrives here without a modeset (dpu_crtc_atomic_check() cleared
- * mode_changed): reprogram the DSI hosts (vertical total only, or full
- * timing + link clock through the DSI/PHY hook) and the INTFs in place.
+ * mode_changed): reprogram the DSI hosts through the timing shadow path,
+ * queue the panel timing command for cross-cluster switches, and update the
+ * INTFs in place before the shared CTL flush.
  */
 static void dpu_encoder_update_timing(struct drm_encoder *drm_enc)
 {
@@ -2323,35 +2321,34 @@ static void dpu_encoder_update_timing(struct drm_encoder *drm_enc)
 		      drm_mode_vrefresh(old_mode),
 		      mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode));
 
-	if (vfp_only) {
-		for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
-			int tile = dpu_enc->disp_info.h_tile_instance[i];
+	/*
+	 * Align all timing writes to a frame start.  Both VFP-only and
+	 * cross-cluster switches use the DSI timing shadow/database path so
+	 * the DSI latch point matches the DPU CTL INTF flush at the next vsync.
+	 */
+	dpu_encoder_wait_frame_start(drm_enc);
 
-			msm_dsi_update_vtotal(priv->kms->dsi[tile], mode);
-		}
-	} else {
+	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
+		int tile = dpu_enc->disp_info.h_tile_instance[i];
 		int ret;
 
-		dpu_encoder_wait_frame_start(drm_enc);
+		ret = msm_dsi_update_timing(priv->kms->dsi[tile],
+					    old_mode, mode);
+		if (ret) {
+			DPU_ERROR_ENC(dpu_enc,
+				      "DSI timing update failed: %d\n", ret);
+			return;
+		}
+	}
+
+	if (!vfp_only) {
+		int ret;
 
 		/*
 		 * Match stock ordering: program the DSI timing shadow first, then
 		 * queue the panel timing-group command (hardware-scheduled to VFP),
 		 * then reprogram the DPU INTF timing before the shared CTL flush.
 		 */
-		for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
-			int tile = dpu_enc->disp_info.h_tile_instance[i];
-
-			ret = msm_dsi_update_timing(priv->kms->dsi[tile],
-						    old_mode, mode);
-			if (ret) {
-				DPU_ERROR_ENC(dpu_enc,
-					      "DSI timing update failed: %d\n",
-					      ret);
-				return;
-			}
-		}
-
 		ret = ylp_panel_set_mode_cmd(mode);
 		if (ret)
 			DPU_ERROR_ENC(dpu_enc,

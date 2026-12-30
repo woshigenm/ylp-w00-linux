@@ -80,8 +80,6 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 			struct msm_dsi_phy_shared_timings *phy_shared_timings,
 			bool is_bonded_dsi, struct msm_dsi_phy *phy);
 int msm_dsi_host_power_off(struct mipi_dsi_host *host);
-void msm_dsi_host_update_vtotal(struct mipi_dsi_host *host,
-				const struct drm_display_mode *mode);
 int msm_dsi_host_can_update_timing(struct mipi_dsi_host *host,
 				   const struct drm_display_mode *old_mode,
 				   const struct drm_display_mode *new_mode,

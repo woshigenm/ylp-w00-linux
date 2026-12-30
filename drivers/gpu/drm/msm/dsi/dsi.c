@@ -19,13 +19,6 @@ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
 	return msm_dsi_host_get_dsc_config(msm_dsi->host);
 }
 
-void msm_dsi_update_vtotal(struct msm_dsi *msm_dsi,
-			   const struct drm_display_mode *mode)
-{
-	if (msm_dsi && msm_dsi->host)
-		msm_dsi_host_update_vtotal(msm_dsi->host, mode);
-}
-
 static int
 __msm_dsi_can_update_timing(struct msm_dsi *msm_dsi,
 			    const struct drm_display_mode *old_mode,

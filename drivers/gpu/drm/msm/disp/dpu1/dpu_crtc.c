@@ -1608,8 +1608,7 @@ static bool dpu_crtc_can_update_timing(struct drm_crtc *crtc,
 		if (enc->encoder_type != DRM_MODE_ENCODER_DSI ||
 		    dpu_encoder_get_intf_mode(enc) != INTF_MODE_VIDEO)
 			return false;
-		if (!vfp_only &&
-		    !dpu_encoder_can_update_timing(enc, old_mode, new_mode))
+		if (!dpu_encoder_can_update_timing(enc, old_mode, new_mode))
 			return false;
 	}
 	return true;
