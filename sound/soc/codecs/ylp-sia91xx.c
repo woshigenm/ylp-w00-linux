@@ -940,7 +940,13 @@ static int ylp_pa_component_probe(struct snd_soc_component *component)
 	ctrls[6].kctl.info = ylp_pa_irq_count_info;
 	ctrls[6].kctl.get = ylp_pa_irq_count_get;
 
-	ret = snd_soc_add_component_controls(component, &ctrls[4].kctl, 3);
+	ret = snd_soc_add_component_controls(component, &ctrls[4].kctl, 1);
+	if (ret)
+		return ret;
+	ret = snd_soc_add_component_controls(component, &ctrls[5].kctl, 1);
+	if (ret)
+		return ret;
+	ret = snd_soc_add_component_controls(component, &ctrls[6].kctl, 1);
 	if (ret)
 		return ret;
 	return 0;
