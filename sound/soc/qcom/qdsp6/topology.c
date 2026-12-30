@@ -774,6 +774,7 @@ static int audioreach_widget_i2s_module_load(struct audioreach_module *mod,
 	return 0;
 }
 
+/* Generic TDM module token parsing and 16-bit range validation. */
 static int audioreach_widget_tdm_module_load(struct audioreach_module *mod,
 					     const struct snd_soc_tplg_vendor_array *mod_array)
 {
@@ -1398,6 +1399,7 @@ static int audioreach_get_vol_ctrl_audio_mixer(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/* Generic volume-control update path, serialized with graph start/stop. */
 static int audioreach_put_vol_ctrl_audio_mixer(struct snd_kcontrol *kcontrol,
 					       struct snd_ctl_elem_value *ucontrol)
 {

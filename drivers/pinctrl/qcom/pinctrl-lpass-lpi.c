@@ -15,6 +15,7 @@
 #include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/cleanup.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #include <linux/pinctrl/pinconf-generic.h>
 #include <linux/pinctrl/pinconf.h>
@@ -617,8 +618,13 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "failed to attach power domains\n");
 	}
 
+	/*
+	 * YLP-W00 quirk: manage the LPI clocks as a bulk clock group with
+	 * device links to their suppliers and retain them across system
+	 * suspend. Other boards keep the pm_clk path.
+	 */
 	if (IS_ENABLED(CONFIG_PM) &&
-	    of_machine_is_compatible("honor,ylp-w00") &&
+	    ylp_w00_lpi_use_bulk_clks() &&
 	    dev->driver->pm == &lpi_pinctrl_pm_ops) {
 		int i;
 
@@ -730,6 +736,7 @@ static int lpi_pinctrl_suspend(struct device *dev)
 	if (!pctrl->use_bulk_clks)
 		return pm_runtime_force_suspend(dev);
 
+	/* YLP-W00 quirk: retain clocks instead of failing system suspend. */
 	pm_runtime_disable(dev);
 	if (dev->power.runtime_error) {
 		bool was_suspended = pm_runtime_status_suspended(dev);

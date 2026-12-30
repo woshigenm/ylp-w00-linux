@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/slimbus.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 #include <linux/soundwire/sdw.h>
 #include <linux/soundwire/sdw_registers.h>
 #include <sound/pcm_params.h>
@@ -1816,7 +1817,8 @@ static void qcom_swrm_remove(struct platform_device *pdev)
 	}
 }
 
-/* On this board each enabled link has one fixed WCD939x slave. Check
+/*
+ * YLP-W00 quirk: each enabled link has one fixed WCD939x slave. Check
  * the live slot, since a cached ATTACHED can predate clock stop.
  */
 static int swrm_check_wcd(struct qcom_swrm_ctrl *ctrl)
@@ -1825,7 +1827,7 @@ static int swrm_check_wcd(struct qcom_swrm_ctrl *ctrl)
 	u32 value;
 	int ret = -ENODEV;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_w00_sdw_verify_wcd())
 		return 0;
 	if (ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &value) != SDW_CMD_OK)
 		return -EIO;
@@ -1979,7 +1981,7 @@ start_bus:
 	}
 
 	ctrl->system_suspended = false;
-	if (of_machine_is_compatible("honor,ylp-w00"))
+	if (ylp_w00_machine())
 		dev_info(dev, "SWR resume rc=0\n");
 	return 0;
 
@@ -2051,12 +2053,16 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * YLP-W00 quirk: retain the controller across system suspend when
+ * runtime PM is active or errored, instead of failing s2idle.
+ */
 static int swrm_suspend(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret = 0;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_w00_sdw_system_sleep_quirk())
 		return 0;
 
 	pm_runtime_disable(dev);
@@ -2104,7 +2110,7 @@ static int swrm_resume(struct device *dev)
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret = 0;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_w00_sdw_system_sleep_quirk())
 		return 0;
 
 	if (ctrl->retained)

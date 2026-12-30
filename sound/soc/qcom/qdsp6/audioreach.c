@@ -13,9 +13,10 @@
 #include "audioreach.h"
 
 /*
- * Stock YLP calibration tags the TDM sink module with TDM_LANE_CFG(lane_mask=1).
- * The legacy TDM sink path ignored it; sending TDM_LANE_CFG(lane_mask=1) is the
- * minimal required fix for physical speaker output on YLP-W00.
+ * Generic TDM interface support. The TDM sink/source media-format path
+ * must also send TDM_LANE_CFG. Stock YLP-W00 calibration tags the TDM
+ * sink with lane_mask=1, so default to lane 1 when the topology does not
+ * provide AR_TKN_U32_MODULE_ACTIVE_LANE_MASK.
  */
 
 /* SubGraph Config */
@@ -1074,6 +1075,7 @@ static int audioreach_i2s_set_media_format(struct q6apm_graph *graph,
 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
 }
 
+/* Generic TDM sink/source media-format programming. */
 static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
 					   const struct audioreach_module *module,
 					   const struct audioreach_module_config *cfg)

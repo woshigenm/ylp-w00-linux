@@ -13,6 +13,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 #include <linux/spinlock.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -671,11 +672,12 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	}
 
 	/*
-	 * YLP-W00 uses AOSP ALSA HAL period/buffer sizes (period 512/2048
-	 * frames, buffer 2048/8192 frames) that do not align to the legacy
-	 * 480-frame step. Keep the DSP latency alignment on other boards.
+	 * Generic DSP latency alignment uses a 480-frame period/buffer
+	 * step. YLP-W00 quirk: waive it on YLP-W00, which uses AOSP ALSA
+	 * HAL period/buffer sizes (period 512/2048 frames, buffer
+	 * 2048/8192 frames) that do not align to the 480-frame step.
 	 */
-	if (!of_machine_is_compatible("honor,ylp-w00")) {
+	if (!ylp_w00_q6apm_waive_480_frame_step()) {
 		ret = snd_pcm_hw_constraint_step(runtime, 0,
 						 SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
 		if (ret < 0) {

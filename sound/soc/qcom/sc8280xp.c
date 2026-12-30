@@ -7,6 +7,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
@@ -20,6 +21,7 @@
 #include "qdsp6/q6dsp-common.h"
 #include "common.h"
 #include "sdw.h"
+#include "ylp-w00-audio.h"
 
 #define I2S_MCLKFS 256
 
@@ -325,15 +327,9 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		unsigned int mask;
 		int ret;
 
-		if (cpu_dai->id == AIF_TDM_RX_0 &&
-		    of_machine_is_compatible("honor,ylp-w00")) {
-			/* YLP-W00 speakers: 8-slot 32-bit TDM on VA QAIF IF0. */
-			snd_mask_none(fmt);
-			snd_mask_set_format(fmt, ylp_tdm_s32 ?
-					    SNDRV_PCM_FORMAT_S32_LE :
-					    SNDRV_PCM_FORMAT_S24_LE);
-			channels->min = 8;
-			channels->max = 8;
+		if (ylp_w00_is_speaker_tdm_dai(cpu_dai->id,
+					      AIF_TDM_RX_0)) {
+			ylp_w00_tdm_speaker_hw_params(params, ylp_tdm_s32);
 			break;
 		}
 
@@ -690,25 +686,10 @@ static const struct qcom_snd_soc_common qcs8275_priv_data;
 
 static void sc8280xp_card_fixup_controls(struct snd_soc_card *card)
 {
-	int ret;
-
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_w00_machine())
 		return;
 
-	/*
-	 * YLP-W00 speaker stream: cap MultiMedia3 playback volume at 0 dB
-	 * (8192, Q13) as a static safety net until active ADSP smartpa
-	 * protection is available.  Called after DAPM/topology controls are
-	 * created (card->fixup_controls hook); the ALSA kcontrol name is
-	 * truncated to the 44-byte limit by topology.
-	 */
-	ret = snd_soc_limit_volume(card,
-				   "stream2.vol_ctrl2 MultiMedia3 Playback Volu",
-				   8192);
-	if (ret)
-		dev_dbg(card->dev,
-			"YLP-W00 speaker volume cap control not found: %d\n",
-			ret);
+	ylp_w00_limit_speaker_volume(card);
 }
 
 static int sc8280xp_platform_probe(struct platform_device *pdev)
@@ -756,7 +737,7 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 		return ret;
 
 	card->driver_name = data->priv->driver_name;
-	if (of_machine_is_compatible("honor,ylp-w00"))
+	if (ylp_w00_machine())
 		card->fixup_controls = sc8280xp_card_fixup_controls;
 	sc8280xp_add_be_ops(card);
 	return devm_snd_soc_register_card(dev, card);
