@@ -937,6 +937,7 @@ struct qcom_battmgr {
 	u32 ylp_cap_last_percent;
 	u32 ylp_cap_last_counter;
 	bool ylp_cap_valid;
+	bool ylp_status_fresh;
 	bool ylp_online_valid;
 	int ylp_online_last;
 	u32 oem_last_16_size;
@@ -1173,6 +1174,18 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
 
 	if (psp >= ARRAY_SIZE(sm8350_bat_prop_map))
 		return -EINVAL;
+
+	/*
+	 * On YLP-W00 the SoCCP BATT_CAPACITY/BATT_CHG_COUNTER property GET
+	 * responses can stay frozen while discharging until charger
+	 * insertion.  ylp_poll_work refreshes BAT_STATUS via opcode 0x1; keep
+	 * those refreshed cache values instead of overwriting them with the
+	 * stale property values on every sysfs read.
+	 */
+	if (battmgr->ylp_status_fresh &&
+	    (psp == POWER_SUPPLY_PROP_CAPACITY ||
+	     psp == POWER_SUPPLY_PROP_CHARGE_COUNTER))
+		return 0;
 
 	prop = sm8350_bat_prop_map[psp];
 
@@ -2826,6 +2839,10 @@ static int qcom_battmgr_ylp_read_batt_temp(struct qcom_battmgr *battmgr,
 static void qcom_battmgr_ylp_dc_guard_update(struct qcom_battmgr *battmgr,
 					     int temp, bool valid, bool force_off);
 
+static int qcom_battmgr_oem_get_prop(struct qcom_battmgr *battmgr, u32 session,
+				     u32 property, u32 size, u8 *out,
+				     u32 *out_size);
+
 static void qcom_battmgr_ylp_poll_work(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
@@ -2844,19 +2861,68 @@ static void qcom_battmgr_ylp_poll_work(struct work_struct *work)
 						   USB_ONLINE, 0);
 	if (!ret_online)
 		online = battmgr->usb.online;
-	if (ylp_capacity_poll) {
-		ret_cap = qcom_battmgr_request_property(battmgr,
-							BATTMGR_BAT_PROPERTY_GET,
-							BATT_CAPACITY, 0);
-		if (!ret_cap)
-			cap_percent = battmgr->status.percent;
-		ret_cnt = qcom_battmgr_request_property(battmgr,
-							BATTMGR_BAT_PROPERTY_GET,
-							BATT_CHG_COUNTER, 0);
-		if (!ret_cnt)
-			cap_counter = battmgr->info.charge_count;
-	}
 	mutex_unlock(&battmgr->lock);
+
+	if (ylp_capacity_poll) {
+		/*
+		 * YLP-W00 SoCCP freezes the BATT_CAPACITY / BATT_CHG_COUNTER
+		 * property-GET replies while discharging (old values persist
+		 * until charger insertion), and rejects the standard BAT_STATUS
+		 * opcode as "unknown message 0x1".  The stock adsp_battery
+		 * driver instead polls OEM glink property 7 (48 bytes) every
+		 * 1-2s for the live fuel-gauge snapshot.  Read it here too,
+		 * outside battmgr->lock (oem_get_prop uses oem_transaction):
+		 *   [4]  = raw SOCCP capacity (0.01% units, e.g. 8271 = 82%)
+		 *   [32] = remaining capacity in mAh (raw)
+		 *   [44] = full charge capacity in mAh
+		 */
+		u8 oem_buf[48];
+		u32 oem_got = 0;
+		int ret_oem = -ENODEV;
+
+		if (battmgr->oem_client)
+			ret_oem = qcom_battmgr_oem_get_prop(battmgr,
+					pmic_glink_session(battmgr->oem_client),
+					7, sizeof(oem_buf), oem_buf, &oem_got);
+		if (!ret_oem && oem_got >= sizeof(oem_buf)) {
+			u32 soc = get_unaligned_le32(oem_buf + 4);
+			u32 rm = get_unaligned_le32(oem_buf + 32);
+			u32 fcc = get_unaligned_le32(oem_buf + 44);
+
+			if (soc > 0 && soc <= 10000 &&
+			    rm > 0 && rm <= 1000000 &&
+			    fcc > 0 && fcc <= 100000) {
+				mutex_lock(&battmgr->lock);
+				battmgr->ylp_status_fresh = true;
+				cap_percent = soc / 100;
+				cap_counter = rm * 1000U;
+				battmgr->status.percent = cap_percent;
+				battmgr->status.capacity = cap_counter;
+				battmgr->info.charge_count = cap_counter;
+				battmgr->info.last_full_capacity = fcc * 1000U;
+				mutex_unlock(&battmgr->lock);
+				ret_cap = 0;
+				ret_cnt = 0;
+			} else {
+				ret_oem = -ERANGE;
+			}
+		}
+		if (ret_oem) {
+			mutex_lock(&battmgr->lock);
+			battmgr->ylp_status_fresh = false;
+			ret_cap = qcom_battmgr_request_property(battmgr,
+								BATTMGR_BAT_PROPERTY_GET,
+								BATT_CAPACITY, 0);
+			if (!ret_cap)
+				cap_percent = battmgr->status.percent;
+			ret_cnt = qcom_battmgr_request_property(battmgr,
+								BATTMGR_BAT_PROPERTY_GET,
+								BATT_CHG_COUNTER, 0);
+			if (!ret_cnt)
+				cap_counter = battmgr->info.charge_count;
+			mutex_unlock(&battmgr->lock);
+		}
+	}
 
 	if (!ret_online) {
 		if (!battmgr->ylp_online_valid) {
@@ -3399,7 +3465,7 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		"ps_changed_bat=%lld ps_changed_usb=%lld ps_changed_wls=%lld\n"
 		"power_mw=%d max_power_mw=%u power_guard_off=%u last_current_ma=%d last_voltage_uv=%u\n"
 		"ext_state=%d ext_dc_off=%u charger_temp=%d usb_port_temp=%d hot_pock_temp=%d wireless_temp=%d\n"
-		"ylp_cap_poll=%u cap_events=%u cap_percent=%u cap_charge_counter=%u\n",
+		"ylp_cap_poll=%u cap_events=%u cap_percent=%u cap_charge_counter=%u oem_fresh=%u status_capacity=%u info_last_full=%u\n",
 		atomic64_read(&battmgr->req_total),
 		atomic64_read(&battmgr->req_send_err),
 		atomic64_read(&battmgr->req_timeout),
@@ -3445,7 +3511,10 @@ static ssize_t ylp_batt_diag_show(struct device *dev,
 		ylp_capacity_poll,
 		READ_ONCE(battmgr->ylp_cap_events),
 		READ_ONCE(battmgr->ylp_cap_last_percent),
-		READ_ONCE(battmgr->ylp_cap_last_counter));
+		READ_ONCE(battmgr->ylp_cap_last_counter),
+		battmgr->ylp_status_fresh,
+		READ_ONCE(battmgr->status.capacity),
+		READ_ONCE(battmgr->info.last_full_capacity));
 }
 static DEVICE_ATTR_RO(ylp_batt_diag);
 
