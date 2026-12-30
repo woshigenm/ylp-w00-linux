@@ -9,7 +9,7 @@
 #include <linux/usb/func_utils.h>
 #include <linux/usb/gadget_configfs.h>
 #include <linux/usb/webusb.h>
-#include <linux/usb/android_usb_configfs.h>
+#include "android_usb_configfs.h"
 #include "configfs.h"
 #include "u_os_desc.h"
 

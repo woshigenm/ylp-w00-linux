@@ -15,7 +15,7 @@
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/sysfs.h>
-#include <linux/usb/android_usb_configfs.h>
+#include "android_usb_configfs.h"
 
 static struct class *android_usb_class;
 static struct device *android_usb_dev;
