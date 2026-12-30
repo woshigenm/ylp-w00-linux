@@ -18,6 +18,7 @@
 #include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #define PON_REV2			0x01
 
@@ -242,7 +243,7 @@ static bool pmic_wdt_supported(struct device *dev)
 	struct device_node *np = dev->of_node;
 	int depth;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_w00_machine())
 		return false;
 
 	for (depth = 0; depth < 3 && np; depth++) {

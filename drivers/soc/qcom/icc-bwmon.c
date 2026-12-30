@@ -20,6 +20,7 @@
 #include <linux/sizes.h>
 #define CREATE_TRACE_POINTS
 #include "trace_icc-bwmon.h"
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 /*
  * The BWMON samples data throughput within 'sample_ms' time. With three
@@ -786,7 +787,7 @@ static int bwmon_probe(struct platform_device *pdev)
 	opp = dev_pm_opp_find_bw_ceil(dev, &bwmon->min_bw_kbps, 0);
 	if (IS_ERR(opp))
 		return dev_err_probe(dev, PTR_ERR(opp), "failed to find min peak bandwidth\n");
-	if (of_machine_is_compatible("honor,ylp-w00")) {
+	if (ylp_w00_machine()) {
 		ret = dev_pm_opp_set_opp(dev, opp);
 		dev_pm_opp_put(opp);
 		if (ret)
@@ -809,7 +810,7 @@ static int bwmon_probe(struct platform_device *pdev)
 	ret = request_threaded_irq(bwmon->irq, bwmon_intr, bwmon_intr_thread,
 				   IRQF_ONESHOT | IRQF_SHARED, dev_name(dev), bwmon);
 	if (ret) {
-		if (of_machine_is_compatible("honor,ylp-w00"))
+		if (ylp_w00_machine())
 			dev_pm_opp_set_opp(dev, NULL);
 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
 	}
@@ -826,7 +827,7 @@ static void bwmon_remove(struct platform_device *pdev)
 
 	bwmon_disable(bwmon);
 	free_irq(bwmon->irq, bwmon);
-	if (of_machine_is_compatible("honor,ylp-w00"))
+	if (ylp_w00_machine())
 		dev_pm_opp_set_opp(&pdev->dev, NULL);
 }
 
@@ -835,7 +836,7 @@ static int bwmon_suspend(struct device *dev)
 	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
 	int ret;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_w00_machine())
 		return 0;
 
 	disable_irq(bwmon->irq);
@@ -858,7 +859,7 @@ static int bwmon_resume(struct device *dev)
 	unsigned int bw = bwmon->min_bw_kbps;
 	int ret;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_w00_machine())
 		return 0;
 
 	opp = dev_pm_opp_find_bw_ceil(dev, &bw, 0);

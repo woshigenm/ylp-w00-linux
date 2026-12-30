@@ -17,6 +17,7 @@
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/spinlock.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #define PMIC_GLINK_SEND_TIMEOUT (5 * HZ)
 
@@ -441,7 +442,7 @@ static int pmic_glink_probe(struct platform_device *pdev)
 	dev_set_drvdata(&pdev->dev, pg);
 
 	pg->dev = &pdev->dev;
-	pg->ylp_w00 = of_machine_is_compatible("honor,ylp-w00");
+	pg->ylp_w00 = ylp_w00_machine();
 
 	INIT_LIST_HEAD(&pg->clients);
 	spin_lock_init(&pg->client_lock);

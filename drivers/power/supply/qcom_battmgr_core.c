@@ -35,6 +35,7 @@
 
 #include "ylp-w00-thermal-config.h"
 #include "qcom_battmgr_ylp.h"
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
@@ -969,7 +970,7 @@ static bool qcom_battmgr_ylp_active_charging(struct qcom_battmgr *battmgr)
 {
 	int ret;
 
-	if (!ylp_status_quirk || !of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_status_quirk || !ylp_w00_machine())
 		return false;
 
 	if (battmgr->status.status != POWER_SUPPLY_STATUS_DISCHARGING)
@@ -6057,7 +6058,7 @@ static const struct power_supply_desc *qcom_battmgr_prepare_desc(
 {
 	struct power_supply_desc *desc;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!ylp_w00_machine())
 		return src;
 
 	desc = devm_kzalloc(dev, sizeof(*desc), GFP_KERNEL);
@@ -6215,7 +6216,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->notify_retry_inited = true;
 	}
 
-	if (of_machine_is_compatible("honor,ylp-w00")) {
+	if (ylp_w00_machine()) {
 		ret = devm_delayed_work_autocancel(dev, &battmgr->ylp_poll_work,
 						   qcom_battmgr_ylp_poll_work);
 		if (ret)
@@ -6241,7 +6242,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 
 	dev_set_drvdata(dev, battmgr);
 
-	if (of_machine_is_compatible("honor,ylp-w00") && ylp_soccp_observe) {
+	if (ylp_w00_machine() && ylp_soccp_observe) {
 		INIT_DELAYED_WORK(&battmgr->oem_announce,
 				  qcom_battmgr_oem_announce);
 		battmgr->oem_announce_inited = true;

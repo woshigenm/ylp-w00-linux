@@ -20,6 +20,7 @@
 #include "debug.h"
 #include "hal.h"
 #include "qmi.h"
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #define ATH12K_PCI_BAR_NUM		0
 #define ATH12K_PCI_DMA_MASK		36
@@ -1597,7 +1598,7 @@ static int ath12k_pci_probe(struct pci_dev *pdev,
 	int ret;
 
 	if (pci_dev->device == WCN7861_DEVICE_ID &&
-	    (!of_machine_is_compatible("honor,ylp-w00") ||
+	    (!ylp_w00_machine() ||
 	     !of_device_is_compatible(pdev->dev.of_node, "pci17cb,110e") ||
 	     !of_property_present(pdev->dev.of_node, "honor,radio-sequencer")))
 		return -ENODEV;

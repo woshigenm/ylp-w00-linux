@@ -25,6 +25,7 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 struct system_heap_priv {
 	bool cc_shared;
@@ -528,7 +529,7 @@ static int __init system_heap_create(void)
 	if (IS_ERR(sys_heap))
 		return PTR_ERR(sys_heap);
 
-	if (of_machine_is_compatible("honor,ylp-w00")) {
+	if (ylp_w00_machine()) {
 		/*
 		 * Vendor SnapAlloc allocates graphics metadata and buffers from
 		 * this name.

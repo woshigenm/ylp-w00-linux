@@ -26,6 +26,7 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #define DEFAULT_CMA_NAME "default_cma_region"
 
@@ -406,7 +407,7 @@ static int __init add_cma_heaps(void)
 		if (ret)
 			return ret;
 
-		if (of_machine_is_compatible("honor,ylp-w00")) {
+		if (ylp_w00_machine()) {
 			/* Vendor qseecomd allocates listener buffers from this name. */
 			ret = __add_cma_heap(default_cma, "qcom,qseecom");
 			if (ret)

@@ -29,6 +29,7 @@
 #include <ufs/unipro.h>
 #include "ufshcd-pltfrm.h"
 #include "ufs-qcom.h"
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #define MCQ_QCFGPTR_MASK	GENMASK(7, 0)
 #define MCQ_QCFGPTR_UNIT	0x200
@@ -1563,7 +1564,7 @@ static void ufs_qcom_set_caps(struct ufs_hba *hba)
 	hba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
 	hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
 	/* Park sooner through the verified YLP H8 path instead of generic AHIT. */
-	if (of_machine_is_compatible("honor,ylp-w00") && hba->host)
+	if (ylp_w00_machine() && hba->host)
 		hba->host->rpm_autosuspend_delay = 250;
 
 	if (host->hw_ver.major >= 0x7)

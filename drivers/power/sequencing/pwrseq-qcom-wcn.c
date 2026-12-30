@@ -17,6 +17,7 @@
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 struct pwrseq_qcom_wcn_vreg_cfg {
 	unsigned int min_uV;
@@ -708,7 +709,7 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 				     "Failed to obtain platform data\n");
 
 	if (ctx->pdata == &pwrseq_wcn7861_of_data) {
-		if (of_machine_is_compatible("honor,ylp-w00"))
+		if (ylp_w00_machine())
 			ctx->vreg_cfgs = pwrseq_wcn7861_ylp_vreg_cfgs;
 
 		ret = pwrseq_qcom_wcn_pdc_init(ctx);

@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/spmi.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 /* eUSB2 status registers */
 #define EUSB2_RPTR_STATUS		0x08
@@ -188,7 +189,7 @@ static int eusb2_repeater_tune(struct eusb2_repeater *rptr, const struct eusb2_t
 static bool eusb2_repeater_is_ylp(struct eusb2_repeater *rptr)
 {
 	return rptr->cfg == &pm8550b_eusb2_cfg &&
-	       of_machine_is_compatible("honor,ylp-w00");
+	       ylp_w00_machine();
 }
 
 static int eusb2_repeater_wait_ready(struct eusb2_repeater *rptr)

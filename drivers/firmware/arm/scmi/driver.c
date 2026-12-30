@@ -48,6 +48,7 @@
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/scmi.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #define SCMI_VENDOR_MODULE_ALIAS_FMT	"scmi-protocol-0x%02x-%s"
 
@@ -3283,7 +3284,7 @@ static const struct scmi_desc *scmi_transport_setup(struct device *dev)
 
 	ret = fwnode_property_read_u32(dev_fwnode(dev), "arm,max-rx-timeout-ms",
 				       &trans->desc.max_rx_timeout_ms);
-	if (ret == -EINVAL && of_machine_is_compatible("honor,ylp-w00"))
+	if (ret == -EINVAL && ylp_w00_machine())
 		trans->desc.max_rx_timeout_ms = 200;
 	else if (ret && ret != -EINVAL)
 		dev_err(dev, "Malformed arm,max-rx-timeout-ms property.\n");

@@ -15,6 +15,7 @@
 #include <linux/ioport.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/sizes.h>
+#include <linux/soc/qcom/ylp-w00-quirks.h>
 
 #define SLEEP_CLOCK_SELECT_INTERNAL_BIT	0x02
 #define HOST_CSTATE_BIT			0x04
@@ -2651,7 +2652,7 @@ int ath12k_qmi_host_cap_send(struct ath12k_base *ab)
 	 */
 	if (ath12k_qmi_platform_caps(ab->hw_params->internal_sleep_clock,
 				     ab->hw_rev == ATH12K_HW_WCN7861_HW20,
-				     of_machine_is_compatible("honor,ylp-w00"))) {
+				     ylp_w00_machine())) {
 		req.nm_modem_valid = 1;
 
 		/* Notify firmware that this is non-qualcomm platform. */
@@ -2676,7 +2677,7 @@ int ath12k_qmi_host_cap_send(struct ath12k_base *ab)
 	}
 
 	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
-	    of_machine_is_compatible("honor,ylp-w00")) {
+	    ylp_w00_machine()) {
 		ath12k_qmi_ylp_identity(&req);
 		ath12k_info(ab, "Peach host platform_len=%zu build=%u mem=%u dynamic=%u\n",
 			    strlen(req.platform_name), req.host_build_type,
@@ -4653,7 +4654,7 @@ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
 	}
 
 	stage_aux = download_aux && ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
-		    of_machine_is_compatible("honor,ylp-w00");
+		    ylp_w00_machine();
 
 	if (ab->hw_rev != ATH12K_HW_WCN7861_HW20 &&
 	    !stage_aux && ab->qmi.ext_fw_bin_download_support) {
@@ -4690,7 +4691,7 @@ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
 	}
 
 	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
-	    of_machine_is_compatible("honor,ylp-w00")) {
+	    ylp_w00_machine()) {
 		ret = ath12k_qmi_peach_qdss_config(ab);
 		if (ret) {
 			ath12k_warn(ab, "Peach QDSS config failed: %d (continuing)\n",
@@ -4923,7 +4924,7 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 			if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
 			    test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags) &&
 			    !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags) &&
-			    of_machine_is_compatible("honor,ylp-w00")) {
+			    ylp_w00_machine()) {
 				ath12k_warn(ab, "Peach initial QMI rejection, WLAN mode withheld\n");
 				break;
 			}
