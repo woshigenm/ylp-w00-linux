@@ -9,13 +9,11 @@
 #include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
-#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/uaccess.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
-#include <drm/drm_framebuffer.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_of.h>
 
@@ -24,6 +22,7 @@
 #include "msm_gem.h"
 #include "msm_gpu.h"
 #include "msm_kms.h"
+#include "msm_sde_compat_ioctl.h"
 #include "msm_ylp_w00.h"
 
 /*
@@ -880,84 +879,6 @@ static int msm_ioctl_submitqueue_close(struct drm_device *dev, void *data,
 	return msm_submitqueue_remove(file->driver_priv, id);
 }
 
-static int msm_ioctl_sde_noop(struct drm_device *dev, void *data,
-			      struct drm_file *file)
-{
-	return 0;
-}
-
-static int msm_mode_closefb(struct drm_framebuffer *fb,
-			    struct drm_file *file)
-{
-	struct drm_framebuffer *iter;
-	bool found = false;
-
-	mutex_lock(&file->fbs_lock);
-	list_for_each_entry(iter, &file->fbs, filp_head) {
-		if (iter == fb) {
-			found = true;
-			break;
-		}
-	}
-	if (!found) {
-		mutex_unlock(&file->fbs_lock);
-		return -ENOENT;
-	}
-
-	list_del_init(&fb->filp_head);
-	mutex_unlock(&file->fbs_lock);
-
-	/* Drop the reference held by the file's fbs list. */
-	drm_framebuffer_put(fb);
-
-	return 0;
-}
-
-static int msm_ioctl_rmfb2(struct drm_device *dev, void *data,
-			   struct drm_file *file)
-{
-	struct drm_framebuffer *fb;
-	u32 fb_id;
-	int ret;
-
-	if (!data)
-		return -EINVAL;
-	fb_id = *(u32 *)data;
-	if (!fb_id)
-		return -EINVAL;
-
-	if (!drm_core_check_feature(dev, DRIVER_MODESET))
-		return -EOPNOTSUPP;
-
-	/*
-	 * SDM releases framebuffers as soon as they are superseded, while the
-	 * active planes may still reference them.  Drop the file reference and
-	 * let the plane reference free the buffer after the next flip; forcing
-	 * an atomic removal here disables active planes and makes concurrent
-	 * commits fail with -EINVAL.
-	 */
-	fb = drm_framebuffer_lookup(dev, file, fb_id);
-	if (!fb)
-		return -ENOENT;
-
-	ret = msm_mode_closefb(fb, file);
-	drm_framebuffer_put(fb);
-
-	return ret;
-}
-
-static int msm_ioctl_get_pid(struct drm_device *dev, void *data,
-			     struct drm_file *file)
-{
-	struct drm_msm_get_pid *args = data;
-	u32 pid = task_tgid_nr(current);
-
-	args->crtc_pid[0] = pid;
-	args->crtc_pid[1] = pid;
-	args->hidl_pid = pid;
-	return 0;
-}
-
 static const struct drm_ioctl_desc msm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_GET_PARAM,    msm_ioctl_get_param,    DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_SET_PARAM,    msm_ioctl_set_param,    DRM_RENDER_ALLOW),
@@ -973,13 +894,36 @@ static const struct drm_ioctl_desc msm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_SUBMITQUEUE_QUERY, msm_ioctl_submitqueue_query, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_VM_BIND,      msm_ioctl_vm_bind,      DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_PERFCNTR_CONFIG,   msm_ioctl_perfcntr_config,    DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(MSM_REGISTER_EVENT,   msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(MSM_DEREGISTER_EVENT, msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(MSM_RMFB2,           msm_ioctl_rmfb2,        DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(MSM_POWER_CTRL,      msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(MSM_DISPLAY_HINT,    msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(MSM_EARLY_EPT,       msm_ioctl_sde_noop,     DRM_RENDER_ALLOW),
 };
+
+#ifdef CONFIG_DRM_MSM_SDE_COMPAT
+/*
+ * Vendor SDE ioctls are only exposed by the YLP-W00 display driver.  Keep
+ * this table in sync with the core ioctls above.
+ */
+static const struct drm_ioctl_desc msm_ylp_w00_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(MSM_GET_PARAM,    msm_ioctl_get_param,    DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_SET_PARAM,    msm_ioctl_set_param,    DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_GEM_NEW,      msm_ioctl_gem_new,      DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_GEM_INFO,     msm_ioctl_gem_info,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_GEM_CPU_PREP, msm_ioctl_gem_cpu_prep, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_GEM_CPU_FINI, msm_ioctl_gem_cpu_fini, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_GEM_SUBMIT,   msm_ioctl_gem_submit,   DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_WAIT_FENCE,   msm_ioctl_wait_fence,   DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_GEM_MADVISE,  msm_ioctl_gem_madvise,  DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_SUBMITQUEUE_NEW,   msm_ioctl_submitqueue_new,   DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_SUBMITQUEUE_CLOSE, msm_ioctl_submitqueue_close, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_SUBMITQUEUE_QUERY, msm_ioctl_submitqueue_query, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_VM_BIND,      msm_ioctl_vm_bind,      DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_PERFCNTR_CONFIG,   msm_ioctl_perfcntr_config,    DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_REGISTER_EVENT,   msm_sde_compat_ioctl_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_DEREGISTER_EVENT, msm_sde_compat_ioctl_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_RMFB2,           msm_sde_compat_ioctl_rmfb2,    DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_POWER_CTRL,      msm_sde_compat_ioctl_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_DISPLAY_HINT,    msm_sde_compat_ioctl_noop,     DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_EARLY_EPT,       msm_sde_compat_ioctl_noop,     DRM_RENDER_ALLOW),
+};
+#endif
 
 static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
 {
@@ -994,38 +938,13 @@ static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
 	drm_show_memory_stats(p, file);
 }
 
-/*
- * DRM_IOCTL_MSM_GET_PID encodes nr 0xa1, which is outside the driver ioctl
- * range and collides with the core MODE_GETCRTC ioctl (same type/nr,
- * different size/direction).  The vendor SDM userspace calls the exact
- * 0x800c64a1 command, so intercept it before drm_ioctl() routes it to the
- * core table.  It is only implemented on YLP-W00; reject it elsewhere rather
- * than letting it fall through to MODE_GETCRTC.
- */
-static long msm_ioctl_get_pid_user(struct file *filp, unsigned long arg)
-{
-	struct drm_msm_get_pid args;
-	int ret;
-
-	if (!msm_is_ylp_w00())
-		return -ENOTTY;
-
-	if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
-		return -EFAULT;
-	ret = drm_ioctl_kernel(filp, msm_ioctl_get_pid, &args,
-			       DRM_RENDER_ALLOW);
-	if (ret)
-		return ret;
-	if (copy_to_user((void __user *)arg, &args, sizeof(args)))
-		return -EFAULT;
-
-	return 0;
-}
-
 static long msm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	if (cmd == DRM_IOCTL_MSM_GET_PID)
-		return msm_ioctl_get_pid_user(filp, arg);
+	long ret;
+
+	ret = msm_sde_compat_ioctl(filp, cmd, arg);
+	if (ret != -ENOIOCTLCMD)
+		return ret;
 
 	return drm_ioctl(filp, cmd, arg);
 }
@@ -1034,8 +953,11 @@ static long msm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 static long msm_compat_ioctl(struct file *filp, unsigned int cmd,
 			     unsigned long arg)
 {
-	if (cmd == DRM_IOCTL_MSM_GET_PID)
-		return msm_ioctl_get_pid_user(filp, arg);
+	long ret;
+
+	ret = msm_sde_compat_ioctl(filp, cmd, arg);
+	if (ret != -ENOIOCTLCMD)
+		return ret;
 
 	return drm_compat_ioctl(filp, cmd, arg);
 }
@@ -1107,8 +1029,13 @@ static const struct drm_driver msm_ylp_w00_driver = {
 #endif
 	MSM_FBDEV_DRIVER_OPS,
 	.show_fdinfo        = msm_show_fdinfo,
+#ifdef CONFIG_DRM_MSM_SDE_COMPAT
+	.ioctls             = msm_ylp_w00_ioctls,
+	.num_ioctls         = ARRAY_SIZE(msm_ylp_w00_ioctls),
+#else
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
+#endif
 	.fops               = &fops,
 	.name               = "msm_drm",
 	.desc               = "MSM Snapdragon DRM",

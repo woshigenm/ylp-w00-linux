@@ -296,8 +296,9 @@ int msm_atomic_commit(struct drm_device *dev,
 	}
 
 	/*
-	 * Account for the SDE output/retire fences installed while parsing
-	 * this request before any wait can fail and abort the commit.
+	 * Optional SDE userspace fence timeline accounting; compiles out when
+	 * CONFIG_DRM_MSM_SDE_COMPAT is disabled.  The wait/commit-tail logic
+	 * below is generic and independent of the vendor compat layer.
 	 */
 	if (has_crtc)
 		msm_sde_compat_prepare_fence(dev);

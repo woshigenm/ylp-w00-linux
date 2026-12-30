@@ -139,7 +139,10 @@ msm-$(CONFIG_DRM_MSM_KMS) += \
 	msm_atomic_tracepoints.o \
 	msm_fb.o \
 	msm_kms.o \
+
+msm-$(CONFIG_DRM_MSM_SDE_COMPAT) += \
 	msm_sde_compat.o \
+	msm_sde_compat_ioctl.o
 
 msm-$(CONFIG_DRM_MSM_KMS_FBDEV) += msm_fbdev.o
 

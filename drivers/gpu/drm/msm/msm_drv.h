@@ -48,7 +48,9 @@ struct msm_rd_state;
 struct msm_gem_submit;
 struct msm_fence_context;
 struct msm_disp_state;
+#ifdef CONFIG_DRM_MSM_SDE_COMPAT
 struct msm_sde_compat;
+#endif
 
 #define MAX_CRTCS      8
 
@@ -203,8 +205,10 @@ struct msm_drm_private {
 	 */
 	bool stall_enabled;
 
+#ifdef CONFIG_DRM_MSM_SDE_COMPAT
 	/* Qualcomm SDE DRM userspace compatibility properties */
 	struct msm_sde_compat *sde_compat;
+#endif
 };
 
 const struct msm_format *mdp_get_format(struct msm_kms *kms, uint32_t format, uint64_t modifier);

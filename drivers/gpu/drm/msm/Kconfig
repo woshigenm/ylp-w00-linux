@@ -76,6 +76,16 @@ config DRM_MSM_KMS_FBDEV
 	depends on DRM_MSM_KMS
 	select FB_SYSMEM_HELPERS
 
+config DRM_MSM_SDE_COMPAT
+	bool "Qualcomm SDE userspace ABI compatibility layer"
+	depends on DRM_MSM_KMS
+	default y
+	help
+	  Expose the Qualcomm SDE/SDM userspace compatibility properties,
+	  fence timeline and vendor ABI ioctls used by the Android SDM/HWC
+	  stack on YLP-W00.  Disable to build a pure upstream-aligned MSM
+	  DRM driver without the vendor compatibility layer.
+
 config DRM_MSM_MDSS
 	bool
 	depends on DRM_MSM
