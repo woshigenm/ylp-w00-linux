@@ -13,8 +13,6 @@
 #include <linux/kernel.h>
 #include <linux/interconnect.h>
 #include <linux/platform_device.h>
-#include <linux/pm_domain.h>
-#include <linux/suspend.h>
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
@@ -23,6 +21,7 @@
 #include <linux/usb.h>
 #include "core.h"
 #include "glue.h"
+#include "dwc3-qcom-ylp.h"
 
 /* USB QSCRATCH Hardware registers */
 #define QSCRATCH_HS_PHY_CTRL			0x10
@@ -85,17 +84,11 @@ struct dwc3_qcom {
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
-	bool			prepare_ref;
-	bool			keep_alive;
+	struct dwc3_qcom_ylp	ylp;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 
 	enum usb_role		current_role;
-};
-
-struct dwc3_qcom_hold {
-	struct notifier_block	nb;
-	struct dwc3_qcom	*qcom;
 };
 
 #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
@@ -238,56 +231,6 @@ static void dwc3_qcom_interconnect_exit(struct dwc3_qcom *qcom)
 static bool dwc3_qcom_is_host(struct dwc3_qcom *qcom)
 {
 	return qcom->dwc.xhci;
-}
-
-/*
- * Keep a bound peripheral gadget enumerated across s2idle. The DWC3 core and
- * PHY stay initialized and the USB GDSC must not be gated by genpd, otherwise
- * the host sees a disconnect until the next wakeup.
- */
-static bool dwc3_qcom_keep_gadget_alive(struct dwc3_qcom *qcom)
-{
-	struct dwc3 *dwc = &qcom->dwc;
-
-	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
-	       of_machine_is_compatible("honor,ylp-w00") &&
-	       !dwc3_qcom_is_host(qcom) &&
-	       (dwc->softconnect || dwc->connected || dwc->pending_events);
-}
-
-static int dwc3_qcom_genpd_keep(struct notifier_block *nb, unsigned long event,
-				void *data)
-{
-	struct dwc3_qcom_hold *hold = container_of(nb, struct dwc3_qcom_hold, nb);
-
-	if (event != GENPD_NOTIFY_PRE_OFF ||
-	    !dwc3_qcom_keep_gadget_alive(hold->qcom))
-		return NOTIFY_DONE;
-
-	return notifier_from_errno(-EBUSY);
-}
-
-static void dwc3_qcom_remove_hold(void *data)
-{
-	dev_pm_genpd_remove_notifier(data);
-}
-
-static int dwc3_qcom_add_hold(struct device *dev, struct dwc3_qcom *qcom)
-{
-	struct dwc3_qcom_hold *hold;
-	int ret;
-
-	hold = devm_kzalloc(dev, sizeof(*hold), GFP_KERNEL);
-	if (!hold)
-		return -ENOMEM;
-
-	hold->qcom = qcom;
-	hold->nb.notifier_call = dwc3_qcom_genpd_keep;
-	ret = dev_pm_genpd_add_notifier(dev, &hold->nb);
-	if (ret)
-		return ret;
-
-	return devm_add_action_or_reset(dev, dwc3_qcom_remove_hold, dev);
 }
 
 static enum usb_device_speed dwc3_qcom_read_usb2_speed(struct dwc3_qcom *qcom, int port_index)
@@ -445,8 +388,9 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (!qcom->is_suspended)
 		return 0;
 
-	if (of_machine_is_compatible("honor,ylp-w00") && !dev_pm_genpd_is_on(qcom->dev))
-		return -EIO;
+	ret = dwc3_qcom_ylp_resume_check(&qcom->ylp);
+	if (ret)
+		return ret;
 
 	if (dwc3_qcom_is_host(qcom) && wakeup)
 		dwc3_qcom_disable_interrupts(qcom);
@@ -831,12 +775,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
 	device_init_wakeup(&pdev->dev, wakeup_source);
 
-	if (of_machine_is_compatible("honor,ylp-w00")) {
-		ret = dwc3_qcom_add_hold(dev, qcom);
-		if (ret) {
-			dev_err_probe(dev, ret, "failed to keep USB powered during s2idle\n");
-			goto interconnect_exit;
-		}
+	ret = dwc3_qcom_ylp_init(&qcom->ylp, dev, &qcom->dwc);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to keep USB powered during s2idle\n");
+		goto interconnect_exit;
 	}
 
 	qcom->is_suspended = false;
@@ -875,26 +817,9 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
-	if (dwc3_qcom_keep_gadget_alive(qcom)) {
-		/*
-		 * The keepalive path leaves the DWC3/PHY powered and does not
-		 * soft-disconnect, but system suspend masks the non-wakeup DWC3
-		 * IRQ (no device-mode wake IRQ is armed). A host that already
-		 * enumerated the gadget would then time out on EP0 while the AP
-		 * sleeps and reset the port. Abort this s2idle attempt instead
-		 * so USB remains responsive; wall charging (not connected)
-		 * still enters s2idle through the keepalive path. Normally an
-		 * enumerated gadget is already rejected in ->prepare(), before
-		 * any device is suspended; keep this as a late safety net.
-		 */
-		if (dwc->connected) {
-			qcom->keep_alive = false;
-			return -EBUSY;
-		}
-		qcom->keep_alive = true;
-		return 0;
-	}
-	qcom->keep_alive = false;
+	if (dwc3_qcom_ylp_keep_gadget_alive(&qcom->ylp))
+		return dwc3_qcom_ylp_pm_suspend(&qcom->ylp);
+	qcom->ylp.keep_alive = false;
 
 	/* Never enter another disconnect after a failed wrapper resume. */
 	if (qcom->pm_suspended)
@@ -920,10 +845,8 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
-	if (qcom->keep_alive) {
-		qcom->keep_alive = false;
+	if (dwc3_qcom_ylp_keep_alive_leave(&qcom->ylp))
 		return 0;
-	}
 
 	ret = dwc3_qcom_resume(qcom, wakeup);
 	if (ret) {
@@ -931,7 +854,7 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 		 * The core resume callback did not run. A later runtime get
 		 * (including shutdown) must restore the wrapper before MMIO.
 		 */
-		dev_err(dev, "YLP block path=qscratch rc=%d\n", ret);
+		dwc3_qcom_ylp_report_resume_error(&qcom->ylp, ret);
 		pm_runtime_disable(dev);
 		pm_runtime_set_suspended(dev);
 		pm_runtime_enable(dev);
@@ -954,11 +877,7 @@ static void dwc3_qcom_complete(struct device *dev)
 
 	if (!qcom->is_suspended)
 		dwc3_pm_complete(dwc);
-	qcom->keep_alive = false;
-	if (qcom->prepare_ref) {
-		qcom->prepare_ref = false;
-		pm_runtime_put_autosuspend(dev);
-	}
+	dwc3_qcom_ylp_complete(&qcom->ylp);
 }
 
 static int dwc3_qcom_prepare(struct device *dev)
@@ -968,24 +887,24 @@ static int dwc3_qcom_prepare(struct device *dev)
 	int ret;
 
 	/*
-	 * Abort s2idle in the prepare phase while the peripheral gadget is
-	 * enumerated.  Returning -EBUSY later from dwc3_qcom_pm_suspend()
-	 * leaves LPI/SoundWire and other devices partially suspended and
-	 * resumed; that partial transition has been observed together with
-	 * an ADSP sensor I2C timeout and fatal error on YLP-W00, which in
-	 * turn blocks SCREEN_ON sensor registration for more than 10s.
-	 * Aborting here keeps all devices untouched so the next wakeup is
+	 * On YLP-W00, abort s2idle in the prepare phase while the peripheral
+	 * gadget is enumerated. Returning -EBUSY later from
+	 * dwc3_qcom_pm_suspend() leaves LPI/SoundWire and other devices
+	 * partially suspended and resumed; that partial transition has been
+	 * observed together with an ADSP sensor I2C timeout and fatal error,
+	 * which in turn blocks SCREEN_ON sensor registration for more than
+	 * 10s. Aborting here keeps all devices untouched so the next wakeup is
 	 * not delayed by a failed suspend/resume cycle.
 	 */
-	if (dwc3_qcom_keep_gadget_alive(qcom) && dwc->connected)
+	if (dwc3_qcom_ylp_prepare_abort(&qcom->ylp))
 		return -EBUSY;
 
 	/* Never issue a second disconnect against a clock-gated wrapper. */
-	if (of_machine_is_compatible("honor,ylp-w00")) {
+	if (dwc3_qcom_ylp_is_enabled(&qcom->ylp)) {
 		ret = pm_runtime_resume_and_get(dev);
 		if (ret < 0)
 			return ret;
-		qcom->prepare_ref = true;
+		qcom->ylp.prepare_ref = true;
 		return 0;
 	}
 	return dwc3_pm_prepare(dwc);
@@ -1000,8 +919,7 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
 	if (qcom->is_suspended)
 		return 0;
 
-	if (of_machine_is_compatible("honor,ylp-w00") &&
-	    (dwc->connected || dwc->pending_events))
+	if (dwc3_qcom_ylp_runtime_suspend_blocked(&qcom->ylp))
 		return -EBUSY;
 
 	ret = dwc3_runtime_suspend(&qcom->dwc);
