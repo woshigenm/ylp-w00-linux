@@ -126,7 +126,7 @@
 #define Q6PRM_LPASS_CLK_ID_VA_QAIF_IF0_IBIT		0x550
 #define Q6PRM_LPASS_CLK_ID_VA_QAIF_IF0_EBIT		0x551
 
-/* YLP-W00 VA TDM speaker link uses the QUIN TDM bit clock. */
+/* QUINARY TDM bit clock used by VA TDM speaker links. */
 #define Q6PRM_LPASS_CLK_ID_QUIN_TDM_IBIT		0x208
 
 #define Q6PRM_LPASS_CLK_SRC_INTERNAL	1

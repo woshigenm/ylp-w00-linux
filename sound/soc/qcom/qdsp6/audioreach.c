@@ -14,7 +14,7 @@
 
 /*
  * Generic TDM interface support. The TDM sink/source media-format path
- * must also send TDM_LANE_CFG. Stock YLP-W00 calibration tags the TDM
+ * must also send TDM_LANE_CFG. Some stock calibration tags the TDM
  * sink with lane_mask=1, so default to lane 1 when the topology does not
  * provide AR_TKN_U32_MODULE_ACTIVE_LANE_MASK.
  */
