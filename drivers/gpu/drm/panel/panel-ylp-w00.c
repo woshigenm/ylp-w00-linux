@@ -368,7 +368,7 @@ int ylp_panel_set_mode(const struct drm_display_mode *mode)
 		return -EINVAL;
 
 	WRITE_ONCE(ctx->target_fps, fps);
-	dev_info(ctx->panel.dev, "mode %s -> %uHz\n", mode->name, fps);
+	dev_dbg(ctx->panel.dev, "mode %s -> %uHz\n", mode->name, fps);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ylp_panel_set_mode);
@@ -410,7 +410,7 @@ int ylp_panel_set_mode_cmd(const struct drm_display_mode *mode)
 
 	WRITE_ONCE(ctx->cmd_group, group);
 	WRITE_ONCE(ctx->target_fps, fps);
-	dev_info(ctx->panel.dev, "sent %ufps command (live)\n", fps);
+	dev_dbg(ctx->panel.dev, "sent %ufps command (live)\n", fps);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ylp_panel_set_mode_cmd);
@@ -498,7 +498,7 @@ static int ylp_panel_enable(struct drm_panel *panel)
 		dev_err(panel->dev, "failed to send %ufps command: %d\n",
 			fps, ret);
 	else
-		dev_info(panel->dev, "sent %ufps command\n", fps);
+		dev_dbg(panel->dev, "sent %ufps command\n", fps);
 
 	WRITE_ONCE(ctx->cmd_group, ylp_fps_cmd_group(fps));
 	WRITE_ONCE(ctx->enabled, true);
