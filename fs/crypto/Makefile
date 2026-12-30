@@ -3,6 +3,7 @@ obj-$(CONFIG_FS_ENCRYPTION)	+= fscrypto.o
 
 fscrypto-y := crypto.o \
 	      fname.o \
+	      fscrypt-android-compat.o \
 	      hkdf.o \
 	      hooks.o \
 	      keyring.o \

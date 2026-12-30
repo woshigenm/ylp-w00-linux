@@ -9,6 +9,7 @@
 #include <linux/blk-crypto.h>
 #include <linux/device-mapper.h>
 #include <linux/hex.h>
+#include <linux/kconfig.h>
 #include <linux/module.h>
 #include <linux/string.h>
 
@@ -17,19 +18,17 @@
 /*
  * A bio that carries an encryption context but wasn't marked with
  * BIO_SKIP_DM_DEFAULT_KEY indicates a marking gap in the layer above.
- * Stable builds fail it with DM_MAPIO_KILL.  Debug YLP-W00 builds default
+ * Stable builds fail it with DM_MAPIO_KILL.  When built with
+ * CONFIG_DM_DEFAULT_KEY_FAIL_OPEN_DEFAULT, debugging configurations default
  * to passing it through during bring-up; boot with
  * dm_default_key.fail_open=0 (or write 0 to
  * /sys/module/dm_default_key/parameters/fail_open) to force strict behavior.
  */
-#ifdef CONFIG_YLP_W00_DEBUG
-static bool default_key_fail_open = true;
-#else
-static bool default_key_fail_open;
-#endif
+static bool default_key_fail_open =
+	IS_ENABLED(CONFIG_DM_DEFAULT_KEY_FAIL_OPEN_DEFAULT);
 module_param_named(fail_open, default_key_fail_open, bool, 0644);
 MODULE_PARM_DESC(fail_open,
-		 "Pass through unmarked crypto-context bios instead of failing them (default: false, or true with CONFIG_YLP_W00_DEBUG)");
+		 "Pass through unmarked crypto-context bios (default: false or Kconfig fail-open)");
 
 /* Limit the number of stack traces dumped for unmarked bios. */
 static atomic_t default_key_unmarked = ATOMIC_INIT(0);

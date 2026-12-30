@@ -12,6 +12,8 @@
 #include <linux/siphash.h>
 #include <linux/blk-crypto.h>
 
+#include "fscrypt-android-compat.h"
+
 #define CONST_STRLEN(str)	(sizeof(str) - 1)
 
 #define FSCRYPT_FILE_NONCE_SIZE	16
@@ -478,11 +480,11 @@ struct fscrypt_master_key_secret {
 	bool			is_hw_wrapped;
 
 	/*
-	 * True if this key was added using the legacy Android-specific
-	 * __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED flag.  Such keys use the original
-	 * key identifier derivation context.
+	 * Legacy Android fscrypt_add_key_arg compatibility state, used to
+	 * select the original key identifier derivation context for keys added
+	 * through the legacy Android flag layout.
 	 */
-	bool			android_compat;
+	struct fscrypt_android_compat_key android_compat;
 
 	/*
 	 * Size of the key in bytes.  This remains set even if ->bytes was

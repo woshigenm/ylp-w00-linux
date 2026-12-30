@@ -335,6 +335,16 @@ config DM_DEFAULT_KEY
 	  which encrypts all data passing through it using blk-crypto inline
 	  encryption.  It is used for metadata encryption on Android devices.
 
+config DM_DEFAULT_KEY_FAIL_OPEN_DEFAULT
+	bool "Default to passing through unmarked crypto-context bios"
+	depends on DM_DEFAULT_KEY
+	help
+	  This development aid makes dm-default-key pass through bios that
+	  carry an encryption context but are missing
+	  BIO_SKIP_DM_DEFAULT_KEY instead of failing them.  It keeps bring-up
+	  systems usable while marking gaps are fixed.  Production builds
+	  should leave this disabled so marking gaps fail closed.
+
 config DM_SNAPSHOT
        tristate "Snapshot target"
        depends on BLK_DEV_DM

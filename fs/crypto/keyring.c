@@ -28,13 +28,6 @@
 
 #include "fscrypt_private.h"
 
-/*
- * Legacy Android hardware-wrapped key flag.  Android's struct
- * fscrypt_add_key_arg stores this in the final u32 before the raw key,
- * which in mainline's struct layout is the last element of __reserved[].
- */
-#define __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED	0x00000001
-
 /* The master encryption keys for a filesystem (->s_master_keys) */
 struct fscrypt_keyring {
 	/*
@@ -585,7 +578,8 @@ static int add_master_key(struct super_block *sb,
 			 * different key identifiers by deriving their key
 			 * identifiers using different KDF contexts.
 			 */
-			keyid_kdf_ctx = secret->android_compat ?
+			keyid_kdf_ctx =
+				fscrypt_android_compat_uses_raw_keyid_ctx(secret) ?
 				HKDF_CONTEXT_KEY_IDENTIFIER_FOR_RAW_KEY :
 				HKDF_CONTEXT_KEY_IDENTIFIER_FOR_HW_WRAPPED_KEY;
 		}
@@ -766,10 +760,9 @@ int fscrypt_ioctl_add_key(struct file *filp, void __user *_uarg)
 	if (!valid_key_spec(&arg.key_spec))
 		return -EINVAL;
 
-	/* The final reserved word is Android's legacy __flags field. */
-	if (memchr_inv(arg.__reserved, 0,
-		       sizeof(arg.__reserved) - sizeof(arg.__reserved[0])))
-		return -EINVAL;
+	err = fscrypt_android_compat_validate_add_key_reserved(&arg);
+	if (err)
+		return err;
 
 	/*
 	 * Only root can add keys that are identified by an arbitrary descriptor
@@ -782,18 +775,9 @@ int fscrypt_ioctl_add_key(struct file *filp, void __user *_uarg)
 
 	memset(&secret, 0, sizeof(secret));
 
-	{
-		u32 legacy_flags = arg.__reserved[ARRAY_SIZE(arg.__reserved) - 1];
-
-		if (legacy_flags) {
-			if (legacy_flags & ~__FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED)
-				return -EINVAL;
-			if (arg.flags & FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED)
-				return -EINVAL;
-			arg.flags |= FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
-			secret.android_compat = true;
-		}
-	}
+	err = fscrypt_android_compat_parse_add_key_arg(&arg, &secret);
+	if (err)
+		return err;
 
 	if (arg.flags) {
 		if (arg.flags & ~FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED)

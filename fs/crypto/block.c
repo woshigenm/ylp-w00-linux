@@ -232,11 +232,8 @@ void fscrypt_set_bio_crypt_ctx(struct bio *bio, const struct inode *inode,
 
 	if (!fscrypt_needs_contents_encryption(inode))
 		return;
-	/*
-	 * File contents are encrypted with the fscrypt key directly, so they
-	 * must bypass dm-default-key's metadata encryption.
-	 */
-	bio_set_flag(bio, BIO_SKIP_DM_DEFAULT_KEY);
+	/* File contents are encrypted with the fscrypt key directly. */
+	fscrypt_android_compat_mark_bio_skip_dm_default_key(bio);
 	ci = fscrypt_get_inode_info_raw(inode);
 
 	fscrypt_generate_dun(ci, pos, dun);
