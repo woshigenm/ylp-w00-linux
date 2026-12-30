@@ -11,6 +11,8 @@
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
+#include "btqca-internal.h"
+#include "btqca-ylp-w00.h"
 #include "btqca.h"
 
 int qca_read_soc_version(struct hci_dev *hdev, struct qca_btsoc_version *ver,
@@ -423,7 +425,7 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				 * enabling software inband sleep
 				 * onto controller side.
 				 */
-				if (soc_type != QCA_WCN7861)
+				if (btqca_ylp_w00_nvm_hci_byte0_ibs(soc_type))
 					tlv_nvm->data[0] |= 0x80;
 
 				/* UART Baud Rate */
@@ -436,8 +438,7 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				break;
 
 			case EDL_TAG_ID_DEEP_SLEEP:
-				/* WCN7861 stores the IBS enable bit in the second byte. */
-				if (soc_type == QCA_WCN7861) {
+				if (btqca_ylp_w00_nvm_deep_sleep_byte1_ibs(soc_type)) {
 					if (tag_len < 2)
 						return -EINVAL;
 					tlv_nvm->data[1] |= 0x01;
@@ -612,14 +613,12 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	if (ret)
 		goto out;
 
-	/* The Peach peripheral setup already switched the shared UART to the
-	 * 8 Mbps operating rate, so pacing every segment for a 115200-baud link
-	 * makes the rampatch download unnecessarily slow. Instead bound the
-	 * amount of unacknowledged patch data queued in the HCI UART and let the
-	 * final synchronous segment wait behind only a small window.
+	/* When the board setup already switched the shared UART to the
+	 * operating rate, bound the amount of unacknowledged patch data queued
+	 * in the HCI UART and let the final synchronous segment wait behind
+	 * only a small window.
 	 */
-	pace = soc_type == QCA_WCN7861 && config->type == ELF_TYPE_PATCH &&
-	       config->dnld_type == QCA_SKIP_EVT_VSE_CC;
+	pace = btqca_ylp_w00_patch_byte_pacing(soc_type, config);
 	if (pace) {
 		start_tx = READ_ONCE(hdev->stat.byte_tx);
 		deadline = jiffies + HCI_INIT_TIMEOUT;
@@ -649,7 +648,9 @@ static int qca_download_firmware(struct hci_dev *hdev,
 		/* 1 H4 type, 3-byte HCI command header, 2-byte EDL header. */
 		queued += segsize + 1 + HCI_COMMAND_HDR_SIZE + 2;
 		if (remain && (remain <= MAX_SIZE_PER_TLV_SEGMENT ||
-			       !((segment - data) % (32 * MAX_SIZE_PER_TLV_SEGMENT)))) {
+			       !((segment - data) %
+				 (BTQCA_YLP_W00_PATCH_WINDOW_SEGMENTS *
+				  MAX_SIZE_PER_TLV_SEGMENT)))) {
 			while (READ_ONCE(hdev->stat.byte_tx) - start_tx < queued) {
 				if (time_after_eq(jiffies, deadline)) {
 					bt_dev_err(hdev, "QCA patch TX stalled queued=%u sent=%u",
@@ -755,9 +756,9 @@ static int qca_check_bdaddr(struct hci_dev *hdev, const struct qca_fw_config *co
 	return 0;
 }
 
-static void qca_get_nvm_name_by_board(char *fwname, size_t max_size,
-		const char *stem, enum qca_btsoc_type soc_type,
-		struct qca_btsoc_version ver, u8 rom_ver, u16 bid)
+void qca_get_nvm_name_by_board(char *fwname, size_t max_size,
+			       const char *stem, enum qca_btsoc_type soc_type,
+			       struct qca_btsoc_version ver, u8 rom_ver, u16 bid)
 {
 	const char *variant;
 	const char *prefix;
@@ -830,6 +831,9 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		if (rlen > 4 && (!strcmp(rampatch_name + rlen - 4, ".mbn") ||
 				 !strcmp(rampatch_name + rlen - 4, ".elf")))
 			config.type = ELF_TYPE_PATCH;
+	} else if (btqca_ylp_w00_is_wcn7861(soc_type)) {
+		btqca_ylp_w00_rampatch_name(config.fwname, sizeof(config.fwname),
+					    rom_ver, &config.type);
 	} else {
 		switch (soc_type) {
 		case QCA_QCA2066:
@@ -874,12 +878,6 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 			snprintf(config.fwname, sizeof(config.fwname),
 				 "qca/hmtbtfw%02x.tlv", rom_ver);
 			break;
-		case QCA_WCN7861:
-			/* Brahma/YLP stock ships the patch as .mbn (ELF). */
-			config.type = ELF_TYPE_PATCH;
-			snprintf(config.fwname, sizeof(config.fwname),
-				 "qca/brhbtfw%02x.mbn", rom_ver);
-			break;
 		default:
 			snprintf(config.fwname, sizeof(config.fwname),
 				 "qca/rampatch_%08x.bin", soc_ver);
@@ -902,11 +900,11 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		snprintf(config.fwname, sizeof(config.fwname),
 			 "qca/hpbtfw%02x.tlv", rom_ver);
 		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
-	} else if (err < 0 && !rampatch_name && soc_type == QCA_WCN7861) {
-		/* Fall back to a TLV rampatch if the ELF image is absent. */
-		config.type = TLV_TYPE_PATCH;
-		snprintf(config.fwname, sizeof(config.fwname),
-			 "qca/brhbtfw%02x.tlv", rom_ver);
+	} else if (err < 0 && !rampatch_name &&
+		   btqca_ylp_w00_is_wcn7861(soc_type)) {
+		btqca_ylp_w00_rampatch_fallback_name(config.fwname,
+						     sizeof(config.fwname),
+						     rom_ver, &config.type);
 		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
 	}
 
@@ -920,7 +918,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	msleep(10);
 
 	if (soc_type == QCA_QCA2066 || soc_type == QCA_WCN7850 ||
-	    soc_type == QCA_WCN7861)
+	    btqca_ylp_w00_is_wcn7861(soc_type))
 		qca_read_fw_board_id(hdev, &boardid);
 
 	/* Download NVM configuration */
@@ -934,6 +932,9 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 			qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
 				 firmware_name, soc_type, ver, 0, boardid);
 		}
+	} else if (btqca_ylp_w00_is_wcn7861(soc_type)) {
+		btqca_ylp_w00_nvm_name(config.fwname, sizeof(config.fwname),
+				       &ver, rom_ver, boardid);
 	} else {
 		switch (soc_type) {
 		case QCA_QCA2066:
@@ -980,10 +981,6 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		case QCA_WCN7850:
 			qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
 				 "hmtnv", soc_type, ver, rom_ver, boardid);
-			break;
-		case QCA_WCN7861:
-			qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
-				 "brhbtnv", soc_type, ver, rom_ver, boardid);
 			break;
 		default:
 			snprintf(config.fwname, sizeof(config.fwname),
@@ -1098,6 +1095,6 @@ EXPORT_SYMBOL_GPL(qca_set_bdaddr);
 MODULE_AUTHOR("Ben Young Tae Kim <ytkim@qca.qualcomm.com>");
 MODULE_DESCRIPTION("Bluetooth support for Qualcomm Atheros family");
 MODULE_LICENSE("GPL");
-MODULE_FIRMWARE("qca/brhbtfw20.mbn");
-MODULE_FIRMWARE("qca/brhbtfw20.tlv");
-MODULE_FIRMWARE("qca/brhbtnv20.b34");
+MODULE_FIRMWARE(BTQCA_YLP_W00_FW_PATCH_MBN);
+MODULE_FIRMWARE(BTQCA_YLP_W00_FW_PATCH_TLV);
+MODULE_FIRMWARE(BTQCA_YLP_W00_FW_NVM);

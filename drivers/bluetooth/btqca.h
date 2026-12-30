@@ -5,6 +5,9 @@
  *  Copyright (c) 2015 The Linux Foundation. All rights reserved.
  */
 
+#ifndef BTQCA_H
+#define BTQCA_H
+
 #define EDL_PATCH_CMD_OPCODE		0xFC00
 #define EDL_NVM_ACCESS_OPCODE		0xFC0B
 #define EDL_WRITE_BD_ADDR_OPCODE	0xFC14
@@ -74,8 +77,6 @@ enum qca_baudrate {
 	QCA_BAUDRATE_1600000,
 	QCA_BAUDRATE_3200000,
 	QCA_BAUDRATE_3500000,
-	/* Brahma v2 uses Qualcomm vendor baud code 0x15 for 8 Mbaud. */
-	QCA_BAUDRATE_8000000	= 0x15,
 	QCA_BAUDRATE_AUTO	= 0xFE,
 	QCA_BAUDRATE_RESERVED
 };
@@ -206,3 +207,5 @@ static inline int qca_send_pre_shutdown_cmd(struct hci_dev *hdev)
 	return -EOPNOTSUPP;
 }
 #endif
+
+#endif /* BTQCA_H */
