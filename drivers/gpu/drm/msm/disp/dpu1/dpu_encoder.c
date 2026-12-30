@@ -12,9 +12,7 @@
 #include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/math.h>
-#include <linux/of.h>
 #include <linux/seq_file.h>
-#include <linux/ylp-panel.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_crtc.h>
@@ -24,6 +22,7 @@
 #include <drm/drm_framebuffer.h>
 
 #include "msm_drv.h"
+#include "msm_ylp_w00.h"
 #include "dpu_kms.h"
 #include "dpu_hwio.h"
 #include "dpu_hw_catalog.h"
@@ -1917,8 +1916,7 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 		 * YLP-W00's bonded video encoders share a CTL; flush it once and
 		 * only bump the second encoder's pending count.
 		 */
-		if (ctl == flushed_ctl &&
-		    of_machine_is_compatible("honor,ylp-w00")) {
+		if (ctl == flushed_ctl && msm_is_ylp_w00()) {
 			dpu_encoder_phys_inc_pending(phys);
 			continue;
 		}
@@ -2354,7 +2352,7 @@ static void dpu_encoder_update_timing(struct drm_encoder *drm_enc)
 		 * queue the panel timing-group command (hardware-scheduled to VFP),
 		 * then reprogram the DPU INTF timing before the shared CTL flush.
 		 */
-		ret = ylp_panel_set_mode_cmd(mode);
+		ret = msm_ylp_w00_panel_set_mode_cmd(mode);
 		if (ret)
 			DPU_ERROR_ENC(dpu_enc,
 				      "panel fps command failed: %d\n", ret);
@@ -2370,7 +2368,7 @@ static void dpu_encoder_update_timing(struct drm_encoder *drm_enc)
 			phys->ops.update_timing(phys, mode);
 		}
 	}
-	ylp_panel_set_mode(mode);
+	msm_ylp_w00_panel_set_mode(mode);
 }
 
 void dpu_encoder_complete_commit(struct drm_encoder *drm_enc)
@@ -2431,15 +2429,20 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 	}
 
 	if (dpu_enc->dsc) {
-		bool vid_mode = dpu_enc->cur_master &&
-				dpu_enc->cur_master->intf_mode == INTF_MODE_VIDEO;
+		struct dpu_encoder_phys *master = dpu_enc->cur_master;
+		bool vid_mode = master && master->intf_mode == INTF_MODE_VIDEO;
+		bool keep_dsc = false;
+
 		/*
 		 * Only skip re-programming on YLP-W00 (DPU 13+ video mode);
 		 * keep the generic upstream behaviour for every other board.
 		 */
-		bool keep_dsc = vid_mode && dpu_enc->cur_master &&
-				dpu_enc->cur_master->dpu_kms->catalog->mdss_ver->core_major_ver >= 13 &&
-				of_machine_is_compatible("honor,ylp-w00");
+		if (vid_mode) {
+			u32 core_major;
+
+			core_major = master->dpu_kms->catalog->mdss_ver->core_major_ver;
+			keep_dsc = msm_ylp_w00_dpu_keep_vid_dsc(core_major);
+		}
 
 		if (!keep_dsc || !dpu_enc->dsc_configured || needs_hw_reset ||
 		    dpu_enc->cur_master->enable_state != DPU_ENC_ENABLED) {

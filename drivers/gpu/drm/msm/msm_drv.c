@@ -24,6 +24,7 @@
 #include "msm_gem.h"
 #include "msm_gpu.h"
 #include "msm_kms.h"
+#include "msm_ylp_w00.h"
 
 /*
  * MSM driver version:
@@ -1006,7 +1007,7 @@ static long msm_ioctl_get_pid_user(struct file *filp, unsigned long arg)
 	struct drm_msm_get_pid args;
 	int ret;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!msm_is_ylp_w00())
 		return -ENOTTY;
 
 	if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
@@ -1093,7 +1094,7 @@ static const struct drm_driver msm_driver = {
 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
 };
 
-static const struct drm_driver msm_ylp_driver = {
+static const struct drm_driver msm_ylp_w00_driver = {
 	.driver_features    = DRIVER_FEATURES_KMS,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
@@ -1296,8 +1297,8 @@ static int msm_drm_bind(struct device *dev)
 
 	if (!priv->kms_init)
 		drv = &msm_gpu_driver;
-	else if (of_machine_is_compatible("honor,ylp-w00"))
-		drv = &msm_ylp_driver;
+	else if (msm_is_ylp_w00())
+		drv = &msm_ylp_w00_driver;
 	else if (msm_separate_gpu_kms_components())
 		drv = &msm_kms_driver;
 	else

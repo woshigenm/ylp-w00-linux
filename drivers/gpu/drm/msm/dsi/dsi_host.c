@@ -30,6 +30,7 @@
 #include "msm_dsc_helper.h"
 #include "msm_kms.h"
 #include "msm_gem.h"
+#include "msm_ylp_w00.h"
 #include "phy/dsi_phy.h"
 
 #define DSI_RESET_TOGGLE_DELAY_MS 20
@@ -820,12 +821,6 @@ static bool msm_dsi_host_version_geq(struct msm_dsi_host *msm_host,
 	       msm_host->cfg_hnd->minor >= minor);
 }
 
-static bool msm_dsi_host_is_ylp_w00(struct msm_dsi_host *msm_host)
-{
-	return msm_host->cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
-	       of_machine_is_compatible("honor,ylp-w00");
-}
-
 bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
@@ -868,7 +863,7 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 		data = DSI_VID_CFG1_RGB_SWAP(SWAP_RGB);
 		dsi_write(msm_host, REG_DSI_VID_CFG1, 0);
 		/* Match the YLP-W00 stock host: no video timing double-buffering. */
-		if (msm_dsi_host_is_ylp_w00(msm_host))
+		if (msm_ylp_w00_dsi_host_quirk(cfg_hnd->major))
 			dsi_write(msm_host, REG_DSI_DSI_TIMING_DB_MODE, 0);
 	} else {
 		/* Do not swap RGB colors */
@@ -951,7 +946,8 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 			lane_ctrl | DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST);
 	}
 
-	if ((flags & MIPI_DSI_MODE_VIDEO) && msm_dsi_host_is_ylp_w00(msm_host)) {
+	if ((flags & MIPI_DSI_MODE_VIDEO) &&
+	    msm_ylp_w00_dsi_host_quirk(cfg_hnd->major)) {
 		dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL, 0x3fd08);
 		dsi_write(msm_host, REG_DSI_MISR_VIDEO_CTRL, 0x10100);
 		dsi_write(msm_host, REG_DSI_DSI_TIMING_FLUSH, 1);
@@ -2004,8 +2000,7 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 	 * table for all other widgets.
 	 */
 	ret = drm_dsc_setup_rc_params(dsc,
-		(of_machine_is_compatible("honor,ylp-w00") &&
-		 dsc->dsc_version_minor >= 2) ?
+		msm_ylp_w00_dsc_rc_444(dsc->dsc_version_minor) ?
 		DRM_DSC_1_2_444 : DRM_DSC_1_1_PRE_SCR);
 	if (ret) {
 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");

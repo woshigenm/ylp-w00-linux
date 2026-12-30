@@ -8,7 +8,6 @@
 #include <linux/file.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
-#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -31,6 +30,7 @@
 #include "disp/dpu1/dpu_crtc.h"
 #include "msm_drv.h"
 #include "msm_sde_compat.h"
+#include "msm_ylp_w00.h"
 
 #define MSM_SDE_FENCE_OFFSET_MAX	1
 
@@ -560,7 +560,7 @@ static int sde_build_connector_capabilities(struct drm_device *dev,
 
 	len = scnprintf(buf, 2048,
 			"display type=primary\n"
-			"panel name=ylp-w00\n"
+			"panel name=%s\n"
 			"panel mode=video\n"
 			"dfps support=false\n"
 			"qsync support=false\n"
@@ -570,7 +570,8 @@ static int sde_build_connector_capabilities(struct drm_device *dev,
 			"max os brightness=2047\n"
 			"max panel backlight=4095\n"
 			"backlight type=wled\n"
-			"pixel_formats=");
+			"pixel_formats=",
+			msm_ylp_w00_panel_name());
 	for (i = 0; i < ARRAY_SIZE(fmt_tokens); i++)
 		len += scnprintf(buf + len, 2048 - len, "%s%s",
 				 i ? " " : "", fmt_tokens[i]);
@@ -586,23 +587,13 @@ static int sde_build_mode_properties(struct drm_device *dev,
 				     struct drm_property_blob **out)
 {
 	/*
-	 * Keep this order in sync with panel-ylp-w00's mode table: the
-	 * sde_drm userspace parser consumes one mode_info block per
-	 * connector mode in list order.
+	 * The board data helper keeps the mode list order in sync with
+	 * panel-ylp-w00's mode table: the sde_drm userspace parser consumes
+	 * one mode_info block per connector mode in list order.
 	 */
-	static const struct {
-		const char *name;
-		unsigned int clock;
-	} modes[] = {
-		{ "3200x2136x120vid", 998523 },
-		{ "3200x2136x165vid", 1200295 },
-		{ "3200x2136x144vid", 1102730 },
-		{ "3200x2136x90vid", 852294 },
-		{ "3200x2136x60vid", 998750 },
-		{ "3200x2136x48vid", 1102898 },
-		{ "3200x2136x30vid", 852164 },
-	};
-	unsigned int allowed = (1U << ARRAY_SIZE(modes)) - 1;
+	const struct msm_ylp_w00_mode *modes;
+	unsigned int num_modes;
+	unsigned int allowed;
 	size_t len = 0, cap = 4096;
 	char *buf;
 	unsigned int i;
@@ -612,7 +603,10 @@ static int sde_build_mode_properties(struct drm_device *dev,
 	if (!buf)
 		return -ENOMEM;
 
-	for (i = 0; i < ARRAY_SIZE(modes); i++) {
+	modes = msm_ylp_w00_modes(&num_modes);
+	allowed = (1U << num_modes) - 1;
+
+	for (i = 0; i < num_modes; i++) {
 		len += scnprintf(buf + len, cap - len,
 			"mode_name=%s\n"
 			"submode_idx=0\n"
@@ -799,7 +793,7 @@ int msm_sde_compat_init_plane(struct drm_plane *plane,
 	if (!dev || !plane)
 		return -EINVAL;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!msm_is_ylp_w00())
 		return 0;
 
 	ret = msm_sde_compat_ensure_props(dev);
@@ -846,7 +840,7 @@ int msm_sde_compat_init_crtc(struct drm_crtc *crtc)
 	if (!dev || !crtc)
 		return -EINVAL;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!msm_is_ylp_w00())
 		return 0;
 
 	ret = msm_sde_compat_ensure_props(dev);
@@ -1032,7 +1026,7 @@ int msm_sde_compat_init_connector(struct drm_connector *connector)
 	if (!dev || !connector)
 		return -EINVAL;
 
-	if (!of_machine_is_compatible("honor,ylp-w00"))
+	if (!msm_is_ylp_w00())
 		return 0;
 
 	ret = msm_sde_compat_ensure_props(dev);

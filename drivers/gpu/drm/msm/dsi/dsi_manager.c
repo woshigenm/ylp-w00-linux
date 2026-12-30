@@ -3,12 +3,11 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
-#include <linux/ylp-panel.h>
-
 #include "drm/drm_bridge_connector.h"
 
 #include "msm_kms.h"
 #include "msm_sde_compat.h"
+#include "msm_ylp_w00.h"
 #include "dsi.h"
 
 #define DSI_CLOCK_MASTER	DSI_0
@@ -411,7 +410,7 @@ static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 	if (is_bonded_dsi && other_dsi)
 		msm_dsi_host_set_display_mode(other_dsi->host, adjusted_mode);
 
-	ylp_panel_set_mode(adjusted_mode);
+	msm_ylp_w00_panel_set_mode(adjusted_mode);
 }
 
 static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,

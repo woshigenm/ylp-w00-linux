@@ -2,8 +2,6 @@
 /* Copyright (c) 2015-2018, 2020-2021 The Linux Foundation. All rights reserved.
  */
 
-#include <linux/of.h>
-
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include "dpu_encoder_phys.h"
 #include "dpu_hw_interrupts.h"
@@ -13,6 +11,7 @@
 #include "dpu_trace.h"
 #include "disp/msm_disp_snapshot.h"
 #include "msm_dsc_helper.h"
+#include "msm_ylp_w00.h"
 
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_managed.h>
@@ -719,8 +718,7 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	 * timing engine has stopped so the still-running master scanout is
 	 * not reset underneath.  Keep the generic behaviour elsewhere.
 	 */
-	if (dpu_encoder_phys_vid_is_master(phys_enc) ||
-	    !of_machine_is_compatible("honor,ylp-w00"))
+	if (dpu_encoder_phys_vid_is_master(phys_enc) || !msm_is_ylp_w00())
 		dpu_encoder_helper_phys_cleanup(phys_enc);
 	phys_enc->enable_state = DPU_ENC_DISABLED;
 }
