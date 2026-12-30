@@ -27,6 +27,8 @@
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
+#include "qcom-vadc-honor.h"
+
 #define ADC5_GEN3_VADC_SDAM			0x0
 
 struct adc5_chip;
@@ -610,16 +612,11 @@ static int adc5_gen3_get_fw_channel_data(struct adc5_chip *adc,
 		prop->common_props.cal_method = ADC5_ABSOLUTE_CAL;
 
 	if (!fwnode_property_read_u32(fwnode, "qcom,scale-fn-type", &value)) {
-		switch (value) {
-		case 0x1c:
-			prop->common_props.scale_fn_type =
-				SCALE_HW_CALIB_THERM_100K_HONOR;
-			break;
-		default:
+		if (!qcom_vadc_honor_parse_scale_fn_type(value,
+							 &prop->common_props.scale_fn_type))
 			return dev_err_probe(dev, -EINVAL,
 					     "%s unsupported scale-fn-type %#x\n",
 					     name, value);
-		}
 	}
 
 	prop->adc_tm = fwnode_property_read_bool(fwnode, "qcom,adc-tm");
