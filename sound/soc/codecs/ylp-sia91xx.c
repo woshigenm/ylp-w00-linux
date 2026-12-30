@@ -56,7 +56,9 @@ struct ylp_pa {
 	struct mutex lock;
 	bool powered;
 	bool muted;
+	bool faulted;
 	u8 status;
+	unsigned int irq_fault_count;
 	int scene;
 	int id_val;
 };
@@ -64,6 +66,27 @@ struct ylp_pa {
 static DEFINE_MUTEX(ylp_shared_gpio_lock);
 static DEFINE_MUTEX(ylp_pa_probe_lock);
 static struct ylp_shared_gpio ylp_shared_gpios[YLP_PA_MAX_GPIO];
+
+static void __ylp_pa_power_off(struct ylp_pa *pa);
+
+/*
+ * The SIA interrupt is shared between several amplifiers (GPIO175 for the
+ * four SIA5118x, GPIO180 for the two SIA9196).  Vendor sia91xx_interrupt()
+ * acknowledges an active interrupt by writing low16(IntReg) to reg 0x09 after
+ * a 1-2 ms delay.  Fault bit semantics are not publicly documented, so an
+ * active interrupt is treated as a PA fault: latch it and park the amplifier
+ * in the proven-safe power-off state instead of continuing to drive the
+ * speaker.  Both actions can be disabled for staged bring-up.
+ */
+static bool ylp_pa_irq_ack = true;
+module_param_named(irq_ack, ylp_pa_irq_ack, bool, 0644);
+MODULE_PARM_DESC(irq_ack,
+		 "Acknowledge active SIA IRQ via reg 0x09 vendor sequence");
+
+static bool ylp_pa_irq_protect = true;
+module_param_named(irq_protect, ylp_pa_irq_protect, bool, 0644);
+MODULE_PARM_DESC(irq_protect,
+		 "Power off and latch fault on active SIA IRQ");
 
 static const char * const ylp_pa_mute_text[] = {
 	"Off", "On",
@@ -124,24 +147,21 @@ static int ylp_pa_reg_write(struct ylp_pa *pa, unsigned int reg,
 
 /*
  * Vendor sia91xx IRQ handler reads reg 0x0a (IntReg), reg 0x11 (mask) and
- * reg 0x08, logs a DSM event and writes reg 0x09 = low16(reg 0x0a).  Phase A
- * keeps this read/log-only: register bit semantics and any side effect of ack
- * write are not documented in vendor binaries, so do not write reg 0x09 until
- * validated with vendor/datasheet evidence.
+ * reg 0x08, then writes reg 0x09 = low16(reg 0x0a) after a 1-2 ms delay.
+ * On an active unmasked interrupt, latch the fault and power the amplifier
+ * off; subsequent playback is rejected until the user clears the fault via
+ * the "Fault Clear" control.  Other devices sharing the line see no active
+ * bit in their own (IntReg & IntMask) and stay silent.
  */
 static irqreturn_t ylp_pa_irq_handler(int irq, void *data)
 {
-	struct ylp_pa *pa = data;
-
-	if (!READ_ONCE(pa->powered))
-		return IRQ_NONE;
 	return IRQ_WAKE_THREAD;
 }
 
 static irqreturn_t ylp_pa_irq_thread(int irq, void *data)
 {
 	struct ylp_pa *pa = data;
-	unsigned int int_reg = 0, mask_reg = 0, info_reg = 0;
+	unsigned int int_reg = 0, mask_reg = 0, info_reg = 0, active;
 	int ret;
 
 	guard(mutex)(&pa->lock);
@@ -162,27 +182,41 @@ static irqreturn_t ylp_pa_irq_thread(int irq, void *data)
 				     pa->channel, ret);
 		return IRQ_HANDLED;
 	}
-	/*
-	 * The line is shared by all six amplifiers and the interrupt source is
-	 * not acknowledged here. Other devices' interrupts must not be logged as
-	 * amplifier errors.
-	 */
-	if ((int_reg & mask_reg) == 0) {
+	active = int_reg & mask_reg;
+	if (!active) {
 		dev_dbg_ratelimited(pa->dev,
 				    "ch%d no unmasked irq IntReg=0x%04x IntMask=0x%04x\n",
 				    pa->channel, int_reg, mask_reg);
 		return IRQ_HANDLED;
 	}
+
+	pa->irq_fault_count++;
 	ret = ylp_pa_reg_read(pa, 0x08, &info_reg);
-	if (ret) {
+	if (ret)
 		dev_warn_ratelimited(pa->dev,
 				     "ch%d irq read 0x08 failed: %d\n",
 				     pa->channel, ret);
-		return IRQ_HANDLED;
-	}
 	dev_warn_ratelimited(pa->dev,
-			     "ch%d irq IntReg=0x%04x IntMask=0x%04x Reg08=0x%04x (read-only)\n",
-			     pa->channel, int_reg, mask_reg, info_reg);
+			     "ch%d irq fault IntReg=0x%04x IntMask=0x%04x Reg08=0x%04x active=0x%04x count=%u\n",
+			     pa->channel, int_reg, mask_reg, info_reg, active,
+			     pa->irq_fault_count);
+
+	if (ylp_pa_irq_ack) {
+		/* Vendor sia91xx_interrupt(): sleep 1-2 ms then ack low16(IntReg). */
+		usleep_range(1000, 2000);
+		ret = ylp_pa_reg_write(pa, 0x09, int_reg & 0xffff);
+		if (ret)
+			dev_warn_ratelimited(pa->dev,
+					     "ch%d irq ack write 0x09=0x%04x failed: %d\n",
+					     pa->channel, int_reg & 0xffff, ret);
+	}
+	if (ylp_pa_irq_protect) {
+		pa->faulted = true;
+		dev_err(pa->dev,
+			"ch%d fault latched (active=0x%04x), powering off PA\n",
+			pa->channel, active);
+		__ylp_pa_power_off(pa);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -650,6 +684,91 @@ static int ylp_pa_type_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static int ylp_pa_fault_info(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 0x3;
+	return 0;
+}
+
+static int ylp_pa_fault_get(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
+	unsigned int fault = 0;
+
+	guard(mutex)(&pa->lock);
+	if (pa->faulted)
+		fault |= BIT(0);
+	if (pa->status & 0x01)
+		fault |= BIT(1);
+	ucontrol->value.integer.value[0] = fault;
+	return 0;
+}
+
+static int ylp_pa_fault_clear_info(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 1;
+	return 0;
+}
+
+static int ylp_pa_fault_clear_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] = 0;
+	return 0;
+}
+
+static int ylp_pa_fault_clear_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
+	unsigned int val = ucontrol->value.integer.value[0];
+
+	if (val > 1)
+		return -EINVAL;
+	guard(mutex)(&pa->lock);
+	if (!val || !pa->faulted)
+		return 0;
+	pa->faulted = false;
+	dev_info(pa->dev, "ch%d irq fault cleared\n", pa->channel);
+	return 1;
+}
+
+static int ylp_pa_irq_count_info(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 0x7fffffff;
+	return 0;
+}
+
+static int ylp_pa_irq_count_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct ylp_pa *pa = snd_soc_component_get_drvdata(component);
+	unsigned int count;
+
+	guard(mutex)(&pa->lock);
+	count = pa->irq_fault_count;
+	if (count > 0x7fffffffU)
+		count = 0x7fffffffU;
+	ucontrol->value.integer.value[0] = count;
+	return 0;
+}
+
 static int ylp_pa_mute_get(struct snd_kcontrol *kcontrol,
 			   struct snd_ctl_elem_value *ucontrol)
 {
@@ -731,7 +850,7 @@ static int ylp_pa_component_probe(struct snd_soc_component *component)
 
 	snd_soc_component_set_drvdata(component, pa);
 
-	ctrls = devm_kcalloc(dev, 4, sizeof(*ctrls), GFP_KERNEL);
+	ctrls = devm_kcalloc(dev, 7, sizeof(*ctrls), GFP_KERNEL);
 	if (!ctrls)
 		return -ENOMEM;
 
@@ -792,6 +911,38 @@ static int ylp_pa_component_probe(struct snd_soc_component *component)
 	ret = snd_soc_add_component_controls(component, &ctrls[3].kctl, 1);
 	if (ret)
 		return ret;
+
+	ctrls[4].kctl.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	ctrls[4].kctl.name = devm_kasprintf(dev, GFP_KERNEL,
+					    "Spkr_ch_%d Sipa Fault",
+					    pa->channel);
+	if (!ctrls[4].kctl.name)
+		return -ENOMEM;
+	ctrls[4].kctl.info = ylp_pa_fault_info;
+	ctrls[4].kctl.get = ylp_pa_fault_get;
+
+	ctrls[5].kctl.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	ctrls[5].kctl.name = devm_kasprintf(dev, GFP_KERNEL,
+					    "Spkr_ch_%d Sipa Fault Clear",
+					    pa->channel);
+	if (!ctrls[5].kctl.name)
+		return -ENOMEM;
+	ctrls[5].kctl.info = ylp_pa_fault_clear_info;
+	ctrls[5].kctl.get = ylp_pa_fault_clear_get;
+	ctrls[5].kctl.put = ylp_pa_fault_clear_put;
+
+	ctrls[6].kctl.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	ctrls[6].kctl.name = devm_kasprintf(dev, GFP_KERNEL,
+					    "Spkr_ch_%d Sipa IRQ Count",
+					    pa->channel);
+	if (!ctrls[6].kctl.name)
+		return -ENOMEM;
+	ctrls[6].kctl.info = ylp_pa_irq_count_info;
+	ctrls[6].kctl.get = ylp_pa_irq_count_get;
+
+	ret = snd_soc_add_component_controls(component, &ctrls[4].kctl, 3);
+	if (ret)
+		return ret;
 	return 0;
 }
 
@@ -803,6 +954,12 @@ static int ylp_pa_dai_startup(struct snd_pcm_substream *substream,
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
 	guard(mutex)(&pa->lock);
+	if (pa->faulted) {
+		dev_warn_ratelimited(pa->dev,
+				     "ch%d fault latched, refusing power on\n",
+				     pa->channel);
+		return -EIO;
+	}
 	if (pa->muted) {
 		dev_dbg(pa->dev, "ch%d muted, skip power on\n", pa->channel);
 		return 0;
@@ -845,6 +1002,11 @@ static int ylp_pa_dai_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	if (mute) {
 		if (pa->powered)
 			__ylp_pa_power_off(pa);
+	} else if (pa->faulted) {
+		dev_warn_ratelimited(pa->dev,
+				     "ch%d fault latched, refusing unmute\n",
+				     pa->channel);
+		return -EIO;
 	} else if (!pa->powered) {
 		return __ylp_pa_power_on(pa);
 	}
@@ -1067,7 +1229,7 @@ static int ylp_pa_i2c_probe(struct i2c_client *client)
 				 pa->channel, pa->irq, ret);
 		else
 			dev_info(dev,
-				 "ch%d irq %d registered (shared, read-only telemetry)\n",
+				 "ch%d irq %d registered (shared, fault protection)\n",
 				 pa->channel, pa->irq);
 	}
 
