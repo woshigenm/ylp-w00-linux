@@ -282,13 +282,20 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 	name = kstrdup(page, GFP_KERNEL);
 	if (!name)
 		return -ENOMEM;
-	if (name[len - 1] == '\n')
+	if (len && name[len - 1] == '\n')
 		name[len - 1] = '\0';
 
 	mutex_lock(&gi->lock);
 
-	if (!strlen(name)) {
+	/*
+	 * Android init.rc writes "none" to detach the gadget, while legacy
+	 * users write an empty string.  Accept both spellings; an already
+	 * unbound gadget is treated as success so the action is idempotent.
+	 */
+	if (!strlen(name) || !strcmp(name, "none")) {
 		ret = unregister_gadget(gi);
+		if (ret == -ENODEV)
+			ret = 0;
 		if (ret)
 			goto err;
 		kfree(name);
