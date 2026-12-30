@@ -23,9 +23,9 @@ struct iris_core;
  * @ipsc_properties_set: boolean to set ipsc properties to fw
  * @opsc_properties_set: boolean to set opsc properties to fw
  * @output_stopping: capture STOP command is awaiting its response
- * @bitstream_change_pending: bitstream SETTINGS_CHANGE awaits the paired raw event
- * @raw_change_pending: raw SETTINGS_CHANGE awaits the paired bitstream event
- * @src_change_done: completed when a paired SETTINGS_CHANGE is observed
+ * @src_change_bitstream_count: bitstream SETTINGS_CHANGE events observed
+ * @src_change_raw_count: raw SETTINGS_CHANGE events observed
+ * @src_change_done: completed when pending SETTINGS_CHANGE pairs are complete
  * @hfi_frame_info: structure of frame info
  * @src_subcr_params: subscription params to fw on input port
  * @dst_subcr_params: subscription params to fw on output port
@@ -36,8 +36,8 @@ struct iris_inst_hfi_gen2 {
 	bool				ipsc_properties_set;
 	bool				opsc_properties_set;
 	bool				output_stopping;
-	bool				bitstream_change_pending;
-	bool				raw_change_pending;
+	u32				src_change_bitstream_count;
+	u32				src_change_raw_count;
 	struct completion		src_change_done;
 	struct iris_hfi_frame_info	hfi_frame_info;
 	struct hfi_subscription_params	src_subcr_params;

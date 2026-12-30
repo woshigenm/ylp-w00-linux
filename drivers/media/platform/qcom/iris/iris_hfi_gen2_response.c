@@ -233,6 +233,7 @@ static int iris_hfi_gen2_handle_session_info(struct iris_inst *inst,
 static int iris_hfi_gen2_handle_session_error(struct iris_inst *inst,
 					      struct iris_hfi_packet *pkt)
 {
+	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
 	struct iris_core *core = inst->core;
 	char *error;
 
@@ -266,6 +267,10 @@ static int iris_hfi_gen2_handle_session_error(struct iris_inst *inst,
 	dev_err(core->dev, "session error received %#x: %s\n", pkt->type, error);
 	iris_vb2_queue_error(inst);
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
+	inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
+	inst_hfi_gen2->src_change_bitstream_count = 0;
+	inst_hfi_gen2->src_change_raw_count = 0;
+	complete(&inst_hfi_gen2->src_change_done);
 
 	return 0;
 }
@@ -306,6 +311,12 @@ static int iris_hfi_gen2_handle_system_init(struct iris_core *core,
 static void iris_hfi_gen2_handle_session_close(struct iris_inst *inst,
 					       struct iris_hfi_packet *pkt)
 {
+	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
+
+	inst_hfi_gen2->src_change_bitstream_count = 0;
+	inst_hfi_gen2->src_change_raw_count = 0;
+	complete(&inst_hfi_gen2->src_change_done);
+
 	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		return;
@@ -716,12 +727,11 @@ static int iris_hfi_gen2_handle_src_change(struct iris_inst *inst,
 	int ret;
 
 	if (pkt->port == HFI_PORT_RAW) {
-		if (inst_hfi_gen2->bitstream_change_pending) {
-			inst_hfi_gen2->bitstream_change_pending = false;
+		inst_hfi_gen2->src_change_raw_count++;
+		if (inst_hfi_gen2->src_change_bitstream_count &&
+		    inst_hfi_gen2->src_change_raw_count ==
+		    inst_hfi_gen2->src_change_bitstream_count)
 			complete(&inst_hfi_gen2->src_change_done);
-		} else {
-			inst_hfi_gen2->raw_change_pending = true;
-		}
 		return 0;
 	}
 
@@ -732,13 +742,7 @@ static int iris_hfi_gen2_handle_src_change(struct iris_inst *inst,
 	if (ret)
 		return ret;
 
-	if (inst_hfi_gen2->raw_change_pending) {
-		inst_hfi_gen2->raw_change_pending = false;
-		complete(&inst_hfi_gen2->src_change_done);
-	} else {
-		reinit_completion(&inst_hfi_gen2->src_change_done);
-		inst_hfi_gen2->bitstream_change_pending = true;
-	}
+	inst_hfi_gen2->src_change_bitstream_count++;
 
 	iris_hfi_gen2_read_input_subcr_params(inst);
 	iris_vdec_src_change(inst);
