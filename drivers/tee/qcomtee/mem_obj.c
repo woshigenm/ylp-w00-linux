@@ -11,6 +11,7 @@
 #include <linux/mm.h>
 
 #include "qcomtee.h"
+#include "qcomtee_compat.h"
 
 /**
  * DOC: Memory and Mapping Objects

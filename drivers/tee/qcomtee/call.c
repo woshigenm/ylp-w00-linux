@@ -11,6 +11,7 @@
 #include <linux/xarray.h>
 
 #include "qcomtee.h"
+#include "qcomtee_compat.h"
 
 struct qcomtee *qcomtee_global;
 struct device *qcomtee_dev;

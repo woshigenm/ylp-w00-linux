@@ -32,6 +32,7 @@
 #include <linux/smcinvoke.h>
 
 #include "qcomtee.h"
+#include "qcomtee_compat.h"
 
 #define SMCI_DEVICE_NAME	"smcinvoke"
 #define SMCI_USERSPACE_OBJ_NULL	SMCINVOKE_USERSPACE_OBJ_NULL

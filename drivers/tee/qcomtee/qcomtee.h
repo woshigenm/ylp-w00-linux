@@ -12,7 +12,6 @@
 #include "qcomtee_msg.h"
 #include "qcomtee_object.h"
 
-struct dma_buf;
 struct device;
 
 /* Flags relating to object reference. */
@@ -42,7 +41,6 @@ struct qcomtee {
 	u32 qtee_version;
 };
 
-extern struct qcomtee *qcomtee_global;
 extern struct device *qcomtee_dev;
 
 #ifdef CONFIG_YLP_W00_DEBUG
@@ -50,12 +48,6 @@ extern unsigned int qcomtee_debug_io;
 #else
 #define qcomtee_debug_io 0
 #endif
-
-int qcomtee_smcinvoke_register(void);
-void qcomtee_smcinvoke_unregister(void);
-
-struct qcomtee_object *qcomtee_mem_object_from_dma_buf(struct dma_buf *dma_buf);
-struct dma_buf *qcomtee_mem_object_dma_buf(struct qcomtee_object *object);
 
 void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic);
 struct qcomtee_object *qcomtee_idx_erase(struct qcomtee_object_invoke_ctx *oic,
