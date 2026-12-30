@@ -186,6 +186,7 @@ struct qca_data {
 	spinlock_t hci_ibs_lock;	/* HCI_IBS state lock	*/
 	u8 tx_ibs_state;	/* HCI_IBS transmit side power state*/
 	u8 rx_ibs_state;	/* HCI_IBS receive side power state */
+	bool rx_wake_pending;	/* controller WAKE_IND seen while suspended */
 	bool tx_vote;		/* Clock must be on for TX */
 	bool rx_vote;		/* Clock must be on for RX */
 	struct timer_list tx_idle_timer;
@@ -804,8 +805,11 @@ static void device_want_to_wakeup(struct hci_uart *hu)
 
 	qca->ibs_recv_wakes++;
 
-	/* Don't wake the rx up when suspending. */
+	/* Don't wake the rx up when suspending, but remember that the
+	 * controller is waiting for a WAKE_ACK so resume can acknowledge it.
+	 */
 	if (test_bit(QCA_SUSPENDING, &qca->flags)) {
+		qca->rx_wake_pending = true;
 		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 		return;
 	}
@@ -2690,6 +2694,7 @@ static void qca_power_off(struct hci_uart *hu)
 	qca_flush(hu);
 	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
 	qca->rx_ibs_state = HCI_IBS_RX_ASLEEP;
+	qca->rx_wake_pending = false;
 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 
 	/* Non-serdev device usually is powered by external power
@@ -3156,6 +3161,76 @@ static void qca_serdev_shutdown(struct serdev_device *serdev)
 	}
 }
 
+/*
+ * Leave the suspended IBS state and restart any wake transaction that was
+ * interrupted by system suspend or by an aborted suspend.  Commands queued
+ * while QCA_SUSPENDING was set, or a controller WAKE_IND that arrived during
+ * suspend, must not be abandoned: the host stack has a 5 s HCI command
+ * timeout and aborts if a command is never sent or an event is never read.
+ */
+static void qca_leave_suspend(struct hci_uart *hu)
+{
+	struct qca_data *qca = hu->priv;
+	struct sk_buff *skb;
+	unsigned long flags;
+	bool need_rx_wake = false;
+	bool need_awake = false;
+	bool need_tx = false;
+	bool rearm_idle = false;
+
+	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
+	clear_bit(QCA_SUSPENDING, &qca->flags);
+
+	if (qca->rx_wake_pending) {
+		qca->rx_wake_pending = false;
+		need_rx_wake = true;
+	}
+
+	if (test_bit(QCA_IBS_DISABLED, &qca->flags)) {
+		if (!skb_queue_empty(&qca->txq))
+			need_tx = true;
+	} else {
+		switch (qca->tx_ibs_state) {
+		case HCI_IBS_TX_ASLEEP:
+			if (!skb_queue_empty(&qca->tx_wait_q) ||
+			    !skb_queue_empty(&qca->txq)) {
+				while ((skb = skb_dequeue(&qca->txq)))
+					skb_queue_tail(&qca->tx_wait_q, skb);
+				qca->tx_ibs_state = HCI_IBS_TX_WAKING;
+				need_awake = true;
+			}
+			break;
+
+		case HCI_IBS_TX_WAKING:
+			need_awake = true;
+			break;
+
+		case HCI_IBS_TX_AWAKE:
+			if (!skb_queue_empty(&qca->txq))
+				need_tx = true;
+			rearm_idle = true;
+			break;
+
+		default:
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+
+	if (need_rx_wake)
+		device_want_to_wakeup(hu);
+
+	if (rearm_idle)
+		mod_timer(&qca->tx_idle_timer,
+			  jiffies + msecs_to_jiffies(qca->tx_idle_delay));
+
+	if (need_awake)
+		queue_work(qca->workqueue, &qca->ws_awake_device);
+
+	if (need_tx)
+		hci_uart_tx_wakeup(hu);
+}
+
 static int __maybe_unused qca_suspend(struct device *dev)
 {
 	struct serdev_device *serdev = to_serdev_device(dev);
@@ -3167,8 +3242,6 @@ static int __maybe_unused qca_suspend(struct device *dev)
 	int ret = 0;
 	u8 cmd;
 	unsigned long wait_timeout = 0;
-
-	set_bit(QCA_SUSPENDING, &qca->flags);
 
 	/* if BT SoC is running with default firmware then it does not
 	 * support in-band sleep
@@ -3183,6 +3256,8 @@ static int __maybe_unused qca_suspend(struct device *dev)
 	if (test_bit(QCA_BT_OFF, &qca->flags) &&
 	    !test_bit(QCA_SSR_TRIGGERED, &qca->flags))
 		return 0;
+
+	set_bit(QCA_SUSPENDING, &qca->flags);
 
 	if (test_bit(QCA_IBS_DISABLED, &qca->flags) ||
 	    test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
@@ -3212,10 +3287,20 @@ static int __maybe_unused qca_suspend(struct device *dev)
 
 	switch (qca->tx_ibs_state) {
 	case HCI_IBS_TX_WAKING:
+		/* Keep the wake transaction pending for resume.  Sending
+		 * SLEEP_IND here would strand tx_wait_q with commands that
+		 * were already accepted by the HCI stack.
+		 */
 		timer_delete(&qca->wake_retrans_timer);
-		fallthrough;
+		break;
+
 	case HCI_IBS_TX_AWAKE:
 		timer_delete(&qca->tx_idle_timer);
+
+		/* Do not announce sleep while frames are still queued. */
+		if (!skb_queue_empty(&qca->txq) ||
+		    !skb_queue_empty(&qca->tx_wait_q))
+			break;
 
 		serdev_device_write_flush(hu->serdev);
 		cmd = HCI_IBS_SLEEP_IND;
@@ -3265,7 +3350,7 @@ static int __maybe_unused qca_suspend(struct device *dev)
 	return 0;
 
 error:
-	clear_bit(QCA_SUSPENDING, &qca->flags);
+	qca_leave_suspend(hu);
 
 	return ret;
 }
@@ -3277,7 +3362,7 @@ static int __maybe_unused qca_resume(struct device *dev)
 	struct hci_uart *hu = &qcadev->serdev_hu;
 	struct qca_data *qca = hu->priv;
 
-	clear_bit(QCA_SUSPENDING, &qca->flags);
+	qca_leave_suspend(hu);
 
 	return 0;
 }
