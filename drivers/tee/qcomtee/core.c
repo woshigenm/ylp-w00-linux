@@ -14,6 +14,12 @@
 
 #include "qcomtee.h"
 
+#ifdef CONFIG_YLP_W00_DEBUG
+unsigned int qcomtee_debug_io;
+module_param_named(debug_io, qcomtee_debug_io, uint, 0644);
+MODULE_PARM_DESC(debug_io, "Dump IO/object arguments and qcomtee callback flow");
+#endif
+
 /* QTEE root object. */
 struct qcomtee_object qcomtee_object_root = {
 	.name = "root",

@@ -99,10 +99,6 @@ static atomic_t smci_invoke_seq = ATOMIC_INIT(0);
 static unsigned int debug_invoke;
 module_param(debug_invoke, uint, 0644);
 MODULE_PARM_DESC(debug_invoke, "Dump IB/OB buffers for 1-in/1-out invocations");
-
-unsigned int qcomtee_debug_io;
-module_param_named(debug_io, qcomtee_debug_io, uint, 0644);
-MODULE_PARM_DESC(debug_io, "Dump IO/object arguments and qcomtee callback flow");
 #else
 static const unsigned int debug_invoke;
 #endif
