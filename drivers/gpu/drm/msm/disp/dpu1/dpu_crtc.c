@@ -1956,22 +1956,6 @@ static int dpu_crtc_late_register(struct drm_crtc *crtc)
 	return _dpu_crtc_init_debugfs(crtc);
 }
 
-static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc,
-					struct drm_crtc_state *state,
-					struct drm_property *property,
-					uint64_t val)
-{
-	return msm_sde_compat_crtc_set_property(crtc, state, property, val);
-}
-
-static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc,
-					const struct drm_crtc_state *state,
-					struct drm_property *property,
-					uint64_t *val)
-{
-	return msm_sde_compat_crtc_get_property(crtc, state, property, val);
-}
-
 static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
@@ -1986,8 +1970,6 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.disable_vblank = msm_crtc_disable_vblank,
 	.get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
 	.get_vblank_counter = dpu_crtc_get_vblank_counter,
-	.atomic_set_property = dpu_crtc_atomic_set_property,
-	.atomic_get_property = dpu_crtc_atomic_get_property,
 };
 
 static const struct drm_crtc_helper_funcs dpu_crtc_helper_funcs = {

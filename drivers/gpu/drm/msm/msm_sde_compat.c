@@ -48,6 +48,24 @@ struct msm_sde_compat_conn_state {
 #define to_msm_sde_compat_conn_state(ptr) \
 	container_of(ptr, struct msm_sde_compat_conn_state, base)
 
+struct msm_sde_compat_crtc {
+	struct drm_crtc *crtc;
+	struct drm_crtc_funcs funcs;
+	struct list_head node;
+};
+
+/*
+ * Wrap the DPU CRTC state with the SDE compat property value so the vendor
+ * compatibility field stays out of struct dpu_crtc_state.
+ */
+struct msm_sde_compat_crtc_state {
+	struct dpu_crtc_state dpu;
+	u32 output_fence_offset;
+};
+
+#define to_msm_sde_compat_crtc_state(ptr) \
+	container_of(ptr, struct msm_sde_compat_crtc_state, dpu.base)
+
 struct msm_sde_compat {
 	struct drm_device *dev;
 
@@ -110,6 +128,7 @@ struct msm_sde_compat {
 	struct drm_property *conn_sv_bl_scale;
 	struct drm_property *conn_brightness;
 
+	struct list_head crtcs;
 	struct list_head conns;
 
 	struct list_head pending_fences;
@@ -359,6 +378,7 @@ static struct msm_sde_compat *msm_sde_compat_get(struct drm_device *dev)
 		return NULL;
 
 	c->dev = dev;
+	INIT_LIST_HEAD(&c->crtcs);
 	INIT_LIST_HEAD(&c->conns);
 	INIT_LIST_HEAD(&c->pending_fences);
 	spin_lock_init(&c->pending_lock);
@@ -830,10 +850,60 @@ int msm_sde_compat_init_plane(struct drm_plane *plane,
 	return 0;
 }
 
+static int msm_sde_compat_crtc_set_property(struct drm_crtc *crtc,
+					   struct drm_crtc_state *state,
+					   struct drm_property *property,
+					   uint64_t val);
+static int msm_sde_compat_crtc_get_property(struct drm_crtc *crtc,
+					   const struct drm_crtc_state *state,
+					   struct drm_property *property,
+					   uint64_t *val);
+
+static struct drm_crtc_state *
+msm_sde_compat_crtc_create_state(struct drm_crtc *crtc)
+{
+	struct msm_sde_compat_crtc_state *cstate;
+
+	cstate = kzalloc(sizeof(*cstate), GFP_KERNEL);
+	if (!cstate)
+		return ERR_PTR(-ENOMEM);
+
+	__drm_atomic_helper_crtc_state_init(&cstate->dpu.base, crtc);
+
+	return &cstate->dpu.base;
+}
+
+static struct drm_crtc_state *
+msm_sde_compat_crtc_duplicate_state(struct drm_crtc *crtc)
+{
+	struct msm_sde_compat_crtc_state *cstate, *old_cstate;
+
+	if (WARN_ON(!crtc->state))
+		return NULL;
+
+	old_cstate = to_msm_sde_compat_crtc_state(crtc->state);
+	cstate = kmemdup(old_cstate, sizeof(*old_cstate), GFP_KERNEL);
+	if (!cstate)
+		return NULL;
+
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->dpu.base);
+
+	return &cstate->dpu.base;
+}
+
+static void
+msm_sde_compat_crtc_destroy_state(struct drm_crtc *crtc,
+				  struct drm_crtc_state *state)
+{
+	__drm_atomic_helper_crtc_destroy_state(state);
+	kfree(to_msm_sde_compat_crtc_state(state));
+}
+
 int msm_sde_compat_init_crtc(struct drm_crtc *crtc)
 {
 	struct drm_device *dev = crtc->dev;
 	struct msm_sde_compat *c;
+	struct msm_sde_compat_crtc *cc;
 	struct drm_property_blob *blob;
 	int ret;
 
@@ -851,6 +921,42 @@ int msm_sde_compat_init_crtc(struct drm_crtc *crtc)
 	ret = sde_build_crtc_capabilities(dev, &blob);
 	if (ret)
 		return ret;
+
+	cc = devm_kzalloc(dev->dev, sizeof(*cc), GFP_KERNEL);
+	if (!cc) {
+		ret = -ENOMEM;
+		goto err_put_blob;
+	}
+
+	cc->crtc = crtc;
+	if (crtc->funcs)
+		cc->funcs = *crtc->funcs;
+
+	if (crtc->state) {
+		struct drm_crtc_state *old_state = crtc->state;
+		struct drm_crtc_state *new_state;
+
+		new_state = msm_sde_compat_crtc_create_state(crtc);
+		if (IS_ERR(new_state)) {
+			ret = PTR_ERR(new_state);
+			goto err_put_blob;
+		}
+
+		__drm_atomic_helper_crtc_duplicate_state(crtc, new_state);
+		crtc->state = new_state;
+		if (cc->funcs.atomic_destroy_state)
+			cc->funcs.atomic_destroy_state(crtc, old_state);
+		else
+			kfree(old_state);
+	}
+
+	cc->funcs.atomic_create_state = msm_sde_compat_crtc_create_state;
+	cc->funcs.atomic_duplicate_state = msm_sde_compat_crtc_duplicate_state;
+	cc->funcs.atomic_destroy_state = msm_sde_compat_crtc_destroy_state;
+	cc->funcs.atomic_set_property = msm_sde_compat_crtc_set_property;
+	cc->funcs.atomic_get_property = msm_sde_compat_crtc_get_property;
+	crtc->funcs = &cc->funcs;
+	list_add_tail(&cc->node, &c->crtcs);
 
 	drm_object_attach_property(&crtc->base, c->crtc_capabilities,
 				   blob->base.id);
@@ -876,6 +982,10 @@ int msm_sde_compat_init_crtc(struct drm_crtc *crtc)
 
 	DRM_DEBUG_KMS("sde-compat: crtc %s\n", crtc->name);
 	return 0;
+
+err_put_blob:
+	drm_property_blob_put(blob);
+	return ret;
 }
 
 static int msm_sde_compat_connector_set_prop(struct drm_connector *connector,
@@ -1217,12 +1327,13 @@ int msm_sde_compat_plane_get_property(struct drm_plane *plane,
 	return -EINVAL;
 }
 
-int msm_sde_compat_crtc_set_property(struct drm_crtc *crtc,
-				     struct drm_crtc_state *state,
-				     struct drm_property *property,
-				     uint64_t val)
+static int msm_sde_compat_crtc_set_property(struct drm_crtc *crtc,
+					   struct drm_crtc_state *state,
+					   struct drm_property *property,
+					   uint64_t val)
 {
-	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	struct msm_sde_compat_crtc_state *cstate =
+		to_msm_sde_compat_crtc_state(state);
 	struct drm_device *dev = crtc->dev;
 	struct msm_sde_compat *c = msm_sde_compat_get(dev);
 
@@ -1267,12 +1378,13 @@ int msm_sde_compat_crtc_set_property(struct drm_crtc *crtc,
 	return -EINVAL;
 }
 
-int msm_sde_compat_crtc_get_property(struct drm_crtc *crtc,
-				     const struct drm_crtc_state *state,
-				     struct drm_property *property,
-				     uint64_t *val)
+static int msm_sde_compat_crtc_get_property(struct drm_crtc *crtc,
+					   const struct drm_crtc_state *state,
+					   struct drm_property *property,
+					   uint64_t *val)
 {
-	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	const struct msm_sde_compat_crtc_state *cstate =
+		to_msm_sde_compat_crtc_state(state);
 	struct drm_device *dev = crtc->dev;
 	struct msm_sde_compat *c = msm_sde_compat_get(dev);
 
