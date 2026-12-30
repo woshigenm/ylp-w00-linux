@@ -2685,7 +2685,6 @@
 			#reset-cells = <1>;
 		};
 
-
 		videocc: clock-controller@20f0000 {
 			compatible = "qcom,kaanapali-videocc";
 			reg = <0x0 0x020f0000 0x0 0x10000>;
@@ -3005,7 +3004,6 @@
 			power-domains = <&gpucc GPU_CC_CX_GDSC>;
 			dma-coherent;
 		};
-
 
 		remoteproc_adsp: remoteproc@6800000 {
 			compatible = "qcom,kaanapali-adsp-pas", "qcom,sm8550-adsp-pas";
@@ -4365,8 +4363,6 @@
 
 				status = "disabled";
 			};
-
-
 		};
 
 		dispcc: clock-controller@9ba2000 {
