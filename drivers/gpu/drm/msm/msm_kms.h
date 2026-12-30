@@ -167,6 +167,7 @@ struct msm_kms {
 	struct msm_pending_timer pending_timers[MAX_CRTCS];
 
 	struct workqueue_struct *wq;
+	struct workqueue_struct *commit_wq;
 	struct msm_drm_thread event_thread[MAX_CRTCS];
 };
 
@@ -185,6 +186,13 @@ static inline int msm_kms_init(struct msm_kms *kms,
 	if (!kms->wq)
 		return -ENOMEM;
 
+	kms->commit_wq = alloc_ordered_workqueue("msm_atomic",
+						 WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	if (!kms->commit_wq) {
+		ret = -ENOMEM;
+		goto err_destroy_wq;
+	}
+
 	for (i = 0; i < ARRAY_SIZE(kms->pending_timers); i++) {
 		ret = msm_atomic_init_pending_timer(&kms->pending_timers[i], kms, i);
 		if (ret)
@@ -196,6 +204,9 @@ static inline int msm_kms_init(struct msm_kms *kms,
 err_destroy_timers:
 	while (i--)
 		msm_atomic_destroy_pending_timer(&kms->pending_timers[i]);
+	destroy_workqueue(kms->commit_wq);
+	kms->commit_wq = NULL;
+err_destroy_wq:
 	destroy_workqueue(kms->wq);
 	kms->wq = NULL;
 
@@ -209,6 +220,8 @@ static inline void msm_kms_destroy(struct msm_kms *kms)
 	for (i = 0; i < ARRAY_SIZE(kms->pending_timers); i++)
 		msm_atomic_destroy_pending_timer(&kms->pending_timers[i]);
 
+	destroy_workqueue(kms->commit_wq);
+	kms->commit_wq = NULL;
 	destroy_workqueue(kms->wq);
 	kms->wq = NULL;
 }

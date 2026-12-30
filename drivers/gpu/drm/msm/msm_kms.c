@@ -246,6 +246,7 @@ void msm_drm_kms_uninit(struct device *dev)
 	 * irq after uninstall has disabled it.
 	 */
 
+	flush_workqueue(kms->commit_wq);
 	flush_workqueue(kms->wq);
 
 	msm_drm_kms_destroy_event_threads(kms);

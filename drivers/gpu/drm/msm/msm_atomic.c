@@ -4,8 +4,13 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/completion.h>
+#include <linux/ktime.h>
+#include <linux/workqueue.h>
+
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_self_refresh_helper.h>
 #include <drm/drm_vblank.h>
 
 #include "msm_atomic_trace.h"
@@ -184,60 +189,159 @@ static unsigned get_crtc_mask(struct drm_atomic_commit *state)
 	return mask;
 }
 
+#define MSM_ATOMIC_PREV_COMMIT_TIMEOUT	(10 * HZ)
+
 /*
- * Wait for the previous commit on each affected CRTC to complete its flip
- * before queueing a new nonblocking commit. SDM treats -EBUSY from a
- * nonblocking commit as a fatal error and falls back to a null commit, so
- * serialize here like the downstream SDE commit path instead.
+ * Wait for a previous atomic commit to finish before queueing a new
+ * nonblocking commit. The previous commit's hardware programming must be
+ * complete before the new state can be swapped in, and SDM treats -EBUSY
+ * from a nonblocking commit as a fatal error and falls back to a null
+ * commit, so serialize here like the downstream SDE commit path instead.
+ *
+ * The timeout is only a safety net for a wedged display pipeline. Slow GPU
+ * input fences are waited for before a commit is queued, so they must never
+ * delay the previous commit's completion past this wait.
  */
-static void msm_atomic_wait_for_previous_commit(struct drm_atomic_commit *state)
+static int msm_atomic_wait_commit(struct drm_crtc *crtc,
+				  struct drm_crtc_commit *commit)
 {
-	struct drm_crtc_state *new_crtc_state;
-	struct drm_crtc *crtc;
-	int i;
+	long ret;
 
-	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
-		struct drm_crtc_commit *commit;
+	if (!commit)
+		return 0;
 
-		spin_lock(&crtc->commit_lock);
-		commit = list_first_entry_or_null(&crtc->commit_list,
-						  struct drm_crtc_commit,
-						  commit_entry);
-		if (commit)
-			drm_crtc_commit_get(commit);
-		spin_unlock(&crtc->commit_lock);
-
-		if (!commit)
-			continue;
-
-		if (!wait_for_completion_timeout(&commit->flip_done, HZ))
-			DRM_ERROR_RATELIMITED("%s: previous commit timed out\n",
-					      crtc->name);
-		drm_crtc_commit_put(commit);
+	ret = wait_for_completion_interruptible_timeout(&commit->hw_done,
+			MSM_ATOMIC_PREV_COMMIT_TIMEOUT);
+	if (ret == 0) {
+		DRM_ERROR_RATELIMITED("%s: previous commit hw_done timed out\n",
+				      crtc ? crtc->name : "unknown");
+		return -ETIMEDOUT;
+	} else if (ret < 0) {
+		return ret;
 	}
+
+	ret = wait_for_completion_interruptible_timeout(&commit->flip_done,
+			MSM_ATOMIC_PREV_COMMIT_TIMEOUT);
+	if (ret == 0) {
+		DRM_ERROR_RATELIMITED("%s: previous commit flip_done timed out\n",
+				      crtc ? crtc->name : "unknown");
+		return -ETIMEDOUT;
+	} else if (ret < 0) {
+		return ret;
+	}
+
+	return 0;
 }
+
+static int msm_atomic_wait_for_previous_commit(struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old_crtc_state;
+	struct drm_connector_state *old_conn_state;
+	struct drm_plane_state *old_plane_state;
+	struct drm_crtc *crtc;
+	struct drm_connector *connector;
+	struct drm_plane *plane;
+	int i, ret;
+
+	/*
+	 * setup_commit() and swap_state() check and wait for the commits of
+	 * the old CRTC, connector and plane states. Wait for them up front so
+	 * the nonblocking path never returns -EBUSY for an in-flight frame.
+	 */
+	for_each_old_crtc_in_state(state, crtc, old_crtc_state, i) {
+		ret = msm_atomic_wait_commit(crtc, old_crtc_state->commit);
+		if (ret)
+			return ret;
+	}
+	for_each_old_connector_in_state(state, connector, old_conn_state, i) {
+		ret = msm_atomic_wait_commit(old_conn_state->crtc,
+					     old_conn_state->commit);
+		if (ret)
+			return ret;
+	}
+	for_each_old_plane_in_state(state, plane, old_plane_state, i) {
+		ret = msm_atomic_wait_commit(old_plane_state->crtc,
+					     old_plane_state->commit);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static void msm_atomic_commit_work(struct work_struct *work);
 
 int msm_atomic_commit(struct drm_device *dev,
 		      struct drm_atomic_commit *state, bool nonblock)
 {
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_kms *kms = priv->kms;
 	struct drm_crtc_state *crtc_state;
 	struct drm_crtc *crtc;
 	bool has_crtc = false;
 	int i, ret;
 
-	if (nonblock)
-		msm_atomic_wait_for_previous_commit(state);
-
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
 		has_crtc = true;
 		break;
 	}
+
+	if (!nonblock || state->async_update) {
+		if (has_crtc)
+			msm_sde_compat_prepare_fence(dev);
+		ret = drm_atomic_helper_commit(dev, state, nonblock);
+		if (ret && has_crtc)
+			msm_sde_compat_abort_fence(dev);
+		return ret;
+	}
+
+	/*
+	 * Account for the SDE output/retire fences installed while parsing
+	 * this request before any wait can fail and abort the commit.
+	 */
 	if (has_crtc)
 		msm_sde_compat_prepare_fence(dev);
-	ret = drm_atomic_helper_commit(dev, state, nonblock);
-	if (ret && has_crtc)
-		msm_sde_compat_abort_fence(dev);
 
+	ret = msm_atomic_wait_for_previous_commit(state);
+	if (ret)
+		goto err_abort;
+
+	ret = drm_atomic_helper_setup_commit(state, true);
+	if (ret)
+		goto err_abort;
+
+	INIT_WORK(&state->commit_work, msm_atomic_commit_work);
+
+	ret = drm_atomic_helper_prepare_planes(dev, state);
+	if (ret)
+		goto err_abort;
+
+	/*
+	 * Wait for explicit SDM input fences and implicit framebuffer fences
+	 * before swapping state and queueing the commit tail. This keeps GPU
+	 * rendering latency out of the commit worker so the previous commit's
+	 * flip_done cannot stall behind a slow input fence.
+	 */
+	ret = drm_atomic_helper_wait_for_fences(dev, state, true);
+	if (ret) {
+		drm_atomic_helper_unprepare_planes(dev, state);
+		goto err_abort;
+	}
+
+	ret = drm_atomic_helper_swap_state(state, true);
+	if (ret) {
+		drm_atomic_helper_unprepare_planes(dev, state);
+		goto err_abort;
+	}
+
+	drm_atomic_commit_get(state);
+	queue_work(kms->commit_wq, &state->commit_work);
+
+	return 0;
+
+err_abort:
+	if (has_crtc)
+		msm_sde_compat_abort_fence(dev);
 	return ret;
 }
 
@@ -381,4 +485,34 @@ fallback:
 	drm_atomic_helper_cleanup_planes(dev, state);
 
 	trace_msm_atomic_commit_tail_finish(async, crtc_mask);
+}
+
+static void msm_atomic_commit_work(struct work_struct *work)
+{
+	struct drm_atomic_commit *state = container_of(work,
+			struct drm_atomic_commit, commit_work);
+	struct drm_device *dev = state->dev;
+	struct drm_crtc_state *new_crtc_state;
+	struct drm_crtc *crtc;
+	ktime_t start = ktime_get();
+	s64 commit_time_ms;
+	unsigned int i, new_self_refresh_mask = 0;
+
+	drm_atomic_helper_wait_for_fences(dev, state, false);
+	drm_atomic_helper_wait_for_dependencies(state);
+
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i)
+		if (new_crtc_state->self_refresh_active)
+			new_self_refresh_mask |= BIT(i);
+
+	msm_atomic_commit_tail(state);
+
+	commit_time_ms = ktime_ms_delta(ktime_get(), start);
+	if (commit_time_ms > 0)
+		drm_self_refresh_helper_update_avg_times(state,
+				(unsigned long)commit_time_ms,
+				new_self_refresh_mask);
+
+	drm_atomic_helper_commit_cleanup_done(state);
+	drm_atomic_commit_put(state);
 }
