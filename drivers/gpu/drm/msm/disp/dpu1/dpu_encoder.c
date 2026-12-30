@@ -2270,7 +2270,12 @@ static void dpu_encoder_wait_frame_start(struct drm_encoder *drm_enc)
 			line = phys->ops.get_line_count(phys);
 			if (line < 0)
 				continue;
-			for (tries = 0; tries < 15000; tries++) {
+			/*
+			 * Cover a full 30Hz frame (33.3ms) from any starting
+			 * line plus scheduling margin when the vblank wait path
+			 * is unavailable.
+			 */
+			for (tries = 0; tries < 30000; tries++) {
 				if ((line & 0xffff) < 8)
 					return;
 				udelay(2);
