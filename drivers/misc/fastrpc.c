@@ -229,11 +229,12 @@ struct fastrpc_buf_overlap {
 };
 
 struct fastrpc_buf {
-	struct fastrpc_user *fl;
 	struct dma_buf *dmabuf;
 	struct device *dev;
 	void *virt;
 	dma_addr_t dma_addr;
+	/* Handle from dma_alloc_coherent(), without the SID bits */
+	dma_addr_t dma_handle;
 	u64 size;
 	/* Lock for dma buf attachments */
 	struct mutex lock;
@@ -322,6 +323,8 @@ struct fastrpc_channel_ctx {
 	struct rpmsg_device *rpdev;
 	struct fastrpc_session_ctx session[FASTRPC_MAX_SESSIONS];
 	spinlock_t lock;
+	/* Serializes rpmsg_send() against channel removal */
+	struct mutex rpmsg_lock;
 	struct idr ctx_idr;
 	struct list_head users;
 	struct kref refcount;
@@ -375,14 +378,6 @@ struct fastrpc_user {
 	/* Reference count */
 	struct kref refcount;
 };
-
-/* Extract SMMU PA from consolidated IOVA */
-static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
-{
-	if (!cctx->soc_data->sid_pos)
-		return 0;
-	return iova & GENMASK_ULL(cctx->soc_data->sid_pos - 1, 0);
-}
 
 /*
  * Prepare the consolidated iova to send to DSP by prepending the SID
@@ -482,54 +477,24 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 	return ret;
 }
 
-static bool fastrpc_buf_device_alive(struct fastrpc_buf *buf)
-{
-	struct fastrpc_channel_ctx *cctx = buf->fl->cctx;
-	unsigned long flags;
-	bool rpdev_alive;
-
-	spin_lock_irqsave(&cctx->lock, flags);
-	rpdev_alive = cctx->rpdev != NULL;
-	spin_unlock_irqrestore(&cctx->lock, flags);
-
-	return rpdev_alive && device_is_bound(buf->dev);
-}
-
 static void fastrpc_buf_free(struct fastrpc_buf *buf)
 {
-	bool leaked = false;
-
 	if (!buf)
 		return;
 
 	/*
-	 * A DSP SSR removes the compute-cb device and its IOMMU dma_ops while
-	 * contexts/buffers may still be freed asynchronously or on fd close.
-	 * Freeing the IOVA through the unbound device turns it into a direct
-	 * physical address (bad page / reserved-memory corruption).  Leak the
-	 * coherent allocation in that rare teardown case instead of corrupting
-	 * memory; normal close paths still free immediately.  Hold device_lock
-	 * across the bound check and free so driver unbind cannot race the
-	 * dma_ops lookup.
+	 * Compute-cb devices outlive the rpmsg channel (they are destroyed
+	 * only at module exit), so their IOMMU domain and dma_ops remain
+	 * valid even when a buffer is freed after a DSP SSR or after the
+	 * fastrpc_user that allocated it has already been released.
 	 */
-	device_lock(buf->dev);
-	if (fastrpc_buf_device_alive(buf))
-		dma_free_coherent(buf->dev, buf->size, buf->virt,
-				  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
-	else
-		leaked = true;
-	device_unlock(buf->dev);
-
-	if (leaked)
-		dev_warn_ratelimited(buf->dev,
-				     "device removed; leaking %llu-byte DMA buffer\n",
-				     buf->size);
+	dma_free_coherent(buf->dev, buf->size, buf->virt, buf->dma_handle);
 	put_device(buf->dev);
 	kfree(buf);
 }
 
-static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
-			     u64 size, struct fastrpc_buf **obuf)
+static int __fastrpc_buf_alloc(struct device *dev, u64 size,
+			       struct fastrpc_buf **obuf)
 {
 	struct fastrpc_buf *buf;
 
@@ -541,7 +506,6 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	INIT_LIST_HEAD(&buf->node);
 	mutex_init(&buf->lock);
 
-	buf->fl = fl;
 	buf->virt = NULL;
 	buf->dma_addr = 0;
 	buf->size = size;
@@ -557,6 +521,7 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 		return -ENOMEM;
 	}
 
+	buf->dma_handle = buf->dma_addr;
 	*obuf = buf;
 
 	return 0;
@@ -568,7 +533,7 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	int ret;
 	struct fastrpc_buf *buf;
 
-	ret = __fastrpc_buf_alloc(fl, dev, size, obuf);
+	ret = __fastrpc_buf_alloc(dev, size, obuf);
 	if (ret)
 		return ret;
 
@@ -583,9 +548,21 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 static int fastrpc_remote_heap_alloc(struct fastrpc_user *fl, struct device *dev,
 				     u64 size, struct fastrpc_buf **obuf)
 {
-	struct device *rdev = &fl->cctx->rpdev->dev;
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct device *rdev;
+	int ret;
 
-	return  __fastrpc_buf_alloc(fl, rdev, size, obuf);
+	mutex_lock(&cctx->rpmsg_lock);
+	rdev = cctx->rpdev ? get_device(&cctx->rpdev->dev) : NULL;
+	mutex_unlock(&cctx->rpmsg_lock);
+	if (!rdev)
+		return -EPIPE;
+
+	/* __fastrpc_buf_alloc() takes its own reference on the device */
+	ret = __fastrpc_buf_alloc(rdev, size, obuf);
+	put_device(rdev);
+
+	return ret;
 }
 
 static void fastrpc_channel_ctx_free(struct kref *ref)
@@ -594,6 +571,7 @@ static void fastrpc_channel_ctx_free(struct kref *ref)
 
 	cctx = container_of(ref, struct fastrpc_channel_ctx, refcount);
 
+	mutex_destroy(&cctx->rpmsg_lock);
 	idr_destroy(&cctx->ctx_idr);
 	kfree(cctx);
 }
@@ -928,8 +906,7 @@ static int fastrpc_dma_buf_attach(struct dma_buf *dmabuf,
 		return -ENOMEM;
 
 	ret = dma_get_sgtable(buffer->dev, &a->sgt, buffer->virt,
-			      fastrpc_ipa_to_dma_addr(buffer->fl->cctx, buffer->dma_addr),
-			      buffer->size);
+			      buffer->dma_handle, buffer->size);
 	if (ret < 0) {
 		dev_err(buffer->dev, "failed to get scatterlist from DMA API\n");
 		kfree(a);
@@ -977,8 +954,8 @@ static int fastrpc_mmap(struct dma_buf *dmabuf,
 
 	dma_resv_assert_held(dmabuf->resv);
 
-	return dma_mmap_coherent(buf->dev, vma, buf->virt,
-				 fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr), size);
+	return dma_mmap_coherent(buf->dev, vma, buf->virt, buf->dma_handle,
+				 size);
 }
 
 static const struct dma_buf_ops fastrpc_dma_buf_ops = {
@@ -1398,6 +1375,7 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_user *fl = ctx->fl;
 	struct fastrpc_msg *msg = &ctx->msg;
+	struct rpmsg_device *rpdev;
 	int ret;
 
 	cctx = fl->cctx;
@@ -1414,7 +1392,15 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
 	fastrpc_context_get(ctx);
 
-	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
+	mutex_lock(&cctx->rpmsg_lock);
+	rpdev = cctx->rpdev;
+	if (!rpdev) {
+		mutex_unlock(&cctx->rpmsg_lock);
+		fastrpc_context_put(ctx);
+		return -EPIPE;
+	}
+	ret = rpmsg_send(rpdev->ept, (void *)msg, sizeof(*msg));
+	mutex_unlock(&cctx->rpmsg_lock);
 
 	if (ret)
 		fastrpc_context_put(ctx);
@@ -1498,7 +1484,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 	if (!fl->sctx)
 		return -EINVAL;
 
-	if (!fl->cctx->rpdev)
+	if (!READ_ONCE(fl->cctx->rpdev))
 		return -EPIPE;
 
 	if (handle == FASTRPC_INIT_HANDLE && !kernel) {
@@ -1595,7 +1581,7 @@ static bool is_session_rejected(struct fastrpc_user *fl, bool unsigned_pd_reques
 		 * that does not support unsigned PD offload
 		 */
 		if (!fl->cctx->unsigned_support || !unsigned_pd_request) {
-			dev_err(&fl->cctx->rpdev->dev, "Error: Untrusted application trying to offload to signed PD\n");
+			dev_err(fl->sctx->dev, "Error: Untrusted application trying to offload to signed PD\n");
 			return true;
 		}
 	}
@@ -1939,7 +1925,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 
 	fl->sctx = fastrpc_session_alloc(fl);
 	if (!fl->sctx) {
-		dev_err_ratelimited(&cctx->rpdev->dev, "No session available\n");
+		dev_err_ratelimited(fdevice->miscdev.this_device, "No session available\n");
 		mutex_destroy(&fl->mutex);
 		kfree(fl);
 		fastrpc_channel_ctx_put(cctx);
@@ -1971,6 +1957,8 @@ static int fastrpc_dmabuf_alloc(struct fastrpc_user *fl, char __user *argp)
 	exp_info.size = bp.size;
 	exp_info.flags = O_RDWR;
 	exp_info.priv = buf;
+	/* Exported dma-bufs can outlive the fastrpc file descriptor */
+	exp_info.owner = THIS_MODULE;
 	buf->dmabuf = dma_buf_export(&exp_info);
 	if (IS_ERR(buf->dmabuf)) {
 		err = PTR_ERR(buf->dmabuf);
@@ -2088,12 +2076,12 @@ static int fastrpc_get_info_from_kernel(struct fastrpc_ioctl_capability *cap,
 
 	err = fastrpc_get_info_from_dsp(fl, dsp_attributes, FASTRPC_MAX_DSP_ATTRIBUTES);
 	if (err == DSP_UNSUPPORTED_API) {
-		dev_info(&cctx->rpdev->dev,
+		dev_info(fl->sctx->dev,
 			 "Warning: DSP capabilities not supported\n");
 		kfree(dsp_attributes);
 		return -EOPNOTSUPP;
 	} else if (err) {
-		dev_dbg(&cctx->rpdev->dev, "Error: dsp information is incorrect err: %d\n", err);
+		dev_dbg(fl->sctx->dev, "Error: dsp information is incorrect err: %d\n", err);
 		kfree(dsp_attributes);
 		return err;
 	}
@@ -2148,7 +2136,7 @@ static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
 	cap.capability = 0;
 
 	if (cap.attribute_id >= FASTRPC_MAX_DSP_ATTRIBUTES) {
-		dev_err(&fl->cctx->rpdev->dev, "Error: invalid attribute: %d, err: %d\n",
+		dev_err(fl->sctx->dev, "Error: invalid attribute: %d, err: %d\n",
 			cap.attribute_id, err);
 		return -EOVERFLOW;
 	}
@@ -2673,15 +2661,16 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 }
 
 static const struct file_operations fastrpc_fops = {
+	.owner = THIS_MODULE,
 	.open = fastrpc_device_open,
 	.release = fastrpc_device_release,
 	.unlocked_ioctl = fastrpc_device_ioctl,
 	.compat_ioctl = fastrpc_device_ioctl,
 };
 
-static int fastrpc_cb_init(struct platform_device *pdev)
+static int fastrpc_cb_init(struct fastrpc_channel_ctx *cctx,
+			   struct platform_device *pdev)
 {
-	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_session_ctx *sess;
 	struct device *dev = &pdev->dev;
 	unsigned long flags;
@@ -2689,12 +2678,17 @@ static int fastrpc_cb_init(struct platform_device *pdev)
 	u32 sid = 0;
 	int rc;
 
-	cctx = dev_get_drvdata(dev->parent);
-	if (!cctx)
-		return -EINVAL;
-
 	if (of_property_read_u32(dev->of_node, "reg", &sid))
 		dev_info(dev, "FastRPC Session ID not specified in DT\n");
+
+	dma_bits = cctx->soc_data->dma_addr_bits_default;
+	if (cctx->domain_id == CDSP_DOMAIN_ID)
+		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
+	rc = dma_set_mask(dev, DMA_BIT_MASK(dma_bits));
+	if (rc) {
+		dev_err(dev, "%u-bit DMA enable failed\n", dma_bits);
+		return rc;
+	}
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	if (cctx->sesscount >= FASTRPC_MAX_SESSIONS) {
@@ -2702,30 +2696,18 @@ static int fastrpc_cb_init(struct platform_device *pdev)
 		dev_err(dev, "too many sessions\n");
 		return -ENOSPC;
 	}
-	dma_bits = cctx->soc_data->dma_addr_bits_default;
 	sess = &cctx->session[cctx->sesscount++];
 	sess->used = false;
 	sess->valid = true;
 	sess->dev = dev;
 	sess->sid = sid;
-
-	if (cctx->domain_id == CDSP_DOMAIN_ID)
-		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
-
 	spin_unlock_irqrestore(&cctx->lock, flags);
-	rc = dma_set_mask(dev, DMA_BIT_MASK(dma_bits));
-	if (rc) {
-		dev_err(dev, "%u-bit DMA enable failed\n", dma_bits);
-		return rc;
-	}
 
 	return 0;
 }
 
-static void fastrpc_cb_devices_destroy(struct rpmsg_device *rpdev)
+static void fastrpc_cb_sessions_invalidate(struct fastrpc_channel_ctx *cctx)
 {
-	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
-	struct device *rdev = &rpdev->dev;
 	unsigned long flags;
 	int i;
 
@@ -2733,58 +2715,77 @@ static void fastrpc_cb_devices_destroy(struct rpmsg_device *rpdev)
 	for (i = 0; i < cctx->sesscount; i++)
 		cctx->session[i].valid = false;
 	spin_unlock_irqrestore(&cctx->lock, flags);
-
-	device_for_each_child_reverse(rdev, NULL, of_platform_device_destroy);
 }
 
+/*
+ * Buffers allocated against a CB device, e.g. an exported dma-buf, the init
+ * memory of a fastrpc_user and invoke contexts, can outlive the channel that
+ * created the device: userspace may keep them across a remoteproc restart and
+ * only release them afterwards. Freeing them uses the device's IOMMU domain,
+ * which is torn down once the device is deleted, so a CB device is never
+ * destroyed along with its channel. It is created on the first probe of the
+ * channel, without a parent so that it doesn't hang off the rpmsg device,
+ * reused by every later probe and destroyed at module exit only.
+ */
 static int fastrpc_cb_devices_create(struct rpmsg_device *rpdev)
 {
+	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
 	struct device *rdev = &rpdev->dev;
 	struct platform_device *pdev;
 	struct device_node *np;
+	bool newly_created;
 	int err;
 
 	for_each_available_child_of_node(rdev->of_node, np) {
+		newly_created = false;
 		if (!of_device_is_compatible(np, "qcom,fastrpc-compute-cb"))
 			continue;
 
-		pdev = of_platform_device_create(np, NULL, rdev);
+		pdev = of_find_device_by_node(np);
+		if (pdev) {
+			/* Still registered, so the reference isn't needed */
+			put_device(&pdev->dev);
+			goto init;
+		}
+
+		pdev = of_platform_device_create(np, NULL, NULL);
 		if (!pdev) {
 			of_node_put(np);
-			fastrpc_cb_devices_destroy(rpdev);
+			fastrpc_cb_sessions_invalidate(cctx);
 			return -ENODEV;
 		}
+		newly_created = true;
 
 		/*
 		 * No driver binds to the CB devices, so the driver core never
-		 * runs dma_configure for them. Do it here so that dma-coherent,
-		 * dma-ranges and the IOMMU link are set up before the session
-		 * is used. A CB whose IOMMU setup failed is destroyed now,
-		 * instead of being left for the next IOMMU registration to
-		 * retry (and fail on), but does not fail the whole channel:
-		 * failing the probe makes the DSP reopen the channel in a loop.
+		 * runs platform_dma_configure() for them. Configure DMA
+		 * coherent/ranges and the IOMMU link explicitly before the
+		 * session is used. A CB whose IOMMU setup failed is destroyed
+		 * immediately; -EPROBE_DEFER is propagated so the probe retries.
 		 */
 		err = of_dma_configure(&pdev->dev, np, true);
 		if (!err && of_property_present(np, "iommus") &&
 		    !device_iommu_mapped(&pdev->dev))
 			err = -ENODEV;
 		if (err) {
+			of_platform_device_destroy(&pdev->dev, NULL);
 			if (err == -EPROBE_DEFER) {
 				of_node_put(np);
-				fastrpc_cb_devices_destroy(rpdev);
+				fastrpc_cb_sessions_invalidate(cctx);
 				return err;
 			}
 
 			dev_err(rdev, "skipping %pOF: failed to configure DMA/IOMMU: %d\n",
 				np, err);
-			of_platform_device_destroy(&pdev->dev, NULL);
 			continue;
 		}
-
-		err = fastrpc_cb_init(pdev);
+init:
+		err = fastrpc_cb_init(cctx, pdev);
 		if (err) {
+			if (newly_created)
+				of_platform_device_destroy(&pdev->dev, NULL);
 			of_node_put(np);
-			fastrpc_cb_devices_destroy(rpdev);
+			fastrpc_cb_sessions_invalidate(cctx);
 			return err;
 		}
 	}
@@ -3097,6 +3098,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	if (!data)
 		return -ENOMEM;
 
+	mutex_init(&data->rpmsg_lock);
+
 	if (vmcount) {
 		data->vmcount = vmcount;
 		for (i = 0; i < data->vmcount; i++) {
@@ -3190,19 +3193,24 @@ err_depopulate:
 	 * can hold a cctx reference. Drop only our reference instead of
 	 * freeing the context directly.
 	 */
+	mutex_lock(&data->rpmsg_lock);
 	spin_lock_irqsave(&data->lock, flags);
 	data->rpdev = NULL;
 	list_for_each_entry(user, &data->users, user)
 		fastrpc_notify_users(user);
 	spin_unlock_irqrestore(&data->lock, flags);
+	mutex_unlock(&data->rpmsg_lock);
 
-	of_platform_depopulate(rdev);
+	fastrpc_cb_sessions_invalidate(data);
+	dev_set_drvdata(&rpdev->dev, NULL);
 	fastrpc_remote_heap_release(data, rpdev);
 	fastrpc_channel_ctx_put(data);
 	return err;
 
 err_free_data:
+	dev_set_drvdata(&rpdev->dev, NULL);
 	fastrpc_remote_heap_release(data, rpdev);
+	mutex_destroy(&data->rpmsg_lock);
 	kfree(data);
 	return err;
 }
@@ -3220,15 +3228,18 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 		misc_deregister(&cctx->secure_fdevice->miscdev);
 
 	/* No invocations past this point */
+	mutex_lock(&cctx->rpmsg_lock);
 	spin_lock_irqsave(&cctx->lock, flags);
 	cctx->rpdev = NULL;
 	list_for_each_entry(user, &cctx->users, user)
 		fastrpc_notify_users(user);
 	spin_unlock_irqrestore(&cctx->lock, flags);
+	mutex_unlock(&cctx->rpmsg_lock);
 
 	fastrpc_remote_heap_release(cctx, rpdev);
 
-	fastrpc_cb_devices_destroy(rpdev);
+	fastrpc_cb_sessions_invalidate(cctx);
+	dev_set_drvdata(&rpdev->dev, NULL);
 
 	fastrpc_channel_ctx_put(cctx);
 }
@@ -3315,7 +3326,27 @@ static struct rpmsg_driver fastrpc_driver = {
 	},
 };
 
-module_rpmsg_driver(fastrpc_driver);
+static int fastrpc_cb_device_destroy(struct device *dev, void *data)
+{
+	if (of_device_is_compatible(dev->of_node, "qcom,fastrpc-compute-cb"))
+		of_platform_device_destroy(dev, NULL);
+
+	return 0;
+}
+
+static int __init fastrpc_init(void)
+{
+	return register_rpmsg_driver(&fastrpc_driver);
+}
+module_init(fastrpc_init);
+
+static void __exit fastrpc_exit(void)
+{
+	unregister_rpmsg_driver(&fastrpc_driver);
+	/* Exported dma-bufs and open fastrpc files pin the module, none is left */
+	device_for_each_child_reverse(&platform_bus, NULL, fastrpc_cb_device_destroy);
+}
+module_exit(fastrpc_exit);
 
 MODULE_DESCRIPTION("Qualcomm FastRPC");
 MODULE_LICENSE("GPL v2");
