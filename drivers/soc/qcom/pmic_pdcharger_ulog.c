@@ -123,7 +123,14 @@ static int pmic_pdcharger_ulog_rpmsg_callback(struct rpmsg_device *rpdev, void *
 		pmic_pdcharger_ulog_handle_message(pg, data, len);
 		break;
 	default:
-		dev_err(&pg->rpdev->dev, "Unknown opcode %u\n", opcode);
+		/*
+		 * The shared SoCCP log endpoint also carries unrelated
+		 * messages (for example opcode 0x205) that are not charger
+		 * ULog responses.  Keep them out of the kernel log to avoid
+		 * flooding dmesg during charging diagnostics.
+		 */
+		dev_dbg_ratelimited(&pg->rpdev->dev, "Unknown opcode %u\n",
+				    opcode);
 		break;
 	}
 
