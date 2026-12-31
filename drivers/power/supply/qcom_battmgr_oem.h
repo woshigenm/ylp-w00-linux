@@ -39,6 +39,7 @@ struct thermal_zone_device;
 #define YLP_OEM_CHG_TYPE_DCP	3
 #define YLP_OEM_REAL_TYPE_DCP	3
 #define YLP_OEM_REAL_TYPE_FCP	4
+#define YLP_OEM_REAL_TYPE_PD	6
 #define YLP_OEM_REAL_TYPE_OCP	7
 #define YLP_OEM_PAYLOAD_SIZE	96
 #define YLP_OEM_DC_DTS_SIZE	5676
@@ -97,6 +98,10 @@ struct qcom_battmgr_oem {
 	bool dc_auto_enabled;
 	bool dc_auto_sent;
 	u32 dc_auto_real_type;
+	u32 dc_auto_usb_type;
+	u32 dc_auto_volt_max;
+	u32 dc_auto_curr_max;
+	bool dc_auto_pd_capable;
 	u8 dc_prearm_state;
 	u8 dc_prearm_attempts;
 	int dc_prearm_rc;

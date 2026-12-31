@@ -59,6 +59,10 @@ static bool ylp_soccp_dc_auto = true;
 module_param_named(soccp_dc_auto, ylp_soccp_dc_auto, bool, 0444);
 MODULE_PARM_DESC(soccp_dc_auto, "Automatically send YLP-W00 DC sysfs state configs 12/13 after a DCP wall charger is detected (default: on)");
 
+static bool ylp_soccp_dc_auto_pd = true;
+module_param_named(soccp_dc_auto_pd, ylp_soccp_dc_auto_pd, bool, 0644);
+MODULE_PARM_DESC(soccp_dc_auto_pd, "Automatically send YLP-W00 DC sysfs state configs 12/13 on high-power PD/PD_PPS wall chargers (default: on)");
+
 static bool ylp_soccp_dc_prearm = true;
 module_param_named(soccp_dc_prearm, ylp_soccp_dc_prearm, bool, 0644);
 MODULE_PARM_DESC(soccp_dc_prearm, "Pre-arm OCP wall chargers with FCP enable (0x11c=1) then DCP type (0x107=3) before DC auto sync (default: on)");
@@ -2638,6 +2642,30 @@ static void qcom_battmgr_oem_dc_prearm_reset(struct qcom_battmgr *battmgr,
 			 "YLP OCP pre-arm overrides cleared\n");
 }
 
+static bool qcom_battmgr_oem_usb_type_is_pd(unsigned int usb_type)
+{
+	switch (usb_type) {
+	case POWER_SUPPLY_USB_TYPE_PD:
+	case POWER_SUPPLY_USB_TYPE_PD_DRP:
+	case POWER_SUPPLY_USB_TYPE_PD_PPS:
+	case POWER_SUPPLY_USB_TYPE_PD_SPR_AVS:
+	case POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Only enable SC/HSC on PD sources whose reported contract is in the
+ * high-voltage/high-current class (20 V/3 A or above).  Ordinary 5 V/9 V
+ * PD chargers stay on the firmware's default buck charging path.
+ */
+#define YLP_DC_PD_MIN_VOLT_MAX_UV	15000000
+#define YLP_DC_PD_MIN_CURR_MAX_UA	2500000
+#define YLP_USB_PROP_VOLT_MAX		2
+#define YLP_USB_PROP_CURR_MAX		4
+
 static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
@@ -2646,11 +2674,14 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	struct qcom_battmgr_oem *oem = &battmgr->oem;
 	unsigned long flags;
 	unsigned int online = 0, adap_type = 0, real_type = 0;
+	unsigned int volt_max = 0, curr_max = 0;
 	u8 reply[4];
 	u32 reply_size = 0;
 	bool ready, sent, dc_capable, prearm_enabled;
+	bool pd_type, pd_capable = false;
 	u32 session;
-	int ret_online, ret_type, ret_real, rc12, rc13, dc_rc;
+	int ret_online, ret_type, ret_real, ret_volt = 0, ret_curr = 0;
+	int rc12, rc13, dc_rc;
 	unsigned long delay = YLP_DC_AUTO_POLL_MS;
 
 	if (!oem->enabled || !oem->dc_auto_enabled)
@@ -2714,18 +2745,56 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 		real_type = 0;
 	}
 
+	/*
+	 * PD/PD_PPS wall chargers report real_type 6 and are not covered by
+	 * the DCP/FCP check below.  Query the negotiated contract so only
+	 * high-power PD sources (>= 15 V and >= 2.5 A capability) receive
+	 * the SC/HSC state configs.
+	 */
+	pd_type = qcom_battmgr_oem_usb_type_is_pd(adap_type);
+	if (READ_ONCE(ylp_soccp_dc_auto_pd) &&
+	    (pd_type || real_type == YLP_OEM_REAL_TYPE_PD)) {
+		mutex_lock(&battmgr->lock);
+		ret_volt = qcom_battmgr_request_property(battmgr,
+							 BATTMGR_USB_PROPERTY_GET,
+							 YLP_USB_PROP_VOLT_MAX, 0);
+		if (!ret_volt)
+			volt_max = battmgr->usb.voltage_max;
+		ret_curr = qcom_battmgr_request_property(battmgr,
+							 BATTMGR_USB_PROPERTY_GET,
+							 YLP_USB_PROP_CURR_MAX, 0);
+		if (!ret_curr)
+			curr_max = battmgr->usb.current_max;
+		mutex_unlock(&battmgr->lock);
+		if (!ret_volt && !ret_curr)
+			pd_capable = volt_max >= YLP_DC_PD_MIN_VOLT_MAX_UV &&
+				     curr_max >= YLP_DC_PD_MIN_CURR_MAX_UA;
+	}
+
 	spin_lock_irqsave(&oem->lock, flags);
 	if (oem->up) {
 		oem->dc_auto_real_type = real_type;
 		oem->dc_real_rc = ret_real;
+		oem->dc_auto_usb_type = adap_type;
+		oem->dc_auto_volt_max = volt_max;
+		oem->dc_auto_curr_max = curr_max;
+		oem->dc_auto_pd_capable = pd_capable;
 		if (ret_real)
 			oem->dc_real_fail++;
 	}
 	spin_unlock_irqrestore(&oem->lock, flags);
 
+	if ((pd_type || real_type == YLP_OEM_REAL_TYPE_PD) &&
+	    (ret_volt || ret_curr))
+		dev_warn_ratelimited(battmgr->dev,
+				     "YLP PD capability query failed: volt=%d curr=%d\n",
+				     ret_volt, ret_curr);
+
 	dc_capable = adap_type == POWER_SUPPLY_USB_TYPE_DCP ||
 		real_type == YLP_OEM_REAL_TYPE_DCP ||
-		real_type == YLP_OEM_REAL_TYPE_FCP;
+		real_type == YLP_OEM_REAL_TYPE_FCP ||
+		(READ_ONCE(ylp_soccp_dc_auto_pd) && pd_capable &&
+		 (pd_type || real_type == YLP_OEM_REAL_TYPE_PD));
 	if (!dc_capable) {
 		if (prearm_enabled && real_type == YLP_OEM_REAL_TYPE_OCP &&
 		    !qcom_battmgr_ylp_dc_guard_blocked(battmgr))
@@ -2780,8 +2849,8 @@ static void qcom_battmgr_oem_dc_work(struct work_struct *work)
 	} else {
 		delay = YLP_DC_AUTO_SENT_POLL_MS;
 		dev_info(battmgr->dev,
-			 "YLP SoCCP DC auto sync sent config 12/13 after charger detection (usb_type=%u real_type=%u)\n",
-			 adap_type, real_type);
+			 "YLP SoCCP DC auto sync sent config 12/13 after charger detection (usb_type=%u real_type=%u volt_max=%u curr_max=%u)\n",
+			 adap_type, real_type, volt_max, curr_max);
 	}
 
 reschedule:
@@ -2820,6 +2889,10 @@ static void qcom_battmgr_oem_pdr_notify(void *priv, int state)
 		oem->dc_configs_sent = 0;
 		oem->dc_auto_sent = false;
 		oem->dc_auto_real_type = 0;
+		oem->dc_auto_usb_type = 0;
+		oem->dc_auto_volt_max = 0;
+		oem->dc_auto_curr_max = 0;
+		oem->dc_auto_pd_capable = false;
 		oem->dc_prearm_state = YLP_DC_PREARM_IDLE;
 		oem->dc_prearm_attempts = 0;
 		oem->dc_prearm_failures = 0;
@@ -2895,7 +2968,7 @@ static ssize_t soccp_events_show(struct device *dev,
 	u8 last_16[YLP_OEM_PAYLOAD_SIZE], last_42[YLP_OEM_PAYLOAD_SIZE];
 	unsigned long flags;
 	u32 transitions, attempts, events_count, sync_done, failed_prop;
-	u32 retry_count, real_type;
+	u32 retry_count, real_type, dc_usb_type, dc_volt_max, dc_curr_max;
 	u32 last_16_size, last_42_size, dump_len;
 	u32 config_id, config_size, dc_sent;
 	u32 prearm_count, prearm_attempts, prearm_state, prearm_failures;
@@ -2907,6 +2980,7 @@ static ssize_t soccp_events_show(struct device *dev,
 	int batt_sync_rc;
 	bool up, attempted, faulted, retired, dc_enabled, config_staged;
 	bool dc_guard_enabled, dc_guard_off, auto_enabled, auto_sent;
+	bool dc_pd_capable;
 	int ap_rc, sync_rc, module_up_rc, dc_sync_rc, dc_guard_temp;
 	int thermal_sync_rc, dts_sync_rc;
 	u32 dts_sent;
@@ -2940,6 +3014,10 @@ static ssize_t soccp_events_show(struct device *dev,
 	auto_enabled = oem->dc_auto_enabled;
 	auto_sent = oem->dc_auto_sent;
 	real_type = oem->dc_auto_real_type;
+	dc_usb_type = oem->dc_auto_usb_type;
+	dc_volt_max = oem->dc_auto_volt_max;
+	dc_curr_max = oem->dc_auto_curr_max;
+	dc_pd_capable = oem->dc_auto_pd_capable;
 	prearm_state = oem->dc_prearm_state;
 	prearm_attempts = oem->dc_prearm_attempts;
 	prearm_failures = oem->dc_prearm_failures;
@@ -2983,6 +3061,10 @@ static ssize_t soccp_events_show(struct device *dev,
 			   "dc_sync_enabled=%u dc_configs_sent=%u dc_sync_rc=%d dc_auto=%u dc_auto_sent=%u dc_real_type=%u\n",
 			   dc_enabled, dc_sent, dc_sync_rc, auto_enabled,
 			   auto_sent, real_type);
+	n += sysfs_emit_at(buf, n,
+			   "dc_auto_pd=%u dc_usb_type=%u dc_usb_volt_max=%u dc_usb_curr_max=%u dc_pd_capable=%u\n",
+			   READ_ONCE(ylp_soccp_dc_auto_pd), dc_usb_type,
+			   dc_volt_max, dc_curr_max, dc_pd_capable);
 	n += sysfs_emit_at(buf, n,
 			   "dc_prearm=%u dc_prearm_state=%u dc_prearm_attempts=%u dc_prearm_rc=%d dc_prearm_count=%u\n",
 			   READ_ONCE(ylp_soccp_dc_prearm), prearm_state,
