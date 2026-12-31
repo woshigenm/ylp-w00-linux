@@ -1481,15 +1481,18 @@ static long smci_process_log(unsigned int cmd, unsigned long arg)
 #ifdef CONFIG_YLP_W00_DEBUG
 /*
  * Debug kernels force SELinux permissive.  Keep the vendor ABI usable for
- * Android TEE userspace clients (root, AID_SYSTEM, CAP_SYS_ADMIN) without
- * exposing it to arbitrary app UIDs while SELinux policy is not enforced.
- * Stable kernels rely on the normal SELinux policy for this device node.
+ * Android TEE userspace clients (root, AID_SYSTEM, CAP_SYS_ADMIN) and the
+ * vendor TEE HALs in AID_DRMRPC (1026, e.g. secretkeeper-service-qti running
+ * as nobody) without exposing it to arbitrary app UIDs while SELinux policy
+ * is not enforced.  Stable kernels rely on the normal SELinux policy for
+ * this device node.
  */
 static bool smci_access_allowed(void)
 {
 	if (uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
 	    uid_eq(current_euid(), KUIDT_INIT(1000)) ||
 	    in_group_p(KGIDT_INIT(1000)) ||
+	    in_group_p(KGIDT_INIT(1026)) ||
 	    capable(CAP_SYS_ADMIN))
 		return true;
 
