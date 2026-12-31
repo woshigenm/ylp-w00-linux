@@ -2117,6 +2117,17 @@ static int va_macro_probe(struct platform_device *pdev)
 			goto err;
 	}
 
+	{
+		struct clk *clks[] = {
+			va->macro, va->lpr, va->dcodec, va->hb, va->mclk, va->npl
+		};
+
+		ret = lpass_macro_link_clock_suppliers(dev, clks,
+						       ARRAY_SIZE(clks));
+		if (ret)
+			goto err;
+	}
+
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
 	ret = devm_pm_runtime_enable(dev);

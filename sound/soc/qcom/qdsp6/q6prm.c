@@ -8,6 +8,8 @@
 #include <linux/of.h>
 #include <linux/delay.h>
 #include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/workqueue.h>
 #include <linux/jiffies.h>
 #include <linux/soc/qcom/apr.h>
 #include <dt-bindings/soc/qcom,gpr.h>
@@ -213,10 +215,34 @@ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 	return 0;
 }
 
+static bool q6prm_probed_once;
+
+static int q6prm_rescan_device(struct device *dev, void *data)
+{
+	int ret;
+
+	if (!dev->driver) {
+		ret = device_attach(dev);
+		if (ret < 0)
+			pr_debug("q6prm rescan %s: %d\n", dev_name(dev), ret);
+	}
+
+	return 0;
+}
+
+static void q6prm_rescan_workfn(struct work_struct *work)
+{
+	bus_for_each_dev(&platform_bus_type, NULL, NULL,
+			 q6prm_rescan_device);
+}
+
+static DECLARE_DELAYED_WORK(q6prm_rescan_work, q6prm_rescan_workfn);
+
 static int prm_probe(gpr_device_t *gdev)
 {
 	struct device *dev = &gdev->dev;
 	struct q6prm *cc;
+	int ret;
 
 	cc = devm_kzalloc_obj(dev, *cc);
 	if (!cc)
@@ -235,7 +261,21 @@ static int prm_probe(gpr_device_t *gdev)
 	if (!q6apm_is_adsp_ready())
 		return -EPROBE_DEFER;
 
-	return devm_of_platform_populate(dev);
+	ret = devm_of_platform_populate(dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * The clock provider is torn down with its LPASS clock consumers when
+	 * the ADSP protection domain goes down.  Once it is registered again,
+	 * retry the devices that were left unbound by that teardown.
+	 */
+	if (q6prm_probed_once)
+		schedule_delayed_work(&q6prm_rescan_work, msecs_to_jiffies(200));
+	else
+		q6prm_probed_once = true;
+
+	return 0;
 }
 
 #ifdef CONFIG_OF

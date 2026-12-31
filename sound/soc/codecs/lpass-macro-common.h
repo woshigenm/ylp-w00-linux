@@ -41,8 +41,12 @@ struct lpass_macro {
 	struct device *dcodec_pd;
 };
 
+struct clk;
+
 struct lpass_macro *lpass_macro_pds_init(struct device *dev);
 void lpass_macro_pds_exit(struct lpass_macro *pds);
+int lpass_macro_link_clock_suppliers(struct device *dev,
+				     struct clk * const *clks, int num);
 void lpass_macro_set_codec_version(enum lpass_codec_version version);
 enum lpass_codec_version lpass_macro_get_codec_version(void);
 

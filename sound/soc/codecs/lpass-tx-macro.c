@@ -2878,6 +2878,17 @@ static int tx_macro_probe(struct platform_device *pdev)
 	if (IS_ERR(tx->fsgen))
 		return dev_err_probe(dev, PTR_ERR(tx->fsgen), "unable to get fsgen clock\n");
 
+	{
+		struct clk *clks[] = {
+			tx->macro, tx->lpr, tx->dcodec, tx->mclk, tx->npl, tx->fsgen
+		};
+
+		ret = lpass_macro_link_clock_suppliers(dev, clks,
+						       ARRAY_SIZE(clks));
+		if (ret)
+			return ret;
+	}
+
 	tx->pds = lpass_macro_pds_init(dev);
 	if (IS_ERR(tx->pds))
 		return PTR_ERR(tx->pds);

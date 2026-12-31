@@ -2768,6 +2768,17 @@ static int wsa_macro_probe(struct platform_device *pdev)
 	if (IS_ERR(wsa->fsgen))
 		return dev_err_probe(dev, PTR_ERR(wsa->fsgen), "unable to get fsgen clock\n");
 
+	{
+		struct clk *clks[] = {
+			wsa->macro, wsa->dcodec, wsa->mclk, wsa->npl, wsa->fsgen
+		};
+
+		ret = lpass_macro_link_clock_suppliers(dev, clks,
+						       ARRAY_SIZE(clks));
+		if (ret)
+			return ret;
+	}
+
 	wsa->pds = lpass_macro_pds_init(dev);
 	if (IS_ERR(wsa->pds))
 		return PTR_ERR(wsa->pds);

@@ -2,6 +2,8 @@
 // Copyright (c) 2022, The Linux Foundation. All rights reserved.
 
 #include <linux/cleanup.h>
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/init.h>
@@ -69,6 +71,39 @@ void lpass_macro_pds_exit(struct lpass_macro *pds)
 	}
 }
 EXPORT_SYMBOL_GPL(lpass_macro_pds_exit);
+
+int lpass_macro_link_clock_suppliers(struct device *dev,
+				     struct clk * const *clks, int num)
+{
+	struct device *suppliers[8];
+	int i, j, n = 0;
+
+	for (i = 0; i < num; i++) {
+		struct clk *clk = clks[i];
+		struct device *supplier;
+
+		if (!clk || IS_ERR(clk))
+			continue;
+
+		supplier = clk_hw_get_dev(__clk_get_hw(clk));
+		if (!supplier || supplier == dev)
+			continue;
+
+		for (j = 0; j < n; j++)
+			if (suppliers[j] == supplier)
+				break;
+		if (j < n)
+			continue;
+
+		if (n >= ARRAY_SIZE(suppliers) ||
+		    !device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
+			return -EINVAL;
+		suppliers[n++] = supplier;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(lpass_macro_link_clock_suppliers);
 
 void lpass_macro_set_codec_version(enum lpass_codec_version version)
 {
