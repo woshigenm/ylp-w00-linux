@@ -26,8 +26,10 @@
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
 #include <linux/pci-pwrctrl.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/platform_device.h>
 #include <linux/phy/pcie.h>
 #include <linux/phy/phy.h>
@@ -332,6 +334,7 @@ struct qcom_pcie {
 	bool use_pm_opp;
 	bool guard_retention;
 	bool retained;
+	bool retention_hold;
 	struct mutex reset_lock;
 };
 
@@ -1534,6 +1537,119 @@ static int qcom_pcie_retained_state(struct qcom_pcie *pcie, bool *found)
 	return 0;
 }
 
+struct qcom_pcie_saved_walk {
+	bool found;
+};
+
+static int qcom_pcie_saved_d0_ep(struct pci_dev *dev, void *data)
+{
+	struct qcom_pcie_saved_walk *walk = data;
+
+	if (pci_is_bridge(dev))
+		return 0;
+
+	if (dev->state_saved && dev->current_state == PCI_D0) {
+		walk->found = true;
+		return 1;
+	}
+
+	return 0;
+}
+
+static bool qcom_pcie_has_saved_d0_ep(struct qcom_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pcie->pci->pp.bridge;
+	struct qcom_pcie_saved_walk walk = {};
+
+	if (!bridge || !bridge->bus)
+		return false;
+
+	pci_walk_bus(bridge->bus, qcom_pcie_saved_d0_ep, &walk);
+	return walk.found;
+}
+
+static void qcom_pcie_clear_retention_domains(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_port *port;
+
+	dev_pm_genpd_set_active_wakeup(pcie->pci->dev, false);
+
+	list_for_each_entry(port, &pcie->ports, list) {
+		if (port->phy && port->phy->dev.parent)
+			dev_pm_genpd_set_active_wakeup(port->phy->dev.parent,
+						       false);
+	}
+}
+
+static int qcom_pcie_hold_retention_domains(struct qcom_pcie *pcie)
+{
+	struct device *dev = pcie->pci->dev;
+	struct qcom_pcie_port *port;
+	int ret;
+
+	device_set_wakeup_path(dev);
+	ret = dev_pm_genpd_set_active_wakeup(dev, true);
+	if (ret && ret != -ENODEV && ret != -EOPNOTSUPP)
+		goto err;
+
+	list_for_each_entry(port, &pcie->ports, list) {
+		struct device *phy_dev;
+
+		if (!port->phy)
+			continue;
+		phy_dev = port->phy->dev.parent;
+		if (!phy_dev)
+			continue;
+		device_set_wakeup_path(phy_dev);
+		ret = dev_pm_genpd_set_active_wakeup(phy_dev, true);
+		if (ret && ret != -ENODEV && ret != -EOPNOTSUPP)
+			goto err;
+	}
+
+	return 0;
+
+err:
+	qcom_pcie_clear_retention_domains(pcie);
+	return ret;
+}
+
+static int qcom_pcie_suspend_late(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pcie || !pcie->guard_retention ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+
+	if (!qcom_pcie_has_saved_d0_ep(pcie))
+		return 0;
+
+	ret = qcom_pcie_hold_retention_domains(pcie);
+	if (ret) {
+		dev_err(dev, "Failed to hold PCIe retention power domains: %d\n",
+			ret);
+		return ret;
+	}
+
+	pcie->retention_hold = true;
+	dev_dbg(dev, "YLP PCIe retention domain hold armed\n");
+	return 0;
+}
+
+static int qcom_pcie_resume_early(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (!pcie || !pcie->retention_hold)
+		return 0;
+
+	qcom_pcie_clear_retention_domains(pcie);
+	pcie->retention_hold = false;
+	dev_dbg(dev, "YLP PCIe retention domain hold released\n");
+	return 0;
+}
+
 static bool qcom_pcie_dbi_accessible(struct dw_pcie *pci)
 {
 	u32 id;
@@ -2616,6 +2732,11 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 			return ret;
 		}
 		if (found) {
+			if (!pcie->retention_hold) {
+				pcie->retained = false;
+				dev_err(dev, "YLP PCIe retention abort: domain hold not armed\n");
+				return -EIO;
+			}
 			if (!qcom_pcie_link_up(pcie->pci)) {
 				pcie->retained = false;
 				dev_err(dev, "YLP PCIe retention abort: link down\n");
@@ -2827,6 +2948,7 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_late, qcom_pcie_resume_early)
 };
 
 static struct platform_driver qcom_pcie_driver = {
