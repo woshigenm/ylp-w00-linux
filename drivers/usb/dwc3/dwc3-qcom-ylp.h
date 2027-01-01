@@ -11,7 +11,10 @@
 
 #include <linux/device.h>
 #include <linux/notifier.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/usb/role.h>
+#include <linux/workqueue.h>
 
 struct dwc3;
 
@@ -22,6 +25,10 @@ struct dwc3_qcom_ylp {
 	bool			enabled;
 	bool			prepare_ref;
 	bool			keep_alive;
+	struct usb_role_switch	*role_sw;
+	struct work_struct	role_work;
+	spinlock_t		role_lock;
+	enum usb_role		role;
 };
 
 static inline bool dwc3_qcom_ylp_is_enabled(const struct dwc3_qcom_ylp *ylp)
@@ -31,6 +38,7 @@ static inline bool dwc3_qcom_ylp_is_enabled(const struct dwc3_qcom_ylp *ylp)
 
 int dwc3_qcom_ylp_init(struct dwc3_qcom_ylp *ylp, struct device *dev,
 		       struct dwc3 *dwc);
+void dwc3_qcom_ylp_remove(struct dwc3_qcom_ylp *ylp);
 bool dwc3_qcom_ylp_keep_gadget_alive(struct dwc3_qcom_ylp *ylp);
 bool dwc3_qcom_ylp_prepare_abort(struct dwc3_qcom_ylp *ylp);
 int dwc3_qcom_ylp_pm_suspend(struct dwc3_qcom_ylp *ylp);

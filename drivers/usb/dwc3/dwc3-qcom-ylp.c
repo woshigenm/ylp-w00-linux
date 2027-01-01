@@ -7,8 +7,11 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/pm_domain.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
+#include <linux/usb/gadget.h>
+#include <linux/usb/role.h>
 
 #include "core.h"
 #include "dwc3-qcom-ylp.h"
@@ -70,16 +73,120 @@ static int dwc3_qcom_ylp_add_hold(struct device *dev,
 	return devm_add_action_or_reset(dev, dwc3_qcom_ylp_remove_hold, dev);
 }
 
+static int dwc3_qcom_ylp_role_set(struct usb_role_switch *sw,
+				  enum usb_role role)
+{
+	struct dwc3_qcom_ylp *ylp = usb_role_switch_get_drvdata(sw);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ylp->role_lock, flags);
+	ylp->role = role;
+	spin_unlock_irqrestore(&ylp->role_lock, flags);
+
+	queue_work(system_freezable_wq, &ylp->role_work);
+	return 0;
+}
+
+static enum usb_role dwc3_qcom_ylp_role_get(struct usb_role_switch *sw)
+{
+	struct dwc3_qcom_ylp *ylp = usb_role_switch_get_drvdata(sw);
+	unsigned long flags;
+	enum usb_role role;
+
+	spin_lock_irqsave(&ylp->role_lock, flags);
+	role = ylp->role;
+	spin_unlock_irqrestore(&ylp->role_lock, flags);
+
+	return role;
+}
+
+static void dwc3_qcom_ylp_role_work(struct work_struct *work)
+{
+	struct dwc3_qcom_ylp *ylp = container_of(work, struct dwc3_qcom_ylp,
+						 role_work);
+	struct usb_gadget *gadget = ylp->dwc->gadget;
+	unsigned long flags;
+	enum usb_role role;
+	bool data_attached;
+
+	if (!gadget)
+		return;
+
+	spin_lock_irqsave(&ylp->role_lock, flags);
+	role = ylp->role;
+	spin_unlock_irqrestore(&ylp->role_lock, flags);
+
+	/*
+	 * UCSI reports USB_ROLE_DEVICE for a host/data-capable partner and
+	 * USB_ROLE_NONE on detach.  In peripheral-only mode the DWC3 VBUS
+	 * override stays enabled, so update the UDC VBUS state explicitly to
+	 * make the gadget disconnect and emit USB_STATE=DISCONNECTED.
+	 */
+	data_attached = role == USB_ROLE_DEVICE;
+	dev_info(ylp->dev, "UCSI USB role=%s data=%s\n",
+		 usb_role_string(role), data_attached ? "attached" : "detached");
+	usb_udc_vbus_handler(gadget, data_attached);
+}
+
+static int dwc3_qcom_ylp_register_role_switch(struct device *dev,
+					      struct dwc3_qcom_ylp *ylp)
+{
+	struct usb_role_switch_desc desc = {};
+	int ret;
+
+	if (ylp->dwc->dr_mode != USB_DR_MODE_PERIPHERAL ||
+	    !device_property_read_bool(dev, "usb-role-switch"))
+		return 0;
+
+	desc.fwnode = dev_fwnode(dev);
+	desc.set = dwc3_qcom_ylp_role_set;
+	desc.get = dwc3_qcom_ylp_role_get;
+	desc.driver_data = ylp;
+	desc.name = dev_name(dev);
+
+	ylp->role_sw = usb_role_switch_register(dev, &desc);
+	if (IS_ERR(ylp->role_sw)) {
+		ret = PTR_ERR(ylp->role_sw);
+		ylp->role_sw = NULL;
+		dev_err_probe(dev, ret, "failed to register USB role switch\n");
+		return ret;
+	}
+
+	return 0;
+}
+
 int dwc3_qcom_ylp_init(struct dwc3_qcom_ylp *ylp, struct device *dev,
 		       struct dwc3 *dwc)
 {
+	int ret;
+
 	ylp->dev = dev;
 	ylp->dwc = dwc;
 	ylp->enabled = of_machine_is_compatible("honor,ylp-w00");
 	if (!ylp->enabled)
 		return 0;
 
-	return dwc3_qcom_ylp_add_hold(dev, ylp);
+	spin_lock_init(&ylp->role_lock);
+	ylp->role = USB_ROLE_DEVICE;
+	INIT_WORK(&ylp->role_work, dwc3_qcom_ylp_role_work);
+
+	ret = dwc3_qcom_ylp_add_hold(dev, ylp);
+	if (ret)
+		return ret;
+
+	return dwc3_qcom_ylp_register_role_switch(dev, ylp);
+}
+
+void dwc3_qcom_ylp_remove(struct dwc3_qcom_ylp *ylp)
+{
+	if (!ylp->enabled)
+		return;
+
+	if (ylp->role_sw) {
+		usb_role_switch_unregister(ylp->role_sw);
+		ylp->role_sw = NULL;
+	}
+	cancel_work_sync(&ylp->role_work);
 }
 
 bool dwc3_qcom_ylp_prepare_abort(struct dwc3_qcom_ylp *ylp)
