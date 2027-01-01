@@ -34,6 +34,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/units.h>
 
@@ -98,6 +99,8 @@
 /* DBI registers */
 #define AXI_MSTR_RESP_COMP_CTRL0		0x818
 #define AXI_MSTR_RESP_COMP_CTRL1		0x81c
+#define PCIE_AUX_CLK_FREQ			0xb40
+#define AUX_CLK_FREQ_MHZ			GENMASK(9, 0)
 
 /* MHI registers */
 #define PARF_DEBUG_CNT_PM_LINKST_IN_L2		0xc04
@@ -327,6 +330,8 @@ struct qcom_pcie {
 	struct gpio_desc *reset;
 	int global_irq;
 	bool use_pm_opp;
+	bool guard_retention;
+	bool retained;
 	struct mutex reset_lock;
 };
 
@@ -1135,9 +1140,58 @@ err_disable_regulators:
 	return ret;
 }
 
+static int qcom_pcie_ylp_set_aux_freq(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct dw_pcie *pci = pcie->pci;
+	unsigned long rate, mhz;
+	u32 val;
+	int i;
+
+	for (i = 0; i < res->num_clks; i++)
+		if (res->clks[i].id && !strcmp(res->clks[i].id, "aux"))
+			break;
+	if (i == res->num_clks)
+		return -ENODEV;
+
+	/* L1 substate timers count AUX cycles when PIPE is off. Round up
+	 * so a fractional MHz does not shorten the programmed delay.
+	 */
+	rate = clk_get_rate(res->clks[i].clk);
+	if (rate < HZ_PER_MHZ || rate > FIELD_MAX(AUX_CLK_FREQ_MHZ) * HZ_PER_MHZ)
+		return -ERANGE;
+	mhz = DIV_ROUND_UP(rate, HZ_PER_MHZ);
+
+	val = dw_pcie_readl_dbi(pci, PCIE_AUX_CLK_FREQ);
+	if (PCI_POSSIBLE_ERROR(val))
+		return -EIO;
+	if (FIELD_GET(AUX_CLK_FREQ_MHZ, val) == mhz)
+		return 0;
+
+	FIELD_MODIFY(AUX_CLK_FREQ_MHZ, &val, mhz);
+	dw_pcie_writel_dbi(pci, PCIE_AUX_CLK_FREQ, val);
+	val = dw_pcie_readl_dbi(pci, PCIE_AUX_CLK_FREQ);
+	if (PCI_POSSIBLE_ERROR(val) || FIELD_GET(AUX_CLK_FREQ_MHZ, val) != mhz)
+		return -EIO;
+
+	return 0;
+}
+
 static int qcom_pcie_post_init_2_7_0(struct qcom_pcie *pcie)
 {
 	const struct qcom_pcie_cfg *pcie_cfg = pcie->cfg;
+	struct device *dev = pcie->pci->dev;
+	int ret;
+
+	if (pcie->guard_retention &&
+	    of_device_is_compatible(dev->of_node, "qcom,kaanapali-pcie")) {
+		ret = qcom_pcie_ylp_set_aux_freq(pcie);
+		if (ret) {
+			dev_err(dev, "Failed to set PCIe AUX clock frequency field: %d\n",
+				ret);
+			return ret;
+		}
+	}
 
 	if (pcie_cfg->override_no_snoop)
 		writel(WR_NO_SNOOP_OVERRIDE_EN | RD_NO_SNOOP_OVERRIDE_EN,
@@ -1414,9 +1468,59 @@ static int qcom_pcie_post_init_2_9_0(struct qcom_pcie *pcie)
 static bool qcom_pcie_link_up(struct dw_pcie *pci)
 {
 	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
-	u16 val = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
+	u16 val;
 
-	return val & PCI_EXP_LNKSTA_DLLLA;
+	if (!offset)
+		return false;
+
+	val = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
+	return val != U16_MAX && (val & PCI_EXP_LNKSTA_DLLLA);
+}
+
+static int qcom_pcie_retained_ep(struct pci_dev *dev, void *data)
+{
+	bool *retained = data;
+	struct pci_dev *rp;
+
+	if (pci_is_bridge(dev))
+		return 0;
+
+	rp = pci_upstream_bridge(dev);
+	if (!rp || pci_pcie_type(rp) != PCI_EXP_TYPE_ROOT_PORT)
+		return 0;
+
+	if (!dev->state_saved || !dev->skip_bus_pm ||
+	    dev->current_state != PCI_D0)
+		return 0;
+
+	if (!rp->skip_bus_pm || rp->current_state != PCI_D0)
+		return 0;
+
+	*retained = true;
+	return 1;
+}
+
+static bool qcom_pcie_has_retained_endpoint(struct qcom_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pcie->pci->pp.bridge;
+	bool retained = false;
+
+	if (!bridge || !bridge->bus)
+		return false;
+
+	pci_walk_bus(bridge->bus, qcom_pcie_retained_ep, &retained);
+	return retained;
+}
+
+static bool qcom_pcie_dbi_accessible(struct dw_pcie *pci)
+{
+	u32 id;
+
+	if (!pci->dbi_base)
+		return false;
+
+	id = dw_pcie_readl_dbi(pci, PCI_VENDOR_ID);
+	return id && !PCI_POSSIBLE_ERROR(id);
 }
 
 static enum dw_pcie_ltssm qcom_pcie_get_ltssm(struct dw_pcie *pci)
@@ -2338,6 +2442,8 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	pcie->pci = pci;
 
 	pcie->cfg = pcie_cfg;
+	pcie->guard_retention = of_device_is_compatible(dev->of_node,
+							 "qcom,kaanapali-pcie");
 
 	pcie->parf = devm_platform_ioremap_resource_byname(pdev, "parf");
 	if (IS_ERR(pcie->parf)) {
@@ -2477,6 +2583,28 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (!pcie)
 		return 0;
 
+	if (pcie->guard_retention &&
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    qcom_pcie_has_retained_endpoint(pcie)) {
+		if (!qcom_pcie_link_up(pcie->pci)) {
+			pcie->retained = false;
+			dev_err(dev, "YLP PCIe retention abort: link down\n");
+			return -ENOLINK;
+		}
+		if (!qcom_pcie_dbi_accessible(pcie->pci)) {
+			pcie->retained = false;
+			dev_err(dev, "YLP PCIe retention abort: DBI inaccessible\n");
+			return -EIO;
+		}
+		if (!pcie->retained) {
+			pcie->retained = true;
+			dev_info(dev, "YLP PCIe retention retained=1\n");
+		}
+		return 0;
+	}
+	if (pcie->guard_retention && pcie->retained)
+		pcie->retained = false;
+
 	ret = dw_pcie_suspend_noirq(pcie->pci);
 	if (ret)
 		return ret;
@@ -2492,6 +2620,9 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 
 		if (pcie->use_pm_opp)
 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+	} else if (pcie->guard_retention &&
+		   pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		/* Keep both bandwidth paths and the current required OPP. */
 	} else {
 		/*
 		 * Set minimum bandwidth required to keep data path
@@ -2539,6 +2670,21 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	if (!pcie)
 		return 0;
 
+	if (pcie->retained) {
+		pcie->retained = false;
+		if (!qcom_pcie_link_up(pcie->pci)) {
+			dev_err(dev, "YLP PCIe retained resume: link down\n");
+			return -ENOLINK;
+		}
+		if (!qcom_pcie_dbi_accessible(pcie->pci)) {
+			dev_err(dev, "YLP PCIe retained resume: DBI inaccessible\n");
+			return -EIO;
+		}
+		dev_info(dev, "YLP PCIe retained resume\n");
+		qcom_pcie_icc_opp_update(pcie);
+		return 0;
+	}
+
 	if (pcie->pci->suspended) {
 		if (pcie->use_pm_opp) {
 			ret = qcom_pcie_set_max_opp(dev);
@@ -2567,6 +2713,13 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		ret = dw_pcie_resume_noirq(pcie->pci);
 		if (ret && ret != -ENODEV && ret != -EIO)
 			goto disable_icc_mem;
+	} else if (pcie->guard_retention &&
+		   pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		/* Suspend kept the current bandwidth/OPP; just verify the link. */
+		if (!qcom_pcie_link_up(pcie->pci)) {
+			dev_err(dev, "YLP PCIe guard resume: link down\n");
+			return -ENOLINK;
+		}
 	} else {
 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
 			if (pcie->use_pm_opp) {
