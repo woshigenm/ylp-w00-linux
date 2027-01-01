@@ -1192,8 +1192,13 @@ unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name)
 
 #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
 
-/* UIDLE is 0x7f000 past the DPU mmio base, QACTIVE_HF_OVERRIDE is at +0xc */
-#define DPU_UIDLE_QACTIVE_HF_OVERRIDE	(0x7f000 + 0xc)
+/*
+ * On Kaanapali the vendor SDE maps the MDSS block at 0x9800000 and places
+ * UIDLE at offset 0x6000 inside it (stock DT: qcom,sde-off = <0x1000>,
+ * qcom,sde-uidle-off = <0x6000>).  The mainline DPU maps "mdp" at 0x9801000,
+ * so UIDLE is at 0x5000 from dpu_kms->mmio and QACTIVE_HF_OVERRIDE is at +0xc.
+ */
+#define DPU_UIDLE_QACTIVE_HF_OVERRIDE	(0x5000 + 0xc)
 
 /*
  * Force the UIDLE QACTIVE_HF override on before halting the VBIF AXI ports
