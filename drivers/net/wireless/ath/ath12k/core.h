@@ -304,7 +304,11 @@ struct ath12k_peach_sleep {
 	u32 generation;
 	int last_error;
 
-	/* PDEV sleep transaction and fallback bookkeeping. */
+	/* PDEV sleep transaction and fallback bookkeeping.
+	 * armed:    PDEV path owns the sleep and MHI was left in M3.
+	 * full_stop: PDEV helper declined; late must recheck HW OFF and run
+	 *            the regular full-stop.
+	 */
 	bool armed;
 	bool pdev_sleep;
 	bool full_stop;

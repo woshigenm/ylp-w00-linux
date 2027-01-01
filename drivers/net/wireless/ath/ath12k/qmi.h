@@ -725,6 +725,7 @@ struct qmi_wlanfw_ext_fw_bin_download_resp_msg_v01 {
 	struct qmi_response_type_v01 resp;
 };
 
+void ath12k_qmi_prepare_restart(struct ath12k_base *ab);
 bool ath12k_qmi_peach_snapshot(struct ath12k_base *ab, u32 *generation);
 bool ath12k_qmi_peach_current(struct ath12k_base *ab, u32 generation);
 int ath12k_qmi_firmware_start(struct ath12k_base *ab,

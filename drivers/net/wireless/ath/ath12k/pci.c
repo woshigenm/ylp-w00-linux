@@ -1539,7 +1539,20 @@ static void ath12k_pci_coredump_download(struct ath12k_base *ab)
 int ath12k_pci_power_up(struct ath12k_base *ab)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+	bool had_mhi_fault;
 	int ret;
+
+	had_mhi_fault = test_and_clear_bit(ATH12K_PCI_FLAG_MHI_FAULT,
+					   &ab_pci->flags);
+	if (had_mhi_fault && !ab_pci->mhi_state)
+		ath12k_warn(ab, "clearing stale MHI fault before power up\n");
+
+	if (ab_pci->mhi_state) {
+		ath12k_warn(ab,
+			    "recovering stale MHI state before power up: state=0x%lx\n",
+			    ab_pci->mhi_state);
+		ath12k_mhi_recover(ab_pci);
+	}
 
 	ab_pci->register_window = 0;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
@@ -1592,7 +1605,8 @@ int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 	struct ath12k_peach_sleep *pm = &ab->peach_sleep;
 	int ret;
 
-	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
+	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
+	    !test_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags))
 		return 0;
 
 	/* restore aspm in case firmware bootup fails */
@@ -1611,7 +1625,15 @@ int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 	} else {
 		ret = ath12k_mhi_stop(ab_pci, is_suspend);
 		if (ret) {
-			ath12k_err(ab, "failed to stop MHI: %d\n", ret);
+			ath12k_err(ab,
+				   "failed to stop MHI: %d state=0x%lx; scheduling MHI recovery\n",
+				   ret, ab_pci->mhi_state);
+			set_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
+			clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
+			/* Bounded non-graceful teardown so a subsequent
+			 * power_up/power_down cannot wedge on stale INIT/POWER_ON.
+			 */
+			ath12k_mhi_recover(ab_pci);
 			return ret;
 		}
 	}
@@ -1934,12 +1956,24 @@ static __maybe_unused int ath12k_pci_pm_suspend_late(struct device *dev)
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	int ret;
 
-	if (ath12k_peach_pdev_sleep_pending(ab)) {
+	if (ath12k_peach_pdev_sleep_armed(ab)) {
 		ret = ath12k_core_peach_suspend_late(ab);
 		if (ret)
 			ath12k_warn(ab,
 				    "failed to late suspend Peach pdev sleep: %d\n",
 				    ret);
+		return ret;
+	}
+
+	/* Only an armed transaction takes the retention path. Any other
+	 * non-idle Peach state (including ARMED with armed=false and FAULT)
+	 * is fail-closed and must not fall into the full-stop path.
+	 */
+	if (ab->peach_sleep.state != ATH12K_PEACH_SLEEP_IDLE) {
+		ret = ab->peach_sleep.last_error ?: -EIO;
+		ath12k_warn(ab,
+			    "Peach pdev sleep state %d blocks late suspend: %d\n",
+			    ab->peach_sleep.state, ret);
 		return ret;
 	}
 
@@ -1955,9 +1989,20 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	int ret;
 
-	if (ath12k_peach_pdev_sleep_pending(ab)) {
+	if (ath12k_peach_pdev_sleep_armed(ab)) {
 		ath12k_dbg(ab, ATH12K_DBG_PCI,
 			   "Peach pdev sleep: keep MHI in M3 over early resume\n");
+		return 0;
+	}
+
+	/* Armed/fault Peach transactions must never enter the full-stop
+	 * early-resume path; regular resume completes the PDEV recovery or
+	 * schedules fault recovery.
+	 */
+	if (ab->peach_sleep.state != ATH12K_PEACH_SLEEP_IDLE) {
+		ath12k_dbg(ab, ATH12K_DBG_PCI,
+			   "Peach pdev sleep state %d: defer to regular resume\n",
+			   ab->peach_sleep.state);
 		return 0;
 	}
 

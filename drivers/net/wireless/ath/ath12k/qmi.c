@@ -4486,6 +4486,31 @@ __ath12k_qmi_event_enqueue_locked(struct ath12k_qmi *qmi,
 	return 0;
 }
 
+void ath12k_qmi_prepare_restart(struct ath12k_base *ab)
+{
+	struct ath12k_qmi *qmi = &ab->qmi;
+	struct ath12k_qmi_driver_event *event, *tmp;
+	LIST_HEAD(stale);
+
+	/* Firmware is about to restart (full-stop resume or reset/recovery).
+	 * Invalidate the old QMI server/generation and drop queued events so
+	 * the next SERVER_ARRIVE performs a fresh host capability handshake.
+	 * Phase 1 PDEV sleep keeps MHI/QMI online in M3 and never calls this.
+	 */
+	spin_lock_bh(&qmi->event_lock);
+	qmi->generation++;
+	qmi->server = NULL;
+	qmi->online = false;
+	list_for_each_entry_safe(event, tmp, &qmi->event_list, list)
+		list_move(&event->list, &stale);
+	spin_unlock_bh(&qmi->event_lock);
+
+	list_for_each_entry_safe(event, tmp, &stale, list) {
+		list_del(&event->list);
+		kfree(event);
+	}
+}
+
 static int
 ath12k_qmi_driver_event_post(struct ath12k_qmi *qmi,
 			     enum ath12k_qmi_event_type type,
@@ -4556,14 +4581,14 @@ static struct ath12k_base *ath12k_qmi_hw_group_find_blocked(struct ath12k_hw_gro
 		if (!ab)
 			continue;
 
-		spin_lock(&ab->qmi.event_lock);
+		spin_lock_bh(&ab->qmi.event_lock);
 
 		if (ath12k_qmi_get_event_block(&ab->qmi)) {
-			spin_unlock(&ab->qmi.event_lock);
+			spin_unlock_bh(&ab->qmi.event_lock);
 			return ab;
 		}
 
-		spin_unlock(&ab->qmi.event_lock);
+		spin_unlock_bh(&ab->qmi.event_lock);
 	}
 
 	return NULL;
@@ -4585,11 +4610,11 @@ int ath12k_qmi_event_server_arrive(struct ath12k_qmi *qmi)
 		return ret;
 	}
 
-	spin_lock(&qmi->event_lock);
+	spin_lock_bh(&qmi->event_lock);
 
 	ath12k_qmi_set_event_block(qmi, true);
 
-	spin_unlock(&qmi->event_lock);
+	spin_unlock_bh(&qmi->event_lock);
 
 	mutex_lock(&ag->mutex);
 
@@ -4840,6 +4865,7 @@ static int ath12k_qmi_ops_new_server(struct qmi_handle *qmi_hdl,
 	struct ath12k_qmi *qmi = container_of(qmi_hdl, struct ath12k_qmi, handle);
 	struct ath12k_base *ab = qmi->ab;
 	struct sockaddr_qrtr *sq = &qmi->sq;
+	u32 generation;
 	int ret;
 
 	spin_lock_bh(&qmi->event_lock);
@@ -4847,13 +4873,21 @@ static int ath12k_qmi_ops_new_server(struct qmi_handle *qmi_hdl,
 		spin_unlock_bh(&qmi->event_lock);
 		return -ESHUTDOWN;
 	}
-	if (qmi->server && qmi->server->node == service->node &&
+	/* Only suppress duplicate announcements for an already-online Peach
+	 * server (e.g. repeated lookup results while PDEV sleep keeps QMI
+	 * online). Full-stop resume/reset call ath12k_qmi_prepare_restart()
+	 * first (online=false, generation bumped), so the fresh firmware
+	 * announce is accepted. Non-Peach keeps the legacy behavior.
+	 */
+	if (ath12k_is_ylp_w00_peach(ab) && qmi->online && qmi->server &&
+	    qmi->server->node == service->node &&
 	    qmi->server->port == service->port) {
 		spin_unlock_bh(&qmi->event_lock);
 		return -EALREADY;
 	}
 
 	qmi->generation++;
+	generation = qmi->generation;
 	qmi->server = service;
 	qmi->online = false;
 	spin_unlock_bh(&qmi->event_lock);
@@ -4866,25 +4900,44 @@ static int ath12k_qmi_ops_new_server(struct qmi_handle *qmi_hdl,
 			     sizeof(*sq), 0);
 	if (ret) {
 		spin_lock_bh(&qmi->event_lock);
-		if (qmi->server == service)
+		if (qmi->server == service && qmi->generation == generation) {
 			qmi->server = NULL;
-		qmi->online = false;
-		qmi->generation++;
+			qmi->online = false;
+			qmi->generation++;
+		}
 		spin_unlock_bh(&qmi->event_lock);
 		ath12k_warn(ab, "qmi failed to connect to remote service %d\n", ret);
 		return ret;
 	}
 
 	spin_lock_bh(&qmi->event_lock);
-	if (qmi->server == service)
-		qmi->online = true;
+	if (qmi->stopping || qmi->server != service ||
+	    qmi->generation != generation) {
+		spin_unlock_bh(&qmi->event_lock);
+		ath12k_warn(ab,
+			    "qmi service announce superseded before completion gen=%u\n",
+			    generation);
+		return -ESTALE;
+	}
+
+	qmi->online = true;
+	ret = __ath12k_qmi_event_enqueue_locked(qmi,
+						ATH12K_QMI_EVENT_SERVER_ARRIVE,
+						NULL);
+	if (ret) {
+		qmi->online = false;
+		qmi->server = NULL;
+		qmi->generation++;
+	}
 	spin_unlock_bh(&qmi->event_lock);
 
-	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi wifi fw qmi service connected\n");
-	ret = ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_SERVER_ARRIVE,
-					   NULL);
-	if (ret)
+	if (ret) {
 		ath12k_warn(ab, "failed to queue qmi server arrive: %d\n", ret);
+		return ret;
+	}
+
+	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi wifi fw qmi service connected\n");
+	queue_work(qmi->event_wq, &qmi->event_work);
 
 	return 0;
 }
@@ -4984,37 +5037,37 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 	struct ath12k_base *ab = qmi->ab;
 	int ret;
 
-	spin_lock(&qmi->event_lock);
+	spin_lock_bh(&qmi->event_lock);
 	while (!list_empty(&qmi->event_list)) {
 		event = list_first_entry(&qmi->event_list,
 					 struct ath12k_qmi_driver_event, list);
 		list_del(&event->list);
-		spin_unlock(&qmi->event_lock);
+		spin_unlock_bh(&qmi->event_lock);
 
 		if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
 			goto skip;
 
-		spin_lock(&qmi->event_lock);
+		spin_lock_bh(&qmi->event_lock);
 		if (qmi->stopping || event->generation != qmi->generation ||
 		    (event->type != ATH12K_QMI_EVENT_SERVER_EXIT &&
 		     ath12k_is_ylp_w00_peach(ab) && !qmi->online)) {
-			spin_unlock(&qmi->event_lock);
+			spin_unlock_bh(&qmi->event_lock);
 			ath12k_dbg(ab, ATH12K_DBG_QMI,
 				   "drop stale qmi event type=%d gen=%u current=%u online=%d stopping=%d\n",
 				   event->type, event->generation,
 				   qmi->generation, qmi->online, qmi->stopping);
 			goto skip;
 		}
-		spin_unlock(&qmi->event_lock);
+		spin_unlock_bh(&qmi->event_lock);
 
 		switch (event->type) {
 		case ATH12K_QMI_EVENT_SERVER_ARRIVE:
 			ret = ath12k_qmi_event_server_arrive(qmi);
 			if (ret < 0) {
-				spin_lock(&qmi->event_lock);
+				spin_lock_bh(&qmi->event_lock);
 				if (event->generation == qmi->generation)
 					set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
-				spin_unlock(&qmi->event_lock);
+				spin_unlock_bh(&qmi->event_lock);
 			}
 			break;
 		case ATH12K_QMI_EVENT_SERVER_EXIT:
@@ -5023,19 +5076,19 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 		case ATH12K_QMI_EVENT_REQUEST_MEM:
 			ret = ath12k_qmi_event_mem_request(qmi);
 			if (ret < 0) {
-				spin_lock(&qmi->event_lock);
+				spin_lock_bh(&qmi->event_lock);
 				if (event->generation == qmi->generation)
 					set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
-				spin_unlock(&qmi->event_lock);
+				spin_unlock_bh(&qmi->event_lock);
 			}
 			break;
 		case ATH12K_QMI_EVENT_FW_MEM_READY:
 			ret = ath12k_qmi_event_load_bdf(qmi);
 			if (ret < 0) {
-				spin_lock(&qmi->event_lock);
+				spin_lock_bh(&qmi->event_lock);
 				if (event->generation == qmi->generation)
 					set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
-				spin_unlock(&qmi->event_lock);
+				spin_unlock_bh(&qmi->event_lock);
 			}
 			break;
 		case ATH12K_QMI_EVENT_FW_READY:
@@ -5072,10 +5125,10 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 		case ATH12K_QMI_EVENT_HOST_CAP:
 			ret = ath12k_qmi_event_host_cap(qmi);
 			if (ret < 0) {
-				spin_lock(&qmi->event_lock);
+				spin_lock_bh(&qmi->event_lock);
 				if (event->generation == qmi->generation)
 					set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
-				spin_unlock(&qmi->event_lock);
+				spin_unlock_bh(&qmi->event_lock);
 			}
 			break;
 		default:
@@ -5085,9 +5138,9 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 
 skip:
 		kfree(event);
-		spin_lock(&qmi->event_lock);
+		spin_lock_bh(&qmi->event_lock);
 	}
-	spin_unlock(&qmi->event_lock);
+	spin_unlock_bh(&qmi->event_lock);
 }
 
 int ath12k_qmi_init_service(struct ath12k_base *ab)
