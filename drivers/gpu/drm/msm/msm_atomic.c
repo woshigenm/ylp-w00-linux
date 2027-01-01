@@ -279,6 +279,7 @@ int msm_atomic_commit(struct drm_device *dev,
 	struct drm_crtc_state *crtc_state;
 	struct drm_crtc *crtc;
 	bool has_crtc = false;
+	bool fence_prepared = false;
 	int i, ret;
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
@@ -295,17 +296,19 @@ int msm_atomic_commit(struct drm_device *dev,
 		return ret;
 	}
 
+	ret = msm_atomic_wait_for_previous_commit(state);
+	if (ret)
+		goto err_abort;
+
 	/*
 	 * Optional SDE userspace fence timeline accounting; compiles out when
 	 * CONFIG_DRM_MSM_SDE_COMPAT is disabled.  The wait/commit-tail logic
 	 * below is generic and independent of the vendor compat layer.
 	 */
-	if (has_crtc)
+	if (has_crtc) {
 		msm_sde_compat_prepare_fence(dev);
-
-	ret = msm_atomic_wait_for_previous_commit(state);
-	if (ret)
-		goto err_abort;
+		fence_prepared = true;
+	}
 
 	ret = drm_atomic_helper_setup_commit(state, true);
 	if (ret)
@@ -341,7 +344,7 @@ int msm_atomic_commit(struct drm_device *dev,
 	return 0;
 
 err_abort:
-	if (has_crtc)
+	if (fence_prepared)
 		msm_sde_compat_abort_fence(dev);
 	return ret;
 }
