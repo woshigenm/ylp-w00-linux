@@ -1380,7 +1380,6 @@
 	status = "okay";
 	dr_mode = "peripheral";
 	maximum-speed = "high-speed";
-	/delete-property/ usb-role-switch;
 	phys = <&usb_hsphy>;
 	phy-names = "usb2-phy";
 	pinctrl-names = "default";
