@@ -1192,6 +1192,27 @@ unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name)
 
 #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
 
+/* UIDLE is 0x7f000 past the DPU mmio base, QACTIVE_HF_OVERRIDE is at +0xc */
+#define DPU_UIDLE_QACTIVE_HF_OVERRIDE	(0x7f000 + 0xc)
+
+/*
+ * Force the UIDLE QACTIVE_HF override on before halting the VBIF AXI ports
+ * and letting MDSS power collapse, matching the vendor display driver.
+ * Resume clears it in case MDSS stayed up.
+ */
+static void dpu_kms_force_qactive(struct dpu_kms *dpu_kms, bool force)
+{
+	if (force == dpu_kms->qactive_forced || !dpu_kms->catalog ||
+	    !dpu_kms->catalog->caps ||
+	    !dpu_kms->catalog->caps->has_qactive_override)
+		return;
+
+	writel(force ? BIT(0) | BIT(31) : 0,
+	       dpu_kms->mmio + DPU_UIDLE_QACTIVE_HF_OVERRIDE);
+	wmb(); /* lands before the AXI halt */
+	dpu_kms->qactive_forced = force;
+}
+
 static void dpu_kms_setup_dp_phy_intf_sel(struct dpu_kms *dpu_kms)
 {
 	if (!dpu_kms->hw_mdp || !dpu_kms->hw_mdp->ops.dp_phy_intf_sel)
@@ -1539,6 +1560,21 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 	int i;
 	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
+	struct drm_encoder *encoder;
+	bool active = false;
+
+	/*
+	 * The MDSS power domain may collapse as soon as the clocks are gone.
+	 * Only halt the VBIF AXI ports once every output is off, and never
+	 * before the first output since boot (vendor holds MDSS up through
+	 * the boot splash).
+	 */
+	drm_for_each_encoder(encoder, dpu_kms->dev)
+		active |= dpu_encoder_is_enabled(encoder);
+	if (!active && READ_ONCE(dpu_kms->output_seen)) {
+		dpu_kms_force_qactive(dpu_kms, true);
+		dpu_vbif_axi_halt(dpu_kms, true);
+	}
 
 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
 
@@ -1564,6 +1600,8 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 		return rc;
 	}
 
+	dpu_vbif_axi_halt(dpu_kms, false);
+	dpu_kms_force_qactive(dpu_kms, false);
 	dpu_vbif_init_memtypes(dpu_kms);
 	dpu_kms_setup_dp_phy_intf_sel(dpu_kms);
 

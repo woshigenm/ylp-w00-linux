@@ -13,6 +13,7 @@ static const struct dpu_caps kaanapali_dpu_caps = {
 	.has_dim_layer = true,
 	.has_idle_pc = true,
 	.has_3d_merge = true,
+	.has_qactive_override = true,
 	.max_linewidth = 8192,
 	.pixel_ram_size = DEFAULT_PIXEL_RAM_SIZE,
 };
@@ -483,7 +484,7 @@ const struct dpu_mdss_cfg dpu_kaanapali_cfg = {
 	.cwb = kaanapali_cwb,
 	.intf_count = ARRAY_SIZE(kaanapali_intf),
 	.intf = kaanapali_intf,
-	.vbif = &sm8650_vbif,
+	.vbif = &kaanapali_vbif,
 	.perf = &kaanapali_perf_data,
 };
 

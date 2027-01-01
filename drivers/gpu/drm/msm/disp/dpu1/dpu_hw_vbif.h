@@ -91,6 +91,25 @@ struct dpu_hw_vbif_ops {
 	 * @xin_id: client interface identifier
 	 */
 	void (*set_write_gather_en)(struct dpu_hw_vbif *vbif, u32 xin_id);
+
+	/**
+	 * @set_axi_halt: request or release the halt of the AXI ports
+	 * @vbif: vbif context driver
+	 * @enable: true to request the halt, false to release it
+	 *
+	 * The VBIF clock is forced on while the halt is requested and handed
+	 * back to hardware control when it is released.
+	 */
+	void (*set_axi_halt)(struct dpu_hw_vbif *vbif, bool enable);
+
+	/**
+	 * @get_axi_halt_status: wait for the AXI ports to halt
+	 * @vbif: vbif context driver
+	 *
+	 * Returns: 0 if the AXI ports halted or were already idle,
+	 * -ETIMEDOUT otherwise.
+	 */
+	int (*get_axi_halt_status)(struct dpu_hw_vbif *vbif);
 };
 
 struct dpu_hw_vbif {
@@ -102,6 +121,10 @@ struct dpu_hw_vbif {
 
 	/* ops */
 	struct dpu_hw_vbif_ops ops;
+
+	/* AXI ports halted for power-off and VBIF_CLKON before the halt */
+	bool axi_halted;
+	u32 clkon;
 };
 
 struct dpu_hw_vbif *dpu_hw_vbif_init(struct drm_device *dev,

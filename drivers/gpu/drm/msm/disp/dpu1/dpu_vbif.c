@@ -246,6 +246,35 @@ void dpu_vbif_clear_errors(struct dpu_kms *dpu_kms)
 }
 
 /**
+ * dpu_vbif_axi_halt - halt or release the VBIF AXI ports around power collapse
+ * @dpu_kms:	DPU handler
+ * @halt:	true to halt before MDSS powers off, false after power-on
+ */
+void dpu_vbif_axi_halt(struct dpu_kms *dpu_kms, bool halt)
+{
+	struct dpu_hw_vbif *vbif = dpu_kms->hw_vbif;
+
+	if (!vbif || !vbif->ops.set_axi_halt || !vbif->ops.get_axi_halt_status)
+		return;
+
+	if (!halt) {
+		if (vbif->axi_halted)
+			vbif->ops.set_axi_halt(vbif, false);
+		vbif->axi_halted = false;
+		return;
+	}
+
+	if (vbif->axi_halted)
+		return;
+
+	vbif->ops.set_axi_halt(vbif, true);
+	vbif->axi_halted = true;
+
+	if (vbif->ops.get_axi_halt_status(vbif))
+		DPU_ERROR("VBIF AXI ports did not halt before power collapse\n");
+}
+
+/**
  * dpu_vbif_init_memtypes - initialize xin memory types for vbif
  * @dpu_kms:	DPU handler
  */

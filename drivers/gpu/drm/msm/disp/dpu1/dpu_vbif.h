@@ -43,6 +43,7 @@ void dpu_vbif_set_qos_remap(struct dpu_kms *dpu_kms,
 void dpu_vbif_clear_errors(struct dpu_kms *dpu_kms);
 
 void dpu_vbif_init_memtypes(struct dpu_kms *dpu_kms);
+void dpu_vbif_axi_halt(struct dpu_kms *dpu_kms, bool halt);
 
 void dpu_debugfs_vbif_init(struct dpu_kms *dpu_kms, struct dentry *debugfs_root);
 

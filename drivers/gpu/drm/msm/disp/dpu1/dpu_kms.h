@@ -86,6 +86,11 @@ struct dpu_kms {
 
 	bool has_danger_ctrl;
 
+	/* UIDLE QACTIVE_HF override forced on for power collapse */
+	bool qactive_forced;
+	/* an output has been enabled since boot */
+	bool output_seen;
+
 	struct platform_device *pdev;
 
 	struct clk_bulk_data *clocks;

@@ -1406,6 +1406,18 @@ out:
 	mutex_unlock(&dpu_enc->enc_lock);
 }
 
+/**
+ * dpu_encoder_is_enabled - whether the encoder is on
+ * @drm_enc:	encoder pointer
+ *
+ * Read without enc_lock: runtime PM calls it, while enable and disable run
+ * with the DPU already resumed.
+ */
+bool dpu_encoder_is_enabled(struct drm_encoder *drm_enc)
+{
+	return READ_ONCE(to_dpu_encoder_virt(drm_enc)->enabled);
+}
+
 /* pixel latency lines buffered by each PPB; used to size the per-PP PPB FIFO */
 #define DPU_PPB_BUF_MAX_LINES 4
 
@@ -1436,6 +1448,7 @@ static void dpu_encoder_update_ppb_size(struct dpu_encoder_virt *dpu_enc,
 static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 					struct drm_atomic_commit *state)
 {
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
 	struct dpu_encoder_virt *dpu_enc = NULL;
 	int ret = 0;
 	struct drm_display_mode *cur_mode = NULL;
@@ -1478,6 +1491,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 	_dpu_encoder_virt_enable_helper(drm_enc);
 
 	dpu_enc->enabled = true;
+	WRITE_ONCE(to_dpu_kms(priv->kms)->output_seen, true);
 
 out:
 	mutex_unlock(&dpu_enc->enc_lock);
