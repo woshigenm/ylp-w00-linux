@@ -822,6 +822,36 @@ int dev_pm_genpd_rpm_always_on(struct device *dev, bool on)
 EXPORT_SYMBOL_GPL(dev_pm_genpd_rpm_always_on);
 
 /**
+ * dev_pm_genpd_set_active_wakeup() - Keep the device's genpd on in a wakeup path
+ * @dev: Device attached to the genpd.
+ * @enable: Whether to keep the domain powered on in the wakeup path.
+ *
+ * Sets or clears GENPD_FLAG_ACTIVE_WAKEUP on the generic PM domain of @dev.
+ * When set and @dev is in the wakeup path, genpd leaves the domain powered
+ * during system suspend and does not touch its suspend/resume bookkeeping.
+ *
+ * Return: 0 on success, -ENODEV if @dev has no generic PM domain.
+ */
+int dev_pm_genpd_set_active_wakeup(struct device *dev, bool enable)
+{
+	struct generic_pm_domain *genpd;
+
+	genpd = dev_to_genpd_safe(dev);
+	if (!genpd)
+		return -ENODEV;
+
+	genpd_lock(genpd);
+	if (enable)
+		genpd->flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+	else
+		genpd->flags &= ~GENPD_FLAG_ACTIVE_WAKEUP;
+	genpd_unlock(genpd);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dev_pm_genpd_set_active_wakeup);
+
+/**
  * dev_pm_genpd_is_on() - Get device's current power domain status
  *
  * @dev: Device to get the current power status

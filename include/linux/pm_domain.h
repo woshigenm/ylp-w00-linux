@@ -331,6 +331,7 @@ void pm_genpd_inc_rejected(struct generic_pm_domain *genpd,
 			   unsigned int state_idx);
 struct device *dev_to_genpd_dev(struct device *dev);
 int dev_pm_genpd_set_performance_state(struct device *dev, unsigned int state);
+int dev_pm_genpd_set_active_wakeup(struct device *dev, bool enable);
 int dev_pm_genpd_add_notifier(struct device *dev, struct notifier_block *nb);
 int dev_pm_genpd_remove_notifier(struct device *dev);
 void dev_pm_genpd_set_next_wakeup(struct device *dev, ktime_t next);
@@ -392,6 +393,12 @@ static inline struct device *dev_to_genpd_dev(struct device *dev)
 
 static inline int dev_pm_genpd_set_performance_state(struct device *dev,
 						     unsigned int state)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int dev_pm_genpd_set_active_wakeup(struct device *dev,
+						bool enable)
 {
 	return -EOPNOTSUPP;
 }
