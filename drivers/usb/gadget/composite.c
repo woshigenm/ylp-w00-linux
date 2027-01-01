@@ -2581,7 +2581,6 @@ static int composite_bind(struct usb_gadget *gadget,
 		WARNING(cdev, "userspace failed to provide iSerialNumber\n");
 
 	INFO(cdev, "%s ready\n", composite->name);
-	android_usb_configfs_set_state(ANDROID_USB_STATE_CONNECTED);
 	return 0;
 
 fail:

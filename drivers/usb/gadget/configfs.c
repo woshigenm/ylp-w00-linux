@@ -1827,7 +1827,6 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
 	}
 
 	usb_ep_autoconfig_reset(cdev->gadget);
-	android_usb_configfs_set_state(ANDROID_USB_STATE_CONNECTED);
 	return 0;
 
 err_purge_funcs:
