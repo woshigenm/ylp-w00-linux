@@ -1477,39 +1477,61 @@ static bool qcom_pcie_link_up(struct dw_pcie *pci)
 	return val != U16_MAX && (val & PCI_EXP_LNKSTA_DLLLA);
 }
 
+struct qcom_pcie_retained_walk {
+	bool found;
+	bool invalid;
+};
+
 static int qcom_pcie_retained_ep(struct pci_dev *dev, void *data)
 {
-	bool *retained = data;
+	struct qcom_pcie_retained_walk *walk = data;
 	struct pci_dev *rp;
 
 	if (pci_is_bridge(dev))
 		return 0;
 
-	rp = pci_upstream_bridge(dev);
-	if (!rp || pci_pcie_type(rp) != PCI_EXP_TYPE_ROOT_PORT)
-		return 0;
-
+	/* PCI core left this endpoint in D0 and saved its state. */
 	if (!dev->state_saved || !dev->skip_bus_pm ||
 	    dev->current_state != PCI_D0)
 		return 0;
 
-	if (!rp->skip_bus_pm || rp->current_state != PCI_D0)
-		return 0;
+	walk->found = true;
 
-	*retained = true;
-	return 1;
+	rp = pci_upstream_bridge(dev);
+	if (pci_channel_offline(dev) || !rp ||
+	    pci_pcie_type(rp) != PCI_EXP_TYPE_ROOT_PORT ||
+	    pci_channel_offline(rp) || !rp->skip_bus_pm ||
+	    rp->current_state != PCI_D0) {
+		walk->invalid = true;
+		return 1;
+	}
+
+	return 0;
 }
 
-static bool qcom_pcie_has_retained_endpoint(struct qcom_pcie *pcie)
+/*
+ * Return 0 with @found=false when no endpoint is being kept in D0 (normal
+ * full-stop suspend), 0 with @found=true when the retained endpoint and its
+ * root port are in the expected state, or -EIO if a retained endpoint exists
+ * without a valid root port.  The latter must abort suspend instead of
+ * falling through to the destructive full-stop path.
+ */
+static int qcom_pcie_retained_state(struct qcom_pcie *pcie, bool *found)
 {
 	struct pci_host_bridge *bridge = pcie->pci->pp.bridge;
-	bool retained = false;
+	struct qcom_pcie_retained_walk walk = {};
+
+	*found = false;
 
 	if (!bridge || !bridge->bus)
-		return false;
+		return -EIO;
 
-	pci_walk_bus(bridge->bus, qcom_pcie_retained_ep, &retained);
-	return retained;
+	pci_walk_bus(bridge->bus, qcom_pcie_retained_ep, &walk);
+	if (walk.invalid)
+		return -EIO;
+
+	*found = walk.found;
+	return 0;
 }
 
 static bool qcom_pcie_dbi_accessible(struct dw_pcie *pci)
@@ -2584,23 +2606,32 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		return 0;
 
 	if (pcie->guard_retention &&
-	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
-	    qcom_pcie_has_retained_endpoint(pcie)) {
-		if (!qcom_pcie_link_up(pcie->pci)) {
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		bool found;
+
+		ret = qcom_pcie_retained_state(pcie, &found);
+		if (ret) {
 			pcie->retained = false;
-			dev_err(dev, "YLP PCIe retention abort: link down\n");
-			return -ENOLINK;
+			dev_err(dev, "YLP PCIe retention abort: invalid retained endpoint/root port state\n");
+			return ret;
 		}
-		if (!qcom_pcie_dbi_accessible(pcie->pci)) {
-			pcie->retained = false;
-			dev_err(dev, "YLP PCIe retention abort: DBI inaccessible\n");
-			return -EIO;
+		if (found) {
+			if (!qcom_pcie_link_up(pcie->pci)) {
+				pcie->retained = false;
+				dev_err(dev, "YLP PCIe retention abort: link down\n");
+				return -ENOLINK;
+			}
+			if (!qcom_pcie_dbi_accessible(pcie->pci)) {
+				pcie->retained = false;
+				dev_err(dev, "YLP PCIe retention abort: DBI inaccessible\n");
+				return -EIO;
+			}
+			if (!pcie->retained) {
+				pcie->retained = true;
+				dev_info(dev, "YLP PCIe retention retained=1\n");
+			}
+			return 0;
 		}
-		if (!pcie->retained) {
-			pcie->retained = true;
-			dev_info(dev, "YLP PCIe retention retained=1\n");
-		}
-		return 0;
 	}
 	if (pcie->guard_retention && pcie->retained)
 		pcie->retained = false;
