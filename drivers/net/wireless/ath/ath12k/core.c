@@ -226,9 +226,39 @@ static void ath12k_peach_pdev_log_failure(struct ath12k_base *ab,
 	}
 
 	ath12k_warn(ab,
-		    "Peach pdev sleep failure: mode=pdev generation=%u stage=%s rc=%d reason=%s dev_state=%d pm_state=0x%x\n",
+		    "Peach pdev sleep failure: mode=pdev generation=%u stage=%s rc=%d reason=%s dev_state=%d pm_state=0x%x mhi_m3=%d armed=%d\n",
 		    pm->generation, ath12k_peach_stage_str(stage), rc, reason,
-		    dev_state, pm_state);
+		    dev_state, pm_state, pm->mhi_m3, pm->armed);
+}
+
+static int ath12k_peach_pdev_pci_state_check(struct ath12k_base *ab)
+{
+	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+	struct pci_dev *pdev = ab_pci->pdev;
+	u16 command;
+	int ret;
+
+	if (!pdev)
+		return -ENODEV;
+
+	if (READ_ONCE(pdev->current_state) != PCI_D0)
+		return -EIO;
+
+	if (pci_channel_offline(pdev))
+		return -ENOLINK;
+
+	ret = pci_read_config_word(pdev, PCI_COMMAND, &command);
+	if (ret)
+		return pcibios_err_to_errno(ret);
+
+	if (PCI_POSSIBLE_ERROR(command))
+		return -ENOLINK;
+
+	if ((command & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) !=
+	    (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER))
+		return -EIO;
+
+	return 0;
 }
 
 static bool ath12k_peach_pdev_sleep_gate(struct ath12k_base *ab)
@@ -245,6 +275,9 @@ static bool ath12k_peach_pdev_sleep_gate(struct ath12k_base *ab)
 		return false;
 
 	if (ab->hif.bus != ATH12K_BUS_PCI || !ab_pci->mhi_ctrl)
+		return false;
+
+	if (ab->peach_sleep.state != ATH12K_PEACH_SLEEP_IDLE)
 		return false;
 
 	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
@@ -269,6 +302,12 @@ static bool ath12k_peach_pdev_sleep_gate(struct ath12k_base *ab)
 	    test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags))
 		return false;
 
+	/* wiphy_suspend() runs before the PCI endpoint suspend and removes
+	 * all interfaces/vdevs when WoWLAN is not configured. An empty vdev
+	 * set here therefore means the stack is stopped and firmware is
+	 * disconnected, even if the host had an active connection before
+	 * entering system suspend.
+	 */
 	spin_lock_bh(&ar->data_lock);
 	ok = !ah->hw->wiphy->wowlan_config &&
 	     !ar->allocated_vdev_map &&
@@ -277,7 +316,19 @@ static bool ath12k_peach_pdev_sleep_gate(struct ath12k_base *ab)
 	     list_empty(&ar->arvifs);
 	spin_unlock_bh(&ar->data_lock);
 
-	return ok;
+	if (!ok) {
+		ath12k_dbg(ab, ATH12K_DBG_PCI,
+			   "Peach pdev sleep gate: vdev/arvif still allocated\n");
+		return false;
+	}
+
+	if (ar->num_peers) {
+		ath12k_dbg(ab, ATH12K_DBG_PCI,
+			   "Peach pdev sleep gate: peers still allocated\n");
+		return false;
+	}
+
+	return true;
 }
 
 void ath12k_peach_pdev_resume_event(struct ath12k_base *ab, int rc)
@@ -341,13 +392,13 @@ static int ath12k_peach_pdev_resume_handshake(struct ath12k_base *ab,
 	return rc;
 }
 
-static void ath12k_peach_pdev_schedule_recovery(struct ath12k_base *ab,
-						enum ath12k_peach_stage stage,
-						int rc)
+static void ath12k_peach_pdev_mark_fault(struct ath12k_base *ab,
+					 enum ath12k_peach_stage stage,
+					 int rc, const char *reason)
 {
 	struct ath12k_peach_sleep *pm = &ab->peach_sleep;
 
-	ath12k_peach_pdev_log_failure(ab, stage, rc, "scheduling recovery");
+	ath12k_peach_pdev_log_failure(ab, stage, rc, reason);
 
 	if (ab->hif.bus == ATH12K_BUS_PCI) {
 		struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
@@ -358,11 +409,20 @@ static void ath12k_peach_pdev_schedule_recovery(struct ath12k_base *ab,
 	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
 
-	pm->state = ATH12K_PEACH_SLEEP_IDLE;
-	pm->stage = ATH12K_PEACH_STAGE_RECOVERY;
+	pm->state = ATH12K_PEACH_SLEEP_FAULT;
+	pm->stage = stage;
 	pm->last_error = rc;
-	pm->generation = 0;
+	pm->armed = false;
+	pm->pdev_sleep = false;
+	pm->full_stop = false;
+	pm->mhi_m3 = false;
+}
 
+static void ath12k_peach_pdev_schedule_recovery(struct ath12k_base *ab,
+						enum ath12k_peach_stage stage,
+						int rc)
+{
+	ath12k_peach_pdev_mark_fault(ab, stage, rc, "scheduling recovery");
 	queue_work(ab->workqueue_aux, &ab->reset_work);
 }
 
@@ -392,13 +452,28 @@ int ath12k_core_peach_pdev_suspend(struct ath12k_base *ab)
 		return 1;
 	}
 
+	ret = ath12k_peach_pdev_pci_state_check(ab);
+	if (ret) {
+		ath12k_dbg(ab, ATH12K_DBG_PCI,
+			   "Peach pdev sleep gate: PCI state check failed: %d\n",
+			   ret);
+		return 1;
+	}
+
 	pm->generation = generation;
 	pm->stage = ATH12K_PEACH_STAGE_DP_RX;
 	if (ath12k_dp_rx_frags_pending(ab)) {
 		ath12k_dbg(ab, ATH12K_DBG_PCI,
 			   "Peach pdev sleep gate: RX fragments pending\n");
+		pm->generation = 0;
 		return 1;
 	}
+
+	pm->pdev_sleep = true;
+	pm->armed = false;
+	pm->mhi_m3 = false;
+	pm->full_stop = false;
+	pm->last_error = 0;
 
 	pm->stage = ATH12K_PEACH_STAGE_WMI_SUSPEND;
 	ath12k_htc_suspend_arm(&ab->htc);
@@ -407,6 +482,7 @@ int ath12k_core_peach_pdev_suspend(struct ath12k_base *ab)
 		ath12k_htc_suspend_disarm(&ab->htc);
 		ath12k_peach_pdev_log_failure(ab, ATH12K_PEACH_STAGE_WMI_SUSPEND,
 					      ret, "WMI PDEV suspend send failed");
+		pm->pdev_sleep = false;
 		pm->stage = ATH12K_PEACH_STAGE_IDLE;
 		pm->generation = 0;
 		return 1;
@@ -414,9 +490,39 @@ int ath12k_core_peach_pdev_suspend(struct ath12k_base *ab)
 
 	pm->stage = ATH12K_PEACH_STAGE_HTC_SUSPEND;
 	ret = ath12k_htc_suspend_wait(&ab->htc, ATH12K_PEACH_PDEV_TIMEOUT_HZ);
+	if (ret == -ETIMEDOUT) {
+		/* No reply after send: target state is unknown, use fault
+		 * recovery instead of assuming full-stop is safe.
+		 */
+		ath12k_peach_pdev_schedule_recovery(ab,
+						    ATH12K_PEACH_STAGE_HTC_SUSPEND,
+						    ret);
+		return ret;
+	}
 	if (ret) {
+		/* Firmware explicitly NACKed; it remains in M0/active. */
 		ath12k_peach_pdev_log_failure(ab, ATH12K_PEACH_STAGE_HTC_SUSPEND,
-					      ret, "HTC suspend NACK/timeout");
+					      ret, "HTC suspend NACK");
+		pm->pdev_sleep = false;
+		pm->stage = ATH12K_PEACH_STAGE_IDLE;
+		pm->generation = 0;
+		return 1;
+	}
+
+	pm->stage = ATH12K_PEACH_STAGE_DP_RX;
+	if (ath12k_dp_rx_frags_pending(ab) ||
+	    !ath12k_qmi_peach_current(ab, generation)) {
+		ath12k_peach_pdev_log_failure(ab, ATH12K_PEACH_STAGE_DP_RX,
+					      -EBUSY,
+					      "fragments pending or QMI stale after HTC ACK");
+		ret = ath12k_peach_pdev_resume_handshake(ab, ar);
+		if (ret) {
+			ath12k_peach_pdev_schedule_recovery(ab,
+							    ATH12K_PEACH_STAGE_DP_RX,
+							    ret);
+			return ret;
+		}
+		pm->pdev_sleep = false;
 		pm->stage = ATH12K_PEACH_STAGE_IDLE;
 		pm->generation = 0;
 		return 1;
@@ -424,9 +530,6 @@ int ath12k_core_peach_pdev_suspend(struct ath12k_base *ab)
 
 	pm->stage = ATH12K_PEACH_STAGE_IRQ_DISABLE;
 	ath12k_hif_irq_disable(ab);
-	/* Kept as the existing disable_sync + cancel_work_sync for this phase;
-	 * a later phase can replace it with a drain-only CE stop.
-	 */
 	ath12k_hif_ce_irq_disable(ab);
 
 	pm->stage = ATH12K_PEACH_STAGE_DP_RX;
@@ -436,12 +539,23 @@ int ath12k_core_peach_pdev_suspend(struct ath12k_base *ab)
 					      -EBUSY,
 					      "fragments pending or QMI stale before M3");
 		ath12k_hif_ce_irq_enable(ab);
-		ath12k_hif_irq_enable(ab);
-		ret = ath12k_peach_pdev_resume_handshake(ab, ar);
-		if (ret)
-			ath12k_warn(ab,
-				    "Peach pdev sleep abort: PDEV resume handshake failed: %d\n",
-				    ret);
+		ret = ath12k_ce_rx_post_buf_checked(ab);
+		if (!ret)
+			ret = ath12k_peach_pdev_resume_handshake(ab, ar);
+		if (!ret)
+			ath12k_hif_irq_enable(ab);
+		else
+			ath12k_peach_pdev_log_failure(ab,
+						      ATH12K_PEACH_STAGE_DP_RX,
+						      ret,
+						      "abort PDEV resume failed");
+		if (ret) {
+			ath12k_peach_pdev_schedule_recovery(ab,
+							    ATH12K_PEACH_STAGE_DP_RX,
+							    ret);
+			return ret;
+		}
+		pm->pdev_sleep = false;
 		pm->stage = ATH12K_PEACH_STAGE_IDLE;
 		pm->generation = 0;
 		return 1;
@@ -450,38 +564,46 @@ int ath12k_core_peach_pdev_suspend(struct ath12k_base *ab)
 	pm->stage = ATH12K_PEACH_STAGE_MHI_SUSPEND;
 	ret = ath12k_hif_suspend(ab);
 	if (ret) {
-		ath12k_peach_pdev_log_failure(ab, ATH12K_PEACH_STAGE_MHI_SUSPEND,
-					      ret, "MHI suspend failed");
-		pm->state = ATH12K_PEACH_SLEEP_FAULT;
-		pm->last_error = ret;
-		return 0;
+		ath12k_peach_pdev_schedule_recovery(ab,
+						    ATH12K_PEACH_STAGE_MHI_SUSPEND,
+						    ret);
+		return ret;
 	}
 
-	if (!mhi_ctrl || mhi_ctrl->dev_state != MHI_STATE_M3) {
-		ath12k_peach_pdev_log_failure(ab, ATH12K_PEACH_STAGE_MHI_SUSPEND,
-					      -EIO, "MHI not in M3 after suspend");
-		pm->state = ATH12K_PEACH_SLEEP_FAULT;
-		pm->last_error = -EIO;
-		return 0;
+	if (!mhi_ctrl || READ_ONCE(mhi_ctrl->dev_state) != MHI_STATE_M3) {
+		ret = -EIO;
+		ath12k_peach_pdev_schedule_recovery(ab,
+						    ATH12K_PEACH_STAGE_MHI_SUSPEND,
+						    ret);
+		return ret;
 	}
 
+	pm->mhi_m3 = true;
+	pm->armed = true;
 	pm->state = ATH12K_PEACH_SLEEP_ARMED;
 	pm->stage = ATH12K_PEACH_STAGE_ARMED;
 	pm->last_error = 0;
-	ath12k_dbg(ab, ATH12K_DBG_PCI,
-		   "Peach pdev sleep armed generation=%u\n", generation);
+
+	ath12k_info(ab,
+		    "Peach pdev sleep armed generation=%u (stack stopped, no vdev)\n",
+		    generation);
 
 	return 0;
 }
 
 bool ath12k_peach_pdev_sleep_pending(struct ath12k_base *ab)
 {
-	return ab->peach_sleep.state != ATH12K_PEACH_SLEEP_IDLE;
+	struct ath12k_peach_sleep *pm = &ab->peach_sleep;
+
+	return pm->state != ATH12K_PEACH_SLEEP_IDLE || pm->armed ||
+	       pm->mhi_m3;
 }
 
 bool ath12k_peach_pdev_sleep_armed(struct ath12k_base *ab)
 {
-	return ab->peach_sleep.state == ATH12K_PEACH_SLEEP_ARMED;
+	struct ath12k_peach_sleep *pm = &ab->peach_sleep;
+
+	return pm->state == ATH12K_PEACH_SLEEP_ARMED && pm->armed;
 }
 
 int ath12k_core_peach_suspend_late(struct ath12k_base *ab)
@@ -500,21 +622,23 @@ int ath12k_core_peach_suspend_late(struct ath12k_base *ab)
 		return 0;
 
 	if (!ath12k_qmi_peach_current(ab, pm->generation)) {
-		ath12k_peach_pdev_log_failure(ab, ATH12K_PEACH_STAGE_LATE,
-					      -ESTALE, "QMI not current in late");
+		ath12k_peach_pdev_schedule_recovery(ab, ATH12K_PEACH_STAGE_LATE,
+						    -ESTALE);
+		return -ESTALE;
+	}
+
+	if (!mhi_ctrl || READ_ONCE(mhi_ctrl->dev_state) != MHI_STATE_M3 ||
+	    !pm->mhi_m3) {
+		ath12k_peach_pdev_schedule_recovery(ab, ATH12K_PEACH_STAGE_LATE,
+						    -EIO);
 		return -EIO;
 	}
 
-	if (!mhi_ctrl || mhi_ctrl->dev_state != MHI_STATE_M3) {
-		ath12k_peach_pdev_log_failure(ab, ATH12K_PEACH_STAGE_LATE,
-					      -EIO, "MHI dev_state not M3 in late");
-		return -EIO;
-	}
-
-	if (!ab_pci->pdev || ab_pci->pdev->current_state != PCI_D0) {
-		ath12k_peach_pdev_log_failure(ab, ATH12K_PEACH_STAGE_LATE,
-					      -EIO, "PCI endpoint not D0 in late");
-		return -EIO;
+	ret = ath12k_peach_pdev_pci_state_check(ab);
+	if (ret) {
+		ath12k_peach_pdev_schedule_recovery(ab, ATH12K_PEACH_STAGE_LATE,
+						    ret);
+		return ret;
 	}
 
 	/* TODO: platform PCIe retention contract (qcom-pcie guard_retention /
@@ -549,14 +673,15 @@ int ath12k_peach_pdev_resume(struct ath12k_base *ab)
 	if (ab->hif.bus != ATH12K_BUS_PCI)
 		return 0;
 
-	if (pm->state == ATH12K_PEACH_SLEEP_IDLE)
+	if (!ath12k_peach_pdev_sleep_pending(ab))
 		return 0;
 
 	if (pm->state == ATH12K_PEACH_SLEEP_FAULT) {
+		ret = pm->last_error ?: -EIO;
 		ath12k_peach_pdev_schedule_recovery(ab,
 						    ATH12K_PEACH_STAGE_RECOVERY,
-						    pm->last_error);
-		return pm->last_error ? pm->last_error : -EIO;
+						    ret);
+		return ret;
 	}
 
 	ab_pci = ath12k_pci_priv(ab);
@@ -573,18 +698,17 @@ int ath12k_peach_pdev_resume(struct ath12k_base *ab)
 		return ret;
 	}
 
-	/* PCI core regular resume normally restored standard config already. */
-	if (pdev->current_state != PCI_D0) {
-		ret = pci_set_power_state(pdev, PCI_D0);
-		if (ret) {
-			ath12k_peach_pdev_schedule_recovery(ab,
-							    ATH12K_PEACH_STAGE_RESUME_PCI,
-							    ret);
-			return ret;
-		}
+	/* PCI core regular resume already restored standard config when
+	 * state_saved was set; abort paths leave state_saved false with PCI
+	 * still in D0. Verify the endpoint is usable before touching MHI.
+	 */
+	ret = ath12k_peach_pdev_pci_state_check(ab);
+	if (ret) {
+		ath12k_peach_pdev_schedule_recovery(ab,
+						    ATH12K_PEACH_STAGE_RESUME_PCI,
+						    ret);
+		return ret;
 	}
-	if (pdev->state_saved)
-		pci_restore_state(pdev);
 
 	pm->stage = ATH12K_PEACH_STAGE_RESUME_QMI;
 	if (!ath12k_qmi_peach_current(ab, generation)) {
@@ -595,10 +719,6 @@ int ath12k_peach_pdev_resume(struct ath12k_base *ab)
 		return ret;
 	}
 
-	pm->stage = ATH12K_PEACH_STAGE_RESUME_CE;
-	ath12k_hif_ce_irq_enable(ab);
-	ath12k_ce_rx_post_buf(ab);
-
 	pm->stage = ATH12K_PEACH_STAGE_RESUME_MHI;
 	ret = ath12k_hif_resume(ab);
 	if (ret) {
@@ -608,11 +728,21 @@ int ath12k_peach_pdev_resume(struct ath12k_base *ab)
 		return ret;
 	}
 
-	if (mhi_ctrl->dev_state != MHI_STATE_M0 &&
-	    mhi_ctrl->dev_state != MHI_STATE_M2) {
+	if (READ_ONCE(mhi_ctrl->dev_state) != MHI_STATE_M0 &&
+	    READ_ONCE(mhi_ctrl->dev_state) != MHI_STATE_M2) {
 		ret = -EIO;
 		ath12k_peach_pdev_schedule_recovery(ab,
 						    ATH12K_PEACH_STAGE_RESUME_MHI,
+						    ret);
+		return ret;
+	}
+
+	pm->stage = ATH12K_PEACH_STAGE_RESUME_CE;
+	ath12k_hif_ce_irq_enable(ab);
+	ret = ath12k_ce_rx_post_buf_checked(ab);
+	if (ret) {
+		ath12k_peach_pdev_schedule_recovery(ab,
+						    ATH12K_PEACH_STAGE_RESUME_CE,
 						    ret);
 		return ret;
 	}
@@ -639,12 +769,16 @@ int ath12k_peach_pdev_resume(struct ath12k_base *ab)
 
 	pm->state = ATH12K_PEACH_SLEEP_IDLE;
 	pm->stage = ATH12K_PEACH_STAGE_IDLE;
+	pm->armed = false;
+	pm->pdev_sleep = false;
+	pm->full_stop = false;
+	pm->mhi_m3 = false;
 	pm->last_error = 0;
 	pm->generation = 0;
 
-	ath12k_dbg(ab, ATH12K_DBG_PCI,
-		   "Peach pdev sleep resume complete generation=%u\n",
-		   generation);
+	ath12k_info(ab,
+		    "Peach pdev sleep resume complete generation=%u\n",
+		    generation);
 
 	return 0;
 }
@@ -652,7 +786,10 @@ int ath12k_peach_pdev_resume(struct ath12k_base *ab)
 int ath12k_core_suspend(struct ath12k_base *ab)
 {
 	struct ath12k *ar;
+	bool fallback = false;
 	int ret, i;
+
+	ab->peach_sleep.full_stop = false;
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
@@ -672,13 +809,26 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 			return ret;
 		}
 
-		if (!ath12k_core_peach_pdev_suspend(ab)) {
+		ret = ath12k_core_peach_pdev_suspend(ab);
+		if (ret < 0) {
+			wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
+			return ret;
+		}
+		if (ret == 0) {
 			wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
 			return 0;
 		}
 
+		/* Helper returned 1: run the existing full-stop in late. */
+		if (ath12k_peach_pdev_sleep &&
+		    ath12k_is_ylp_w00_peach(ab))
+			fallback = true;
+
 		wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
 	}
+
+	if (fallback)
+		ab->peach_sleep.full_stop = true;
 
 	/* PM framework skips suspend_late/resume_early callbacks
 	 * if other devices report errors in their suspend callbacks.
@@ -699,18 +849,33 @@ EXPORT_SYMBOL(ath12k_core_suspend);
 
 int ath12k_core_suspend_late(struct ath12k_base *ab)
 {
+	bool forced_full_stop = ab->peach_sleep.full_stop;
 	int ret;
 
-	ret = ath12k_core_continue_suspend_resume(ab);
-	if (ret <= 0)
-		return ret;
+	if (!forced_full_stop && ath12k_peach_pdev_sleep_pending(ab))
+		return 0;
+
+	if (forced_full_stop) {
+		ath12k_dbg(ab, ATH12K_DBG_PCI,
+			   "Peach pdev sleep fallback: running full-stop late\n");
+	} else {
+		ret = ath12k_core_continue_suspend_resume(ab);
+		if (ret <= 0)
+			return ret;
+	}
 
 	ath12k_acpi_stop(ab);
 
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
 
-	ath12k_hif_power_down(ab, true);
+	ret = ath12k_hif_power_down(ab, true);
+	ab->peach_sleep.full_stop = false;
+	if (ret) {
+		ath12k_warn(ab, "failed to power down hif during suspend: %d\n",
+			    ret);
+		return ret;
+	}
 
 	return 0;
 }
@@ -719,6 +884,9 @@ EXPORT_SYMBOL(ath12k_core_suspend_late);
 int ath12k_core_resume_early(struct ath12k_base *ab)
 {
 	int ret;
+
+	if (ath12k_peach_pdev_sleep_pending(ab))
+		return 0;
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
@@ -737,6 +905,14 @@ int ath12k_core_resume(struct ath12k_base *ab)
 {
 	long time_left;
 	int ret;
+
+	ab->peach_sleep.full_stop = false;
+
+	if (ath12k_peach_pdev_sleep_pending(ab)) {
+		ath12k_dbg(ab, ATH12K_DBG_PCI,
+			   "Peach pdev sleep pending; skipping full-stop resume\n");
+		return 0;
+	}
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
@@ -2262,6 +2438,17 @@ static void ath12k_core_post_reconfigure_recovery(struct ath12k_base *ab)
 	complete(&ab->driver_recovery);
 }
 
+static void ath12k_core_reset_complete(struct ath12k_base *ab)
+{
+	if (!xchg(&ab->is_reset, false))
+		return;
+
+	atomic_set(&ab->fail_cont_count, 0);
+	atomic_dec_if_positive(&ab->reset_count);
+	complete(&ab->reset_complete);
+	ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset success\n");
+}
+
 static void ath12k_core_restart(struct work_struct *work)
 {
 	struct ath12k_base *ab = container_of(work, struct ath12k_base, restart_work);
@@ -2272,17 +2459,19 @@ static void ath12k_core_restart(struct work_struct *work)
 	ret = ath12k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath12k_err(ab, "failed to reconfigure driver on crash recovery\n");
+		if (ath12k_is_peach_hw(ab)) {
+			if (xchg(&ab->is_reset, false)) {
+				atomic_dec_if_positive(&ab->reset_count);
+				complete(&ab->reset_complete);
+			}
+			atomic_inc(&ab->fail_cont_count);
+		}
 		return;
 	}
 
 	if (ab->is_reset) {
-		if (!test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags)) {
-			atomic_dec(&ab->reset_count);
-			complete(&ab->reset_complete);
-			ab->is_reset = false;
-			atomic_set(&ab->fail_cont_count, 0);
-			ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset success\n");
-		}
+		if (!test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags))
+			ath12k_core_reset_complete(ab);
 
 		mutex_lock(&ag->mutex);
 
@@ -2293,6 +2482,26 @@ static void ath12k_core_restart(struct work_struct *work)
 
 		for (i = 0; i < ag->num_hw; i++) {
 			ah = ath12k_ag_to_ah(ag, i);
+
+			/* Peach single-radio with interfaces stopped has no
+			 * mac80211 reconfig_complete callback. Complete the
+			 * reset cleanup here instead of leaving reset_count
+			 * and reset_complete leaked.
+			 */
+			if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
+				bool off;
+
+				wiphy_lock(ah->hw->wiphy);
+				off = ah->state == ATH12K_HW_STATE_OFF;
+				if (off)
+					ieee80211_wake_queues(ah->hw);
+				wiphy_unlock(ah->hw->wiphy);
+
+				if (off) {
+					ath12k_core_reset_complete(ab);
+					continue;
+				}
+			}
 			ieee80211_restart_hw(ah->hw);
 		}
 
@@ -2307,7 +2516,7 @@ static void ath12k_core_reset(struct work_struct *work)
 {
 	struct ath12k_base *ab = container_of(work, struct ath12k_base, reset_work);
 	struct ath12k_hw_group *ag = ab->ag;
-	int reset_count, fail_cont_count, i;
+	int reset_count, fail_cont_count, i, ret;
 	long time_left;
 
 	if (!(test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags))) {
@@ -2365,7 +2574,17 @@ static void ath12k_core_reset(struct work_struct *work)
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
 
-	ath12k_hif_power_down(ab, false);
+	ret = ath12k_hif_power_down(ab, false);
+	if (ret) {
+		ath12k_err(ab, "failed to power down hif during reset: %d\n",
+			   ret);
+		ath12k_core_reset_complete(ab);
+		atomic_inc(&ab->fail_cont_count);
+		mutex_lock(&ag->mutex);
+		ath12k_core_to_group_ref_put(ab);
+		mutex_unlock(&ag->mutex);
+		return;
+	}
 
 	/* prepare for power up */
 	ab->qmi.num_radios = U8_MAX;
@@ -2916,7 +3135,11 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
 	if (!ab->workqueue)
 		goto err_sc_free;
 
-	ab->workqueue_aux = create_singlethread_workqueue("ath12k_aux_wq");
+	/* reset_work is the only user; defer fault recovery until system PM
+	 * and cfg80211 finish unwinding, while the main workqueue stays live.
+	 */
+	ab->workqueue_aux = alloc_ordered_workqueue("ath12k_aux_wq",
+						    WQ_MEM_RECLAIM | WQ_FREEZABLE);
 	if (!ab->workqueue_aux)
 		goto err_free_wq;
 

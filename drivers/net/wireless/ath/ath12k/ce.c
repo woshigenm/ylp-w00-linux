@@ -546,7 +546,7 @@ void ath12k_ce_cleanup_pipes(struct ath12k_base *ab)
 	}
 }
 
-void ath12k_ce_rx_post_buf(struct ath12k_base *ab)
+int ath12k_ce_rx_post_buf_checked(struct ath12k_base *ab)
 {
 	struct ath12k_ce_pipe *pipe;
 	int i;
@@ -561,12 +561,21 @@ void ath12k_ce_rx_post_buf(struct ath12k_base *ab)
 
 			ath12k_warn(ab, "failed to post rx buf to pipe: %d err: %d\n",
 				    i, ret);
-			mod_timer(&ab->rx_replenish_retry,
-				  jiffies + ATH12K_CE_RX_POST_RETRY_JIFFIES);
-
-			return;
+			return ret;
 		}
 	}
+
+	return 0;
+}
+
+void ath12k_ce_rx_post_buf(struct ath12k_base *ab)
+{
+	int ret;
+
+	ret = ath12k_ce_rx_post_buf_checked(ab);
+	if (ret)
+		mod_timer(&ab->rx_replenish_retry,
+			  jiffies + ATH12K_CE_RX_POST_RETRY_JIFFIES);
 }
 
 void ath12k_ce_rx_replenish_retry(struct timer_list *t)

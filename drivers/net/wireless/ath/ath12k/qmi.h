@@ -88,6 +88,7 @@ enum qmi_wlanfw_ext_fw_bin_type_enum_v01 {
 struct ath12k_qmi_driver_event {
 	struct list_head list;
 	enum ath12k_qmi_event_type type;
+	u32 generation;
 	void *data;
 };
 
@@ -167,7 +168,9 @@ struct ath12k_qmi {
 	/* protected with struct ath12k_qmi::event_lock */
 	bool block_event;
 	bool online;
+	bool stopping;
 	u32 generation;
+	struct qmi_service *server;
 
 	u8 num_radios;
 	struct target_info target;

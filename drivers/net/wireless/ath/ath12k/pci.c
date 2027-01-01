@@ -399,12 +399,9 @@ static void ath12k_pci_ce_irq_disable(struct ath12k_base *ab, u16 ce_id)
 	disable_irq_nosync(ab->irq_num[irq_idx]);
 }
 
-static void ath12k_pci_ce_irqs_disable(struct ath12k_base *ab)
+static void ath12k_pci_mask_ce_irqs(struct ath12k_base *ab)
 {
 	int i;
-
-	if (!test_and_clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
-		return;
 
 	for (i = 0; i < ab->hw_params->ce_count; i++) {
 		if (ath12k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
@@ -1013,9 +1010,33 @@ void ath12k_pci_cancel_workqueue(struct ath12k_base *ab)
 
 void ath12k_pci_ce_irq_disable_sync(struct ath12k_base *ab)
 {
-	ath12k_pci_ce_irqs_disable(ab);
+	struct ath12k_ce_pipe *ce_pipe;
+	int i;
+
+	if (!test_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags)) {
+		timer_delete_sync(&ab->rx_replenish_retry);
+		return;
+	}
+
+	/* Mask first, wait for in-flight handlers, then flush the workers so
+	 * their completions are processed and their own enable_irq() is
+	 * balanced before we publish the stopped state.
+	 */
+	ath12k_pci_mask_ce_irqs(ab);
 	ath12k_pci_sync_ce_irqs(ab);
-	ath12k_pci_cancel_workqueue(ab);
+
+	for (i = 0; i < ab->hw_params->ce_count; i++) {
+		ce_pipe = &ab->ce.ce_pipe[i];
+		if (ath12k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
+			continue;
+		flush_work(&ce_pipe->intr_wq);
+	}
+
+	spin_lock_bh(&ab->ce.ce_lock);
+	clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
+	spin_unlock_bh(&ab->ce.ce_lock);
+
+	timer_delete_sync(&ab->rx_replenish_retry);
 }
 
 int ath12k_pci_map_service_to_pipe(struct ath12k_base *ab, u16 service_id,
@@ -1159,11 +1180,34 @@ void ath12k_pci_ext_irq_enable(struct ath12k_base *ab)
 
 void ath12k_pci_ext_irq_disable(struct ath12k_base *ab)
 {
+	int i;
+
 	if (!test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
 		return;
 
-	__ath12k_pci_ext_irq_disable(ab);
+	if (!ab->peach_sleep.pdev_sleep) {
+		__ath12k_pci_ext_irq_disable(ab);
+		ath12k_pci_sync_ext_irqs(ab);
+		return;
+	}
+
+	/* Retained sleep: keep the flag set while NAPI drains signalled
+	 * completions, then clear it after all groups are quiesced.
+	 */
+	for (i = 0; i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++) {
+		struct ath12k_ext_irq_grp *irq_grp = &ab->ext_irq_grp[i];
+
+		ath12k_pci_ext_grp_disable(irq_grp);
+
+		if (irq_grp->napi_enabled) {
+			napi_synchronize(&irq_grp->napi);
+			napi_disable(&irq_grp->napi);
+			irq_grp->napi_enabled = false;
+		}
+	}
+
 	ath12k_pci_sync_ext_irqs(ab);
+	clear_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags);
 }
 
 int ath12k_pci_hif_suspend(struct ath12k_base *ab)
@@ -1500,6 +1544,13 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 	ab_pci->register_window = 0;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 	clear_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
+	ab->peach_sleep.state = ATH12K_PEACH_SLEEP_IDLE;
+	ab->peach_sleep.stage = ATH12K_PEACH_STAGE_IDLE;
+	ab->peach_sleep.armed = false;
+	ab->peach_sleep.pdev_sleep = false;
+	ab->peach_sleep.full_stop = false;
+	ab->peach_sleep.mhi_m3 = false;
+	ab->peach_sleep.generation = 0;
 	ath12k_pci_sw_reset(ab_pci->ab, true);
 
 	/* Disable ASPM during firmware download due to problems switching
@@ -1535,24 +1586,40 @@ err_unwind:
 	return ret;
 }
 
-void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
+int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+	struct ath12k_peach_sleep *pm = &ab->peach_sleep;
+	int ret;
 
 	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
-		return;
+		return 0;
 
 	/* restore aspm in case firmware bootup fails */
 	ath12k_pci_aspm_restore(ab_pci);
 
 	ath12k_pci_force_wake(ab_pci->ab);
 	ath12k_pci_msi_disable(ab_pci);
-	if (test_and_clear_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags))
+	if (test_and_clear_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags)) {
 		ath12k_mhi_recover(ab_pci);
-	else
-		ath12k_mhi_stop(ab_pci, is_suspend);
+		pm->state = ATH12K_PEACH_SLEEP_IDLE;
+		pm->armed = false;
+		pm->pdev_sleep = false;
+		pm->full_stop = false;
+		pm->mhi_m3 = false;
+		pm->generation = 0;
+	} else {
+		ret = ath12k_mhi_stop(ab_pci, is_suspend);
+		if (ret) {
+			ath12k_err(ab, "failed to stop MHI: %d\n", ret);
+			return ret;
+		}
+	}
+
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 	ath12k_pci_sw_reset(ab_pci->ab, false);
+
+	return 0;
 }
 
 static const struct ath12k_hif_ops ath12k_pci_hif_ops = {

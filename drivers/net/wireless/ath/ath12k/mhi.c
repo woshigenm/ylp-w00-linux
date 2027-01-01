@@ -12,6 +12,7 @@
 #include "debug.h"
 #include "mhi.h"
 #include "pci.h"
+#include "ylp-w00.h"
 
 #define MHI_TIMEOUT_DEFAULT_MS	90000
 #define ATH12K_MHI_PM_TIMEOUT_MS	5000
@@ -173,7 +174,17 @@ static int ath12k_mhi_op_read_reg(struct mhi_controller *mhi_cntrl,
 				  void __iomem *addr,
 				  u32 *out)
 {
-	*out = readl(addr);
+	struct ath12k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
+	u32 val;
+
+	val = readl(addr);
+	if (ab && ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+	    PCI_POSSIBLE_ERROR(val) &&
+	    (addr == mhi_cntrl->regs + MHICTRL ||
+	     addr == mhi_cntrl->regs + MHISTATUS))
+		return -ENOLINK;
+
+	*out = val;
 
 	return 0;
 }
@@ -336,6 +347,7 @@ static void ath12k_mhi_set_state_bit(struct ath12k_pci *ab_pci,
 	case ATH12K_MHI_POWER_OFF_KEEP_DEV:
 	case ATH12K_MHI_FORCE_POWER_OFF:
 		clear_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state);
+		clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
 		clear_bit(ATH12K_MHI_TRIGGER_RDDM, &ab_pci->mhi_state);
 		clear_bit(ATH12K_MHI_RDDM_DONE, &ab_pci->mhi_state);
 		break;
@@ -378,6 +390,12 @@ static int ath12k_mhi_check_state_bit(struct ath12k_pci *ab_pci,
 		break;
 	case ATH12K_MHI_POWER_OFF:
 	case ATH12K_MHI_POWER_OFF_KEEP_DEV:
+		/* Allow teardown from a suspended state too so a stale
+		 * ATH12K_MHI_SUSPEND bit cannot wedge the state machine.
+		 */
+		if (test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state))
+			return 0;
+		break;
 	case ATH12K_MHI_SUSPEND:
 		if (test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state) &&
 		    !test_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state))
@@ -455,9 +473,16 @@ static int ath12k_mhi_set_state(struct ath12k_pci *ab_pci,
 		break;
 	case ATH12K_MHI_SUSPEND:
 		ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
+		if (!ret &&
+		    READ_ONCE(ab_pci->mhi_ctrl->dev_state) != MHI_STATE_M3)
+			ret = -EIO;
 		break;
 	case ATH12K_MHI_RESUME:
 		ret = mhi_pm_resume(ab_pci->mhi_ctrl);
+		if (!ret &&
+		    READ_ONCE(ab_pci->mhi_ctrl->dev_state) != MHI_STATE_M0 &&
+		    READ_ONCE(ab_pci->mhi_ctrl->dev_state) != MHI_STATE_M2)
+			ret = -EIO;
 		break;
 	case ATH12K_MHI_TRIGGER_RDDM:
 		ret = mhi_force_rddm_mode(ab_pci->mhi_ctrl);
@@ -474,11 +499,23 @@ static int ath12k_mhi_set_state(struct ath12k_pci *ab_pci,
 
 	ath12k_mhi_set_state_bit(ab_pci, mhi_state);
 
+	if (ath12k_is_ylp_w00_peach(ab)) {
+		if (mhi_state == ATH12K_MHI_SUSPEND) {
+			ab->peach_sleep.mhi_m3 = true;
+			ab->peach_sleep.armed = true;
+		} else if (mhi_state == ATH12K_MHI_RESUME) {
+			ab->peach_sleep.mhi_m3 = false;
+		}
+	}
+
 	return 0;
 
 out:
-	ath12k_err(ab, "failed to set mhi state: %s(%d)\n",
-		   ath12k_mhi_state_to_str(mhi_state), mhi_state);
+	ath12k_err(ab,
+		   "failed to set mhi state: %s(%d) ret=%d mhi_state=0x%lx dev_state=%d pm_state=0x%x\n",
+		   ath12k_mhi_state_to_str(mhi_state), mhi_state, ret,
+		   ab_pci->mhi_state, ab_pci->mhi_ctrl->dev_state,
+		   ab_pci->mhi_ctrl->pm_state);
 	return ret;
 }
 
@@ -502,18 +539,23 @@ out:
 	return ret;
 }
 
-void ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
+int ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
 {
+	int ret;
+
 	/* During suspend we need to use mhi_power_down_keep_dev()
 	 * workaround, otherwise ath12k_core_resume() will timeout
 	 * during resume.
 	 */
 	if (is_suspend)
-		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF_KEEP_DEV);
+		ret = ath12k_mhi_set_state(ab_pci,
+					   ATH12K_MHI_POWER_OFF_KEEP_DEV);
 	else
-		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF);
+		ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF);
+	if (ret)
+		return ret;
 
-	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
+	return ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
 }
 
 static u32 ath12k_mhi_pm_cap_timeout(struct mhi_controller *mhi_ctrl)
@@ -534,7 +576,9 @@ static void ath12k_mhi_pm_restore_timeout(struct mhi_controller *mhi_ctrl,
 
 int ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
 {
+	struct ath12k_base *ab = ab_pci->ab;
 	struct mhi_controller *mhi_ctrl = ab_pci->mhi_ctrl;
+	struct ath12k_peach_sleep *pm = &ab->peach_sleep;
 	u32 saved_timeout;
 	int ret;
 
@@ -542,18 +586,58 @@ int ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
 	ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);
 	ath12k_mhi_pm_restore_timeout(mhi_ctrl, saved_timeout);
 
+	if (!ret) {
+		if (ath12k_is_ylp_w00_peach(ab)) {
+			pm->mhi_m3 = true;
+			pm->armed = true;
+		}
+		return 0;
+	}
+
+	if (ath12k_is_ylp_w00_peach(ab)) {
+		pm->mhi_m3 = false;
+		pm->armed = false;
+		pm->pdev_sleep = false;
+		pm->state = ATH12K_PEACH_SLEEP_FAULT;
+		pm->last_error = ret;
+		set_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
+		ath12k_warn(ab,
+			    "Peach MHI suspend failed: ret=%d state=0x%lx dev_state=%d pm_state=0x%x\n",
+			    ret, ab_pci->mhi_state, mhi_ctrl->dev_state,
+			    mhi_ctrl->pm_state);
+	}
+
 	return ret;
 }
 
 int ath12k_mhi_resume(struct ath12k_pci *ab_pci)
 {
+	struct ath12k_base *ab = ab_pci->ab;
 	struct mhi_controller *mhi_ctrl = ab_pci->mhi_ctrl;
+	struct ath12k_peach_sleep *pm = &ab->peach_sleep;
 	u32 saved_timeout;
 	int ret;
 
 	saved_timeout = ath12k_mhi_pm_cap_timeout(mhi_ctrl);
 	ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
 	ath12k_mhi_pm_restore_timeout(mhi_ctrl, saved_timeout);
+
+	if (!ret) {
+		if (ath12k_is_ylp_w00_peach(ab))
+			pm->mhi_m3 = false;
+		return 0;
+	}
+
+	if (ath12k_is_ylp_w00_peach(ab)) {
+		pm->mhi_m3 = false;
+		pm->state = ATH12K_PEACH_SLEEP_FAULT;
+		pm->last_error = ret;
+		set_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
+		ath12k_warn(ab,
+			    "Peach MHI resume failed: ret=%d state=0x%lx dev_state=%d pm_state=0x%x\n",
+			    ret, ab_pci->mhi_state, mhi_ctrl->dev_state,
+			    mhi_ctrl->pm_state);
+	}
 
 	return ret;
 }
@@ -562,21 +646,29 @@ void ath12k_mhi_recover(struct ath12k_pci *ab_pci)
 {
 	struct ath12k_base *ab = ab_pci->ab;
 	struct mhi_controller *mhi_ctrl = ab_pci->mhi_ctrl;
+	unsigned long old_state;
 	u32 saved_timeout;
 	bool was_init;
 
 	if (!mhi_ctrl)
 		return;
 
+	old_state = ab_pci->mhi_state;
 	saved_timeout = ath12k_mhi_pm_cap_timeout(mhi_ctrl);
+	clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
 	was_init = test_bit(ATH12K_MHI_INIT, &ab_pci->mhi_state);
 
 	ath12k_warn(ab,
-		    "Peach MHI fault recovery: state=0x%lx dev_state=%d pm_state=0x%x\n",
-		    ab_pci->mhi_state, mhi_ctrl->dev_state, mhi_ctrl->pm_state);
+		    "Peach MHI fault recovery: old_state=0x%lx state=0x%lx dev_state=%d pm_state=0x%x\n",
+		    old_state, ab_pci->mhi_state, mhi_ctrl->dev_state,
+		    mhi_ctrl->pm_state);
 
 	if (was_init) {
-		mhi_power_down(mhi_ctrl, true);
+		/* Non-graceful power down forces a bounded LD_ERR -> DISABLE
+		 * transition from M3/M3_ENTER/M3_EXIT/error without waiting for
+		 * a device reset acknowledgement, then releases MHI contexts.
+		 */
+		mhi_power_down(mhi_ctrl, false);
 		mhi_unprepare_after_power_down(mhi_ctrl);
 	}
 

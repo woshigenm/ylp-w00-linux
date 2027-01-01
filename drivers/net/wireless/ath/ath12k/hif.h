@@ -19,7 +19,7 @@ struct ath12k_hif_ops {
 	int (*start)(struct ath12k_base *ab);
 	void (*stop)(struct ath12k_base *ab);
 	int (*power_up)(struct ath12k_base *ab);
-	void (*power_down)(struct ath12k_base *ab, bool is_suspend);
+	int (*power_down)(struct ath12k_base *ab, bool is_suspend);
 	int (*suspend)(struct ath12k_base *ab);
 	int (*resume)(struct ath12k_base *ab);
 	int (*map_service_to_pipe)(struct ath12k_base *ab, u16 service_id,
@@ -161,12 +161,12 @@ static inline int ath12k_hif_power_up(struct ath12k_base *ab)
 	return ab->hif.ops->power_up(ab);
 }
 
-static inline void ath12k_hif_power_down(struct ath12k_base *ab, bool is_suspend)
+static inline int ath12k_hif_power_down(struct ath12k_base *ab, bool is_suspend)
 {
 	if (!ab->hif.ops->power_down)
-		return;
+		return 0;
 
-	ab->hif.ops->power_down(ab, is_suspend);
+	return ab->hif.ops->power_down(ab, is_suspend);
 }
 
 static inline void ath12k_hif_coredump_download(struct ath12k_base *ab)

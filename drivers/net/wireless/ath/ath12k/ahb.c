@@ -534,12 +534,12 @@ err_fw:
 	return ret;
 }
 
-static void ath12k_ahb_power_down(struct ath12k_base *ab, bool is_suspend)
+static int ath12k_ahb_power_down(struct ath12k_base *ab, bool is_suspend)
 {
 	struct ath12k_ahb *ab_ahb = ath12k_ab_to_ahb(ab);
 	unsigned long time_left;
 	u32 pasid;
-	int ret;
+	int ret = 0;
 
 	qcom_smem_state_update_bits(ab_ahb->stop_state, BIT(ab_ahb->stop_bit),
 				    BIT(ab_ahb->stop_bit));
@@ -548,7 +548,7 @@ static void ath12k_ahb_power_down(struct ath12k_base *ab, bool is_suspend)
 						ATH12K_USERPD_STOP_TIMEOUT);
 	if (!time_left) {
 		ath12k_err(ab, "UserPD stop wait timed out\n");
-		return;
+		return -ETIMEDOUT;
 	}
 
 	qcom_smem_state_update_bits(ab_ahb->stop_state, BIT(ab_ahb->stop_bit), 0);
@@ -562,6 +562,8 @@ static void ath12k_ahb_power_down(struct ath12k_base *ab, bool is_suspend)
 			ath12k_err(ab, "PAS shutdown failed for userPD%d: %d\n",
 				   ab_ahb->userpd_id, ret);
 	}
+
+	return ret;
 }
 
 static void ath12k_ahb_init_qmi_ce_config(struct ath12k_base *ab)

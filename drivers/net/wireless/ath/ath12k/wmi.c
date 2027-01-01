@@ -432,9 +432,19 @@ int ath12k_wmi_cmd_send(struct ath12k_wmi_pdev *wmi, struct sk_buff *skb,
 			u32 cmd_id)
 {
 	struct ath12k_wmi_base *wmi_ab = wmi->wmi_ab;
+	struct ath12k_base *ab = wmi_ab->ab;
 	int ret = -EOPNOTSUPP;
 
 	might_sleep();
+
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+	    (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
+	     READ_ONCE(ab->peach_sleep.state) == ATH12K_PEACH_SLEEP_FAULT)) {
+		ath12k_dbg(ab, ATH12K_DBG_WMI,
+			   "fast fail wmi command %d during Peach recovery\n",
+			   cmd_id);
+		return -ESHUTDOWN;
+	}
 
 	wait_event_timeout(wmi_ab->tx_credits_wq, ({
 		ret = ath12k_wmi_cmd_send_nowait(wmi, skb, cmd_id);
@@ -9958,6 +9968,9 @@ static int ath12k_wmi_wow_wakeup_host_parse(struct ath12k_base *ab,
 
 	switch (tag) {
 	case WMI_TAG_WOW_EVENT_INFO:
+		if (arg->info_seen || len < sizeof(*param))
+			return -EINVAL;
+		arg->info_seen = true;
 		param = ptr;
 		arg->wake_reason = le32_to_cpu(param->wake_reason);
 		ath12k_dbg(ab, ATH12K_DBG_WMI, "wow wakeup host reason %d %s\n",
@@ -9966,9 +9979,11 @@ static int ath12k_wmi_wow_wakeup_host_parse(struct ath12k_base *ab,
 
 	case WMI_TAG_ARRAY_BYTE:
 		if (arg && arg->wake_reason == WOW_REASON_PAGE_FAULT) {
+			if (len < sizeof(*pf_param))
+				return -EINVAL;
 			pf_param = ptr;
 			pf_len = le32_to_cpu(pf_param->len);
-			if (pf_len > len - sizeof(pf_len) ||
+			if (pf_len > len - sizeof(*pf_param) ||
 			    pf_len < 0) {
 				ath12k_warn(ab, "invalid wo reason page fault buffer len %d\n",
 					    pf_len);
@@ -9995,10 +10010,15 @@ static void ath12k_wmi_event_wow_wakeup_host(struct ath12k_base *ab, struct sk_b
 	struct wmi_wow_ev_arg arg = { };
 	int ret;
 
+	/* PDEV sleep uses its own completion and no WoW handshake. */
+	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+	    READ_ONCE(ab->peach_sleep.pdev_sleep))
+		return;
+
 	ret = ath12k_wmi_tlv_iter(ab, skb->data, skb->len,
 				  ath12k_wmi_wow_wakeup_host_parse,
 				  &arg);
-	if (ret) {
+	if (ret || !arg.info_seen) {
 		ath12k_warn(ab, "failed to parse wmi wow wakeup host event tlv: %d\n",
 			    ret);
 		return;

@@ -262,8 +262,10 @@ int ath12k_htc_suspend_wait(struct ath12k_htc *htc, unsigned long timeout)
 		return -ETIMEDOUT;
 	}
 
-	if (!test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags))
+	if (!test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags)) {
+		ath12k_htc_suspend_disarm(htc);
 		return -EIO;
+	}
 
 	return 0;
 }
@@ -295,6 +297,7 @@ static void ath12k_htc_suspend_complete(struct ath12k_base *ab, __le32 word)
 		return;
 	}
 
+	ab->peach_sleep.nack_meta = meta;
 	ath12k_dbg(ab, ATH12K_DBG_BOOT,
 		   "boot suspend complete %d meta=%u\n", ack, meta);
 
@@ -328,7 +331,11 @@ void ath12k_htc_rx_completion_handler(struct ath12k_base *ab,
 	}
 
 	hdr = (struct ath12k_htc_hdr *)skb->data;
-	skb_pull(skb, sizeof(*hdr));
+	if (!skb_pull(skb, sizeof(*hdr))) {
+		ath12k_warn(ab, "HTC Rx: failed to pull header (%u)\n",
+			    skb->len);
+		goto out;
+	}
 
 	eid = le32_get_bits(hdr->htc_info, HTC_HDR_ENDPOINTID);
 

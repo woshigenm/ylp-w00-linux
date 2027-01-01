@@ -1469,7 +1469,8 @@ bool ath12k_dp_rx_frags_pending(struct ath12k_base *ab)
 	spin_lock_bh(&dp->dp_lock);
 	list_for_each_entry(peer, &dp->peers, list) {
 		dp_peer = peer->dp_peer;
-		if (!dp_peer)
+		if (!peer->primary_link || !dp_peer ||
+		    !dp_peer->dp_setup_done)
 			continue;
 
 		for (i = 0; i <= IEEE80211_NUM_TIDS; i++) {
@@ -1478,7 +1479,8 @@ bool ath12k_dp_rx_frags_pending(struct ath12k_base *ab)
 				continue;
 
 			if (!skb_queue_empty(&rx_tid->rx_frags) ||
-			    rx_tid->rx_frag_bitmap || rx_tid->dst_ring_desc) {
+			    rx_tid->rx_frag_bitmap || rx_tid->dst_ring_desc ||
+			    timer_pending(&rx_tid->frag_timer)) {
 				pending = true;
 				break;
 			}

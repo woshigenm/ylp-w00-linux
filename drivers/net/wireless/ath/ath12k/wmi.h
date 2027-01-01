@@ -5893,6 +5893,7 @@ struct wmi_wow_ev_pg_fault_param {
 
 struct wmi_wow_ev_arg {
 	enum wmi_wow_wake_reason wake_reason;
+	bool info_seen;
 };
 
 #define WMI_PNO_MAX_SCHED_SCAN_PLANS      2

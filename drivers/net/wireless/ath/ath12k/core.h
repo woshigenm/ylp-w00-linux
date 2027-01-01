@@ -304,6 +304,13 @@ struct ath12k_peach_sleep {
 	u32 generation;
 	int last_error;
 
+	/* PDEV sleep transaction and fallback bookkeeping. */
+	bool armed;
+	bool pdev_sleep;
+	bool full_stop;
+	bool mhi_m3;
+	u8 nack_meta;
+
 	/* Protects the PDEV resume event handshake with WMI RX. */
 	spinlock_t lock;
 	bool resume_event_pending;

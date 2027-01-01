@@ -191,6 +191,7 @@ void ath12k_ce_per_engine_service(struct ath12k_base *ab, u16 ce_id);
 int ath12k_ce_send(struct ath12k_base *ab, struct sk_buff *skb, u8 pipe_id,
 		   u16 transfer_id);
 void ath12k_ce_rx_post_buf(struct ath12k_base *ab);
+int ath12k_ce_rx_post_buf_checked(struct ath12k_base *ab);
 int ath12k_ce_init_pipes(struct ath12k_base *ab);
 int ath12k_ce_alloc_pipes(struct ath12k_base *ab);
 void ath12k_ce_free_pipes(struct ath12k_base *ab);
