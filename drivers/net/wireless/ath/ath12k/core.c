@@ -3197,7 +3197,7 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
 	 * and cfg80211 finish unwinding, while the main workqueue stays live.
 	 */
 	ab->workqueue_aux = alloc_ordered_workqueue("ath12k_aux_wq",
-						    WQ_MEM_RECLAIM | WQ_FREEZABLE);
+						    WQ_FREEZABLE);
 	if (!ab->workqueue_aux)
 		goto err_free_wq;
 
