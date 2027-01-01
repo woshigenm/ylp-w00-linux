@@ -1536,11 +1536,18 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 		dpu_enc->cur_master->ops.disable(dpu_enc->cur_master);
 
 
-	/* after phys waits for frame-done, should be no more frames pending */
-	if (atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
-		DPU_ERROR("enc%d timeout pending\n", drm_enc->base.id);
-		timer_delete_sync(&dpu_enc->frame_done_timer);
-	}
+	/*
+	 * The frame-done IRQ can fire between kickoff (which sets the busy bit)
+	 * and dpu_encoder_start_frame_done_timer(), clearing the busy bit and
+	 * frame_done_timeout_ms before the watchdog is armed.  The watchdog then
+	 * runs with no busy bits and leaves frame_done_timeout_ms stale, which
+	 * used to produce a false "timeout pending" error here.
+	 *
+	 * Always synchronize with the watchdog instead of trusting the marker.
+	 * Real timeouts are reported by dpu_encoder_frame_done_timeout().
+	 */
+	timer_delete_sync(&dpu_enc->frame_done_timer);
+	atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
 
 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_STOP);
 
