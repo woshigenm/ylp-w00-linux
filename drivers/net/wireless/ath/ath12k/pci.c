@@ -403,7 +403,8 @@ static void ath12k_pci_ce_irqs_disable(struct ath12k_base *ab)
 {
 	int i;
 
-	clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
+	if (!test_and_clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
+		return;
 
 	for (i = 0; i < ab->hw_params->ce_count; i++) {
 		if (ath12k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
@@ -1168,19 +1169,25 @@ void ath12k_pci_ext_irq_disable(struct ath12k_base *ab)
 int ath12k_pci_hif_suspend(struct ath12k_base *ab)
 {
 	struct ath12k_pci *ar_pci = ath12k_pci_priv(ab);
+	int ret;
 
-	ath12k_mhi_suspend(ar_pci);
+	ret = ath12k_mhi_suspend(ar_pci);
+	if (ret)
+		ath12k_warn(ab, "failed to suspend MHI: %d\n", ret);
 
-	return 0;
+	return ret;
 }
 
 int ath12k_pci_hif_resume(struct ath12k_base *ab)
 {
 	struct ath12k_pci *ar_pci = ath12k_pci_priv(ab);
+	int ret;
 
-	ath12k_mhi_resume(ar_pci);
+	ret = ath12k_mhi_resume(ar_pci);
+	if (ret)
+		ath12k_warn(ab, "failed to resume MHI: %d\n", ret);
 
-	return 0;
+	return ret;
 }
 
 void ath12k_pci_stop(struct ath12k_base *ab)
@@ -1492,6 +1499,7 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 
 	ab_pci->register_window = 0;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
+	clear_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
 	ath12k_pci_sw_reset(ab_pci->ab, true);
 
 	/* Disable ASPM during firmware download due to problems switching
@@ -1539,7 +1547,10 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 
 	ath12k_pci_force_wake(ab_pci->ab);
 	ath12k_pci_msi_disable(ab_pci);
-	ath12k_mhi_stop(ab_pci, is_suspend);
+	if (test_and_clear_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags))
+		ath12k_mhi_recover(ab_pci);
+	else
+		ath12k_mhi_stop(ab_pci, is_suspend);
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 	ath12k_pci_sw_reset(ab_pci->ab, false);
 }
@@ -1836,6 +1847,14 @@ static __maybe_unused int ath12k_pci_pm_resume(struct device *dev)
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	int ret;
 
+	if (ath12k_peach_pdev_sleep_pending(ab)) {
+		ret = ath12k_peach_pdev_resume(ab);
+		if (ret)
+			ath12k_warn(ab,
+				    "failed to resume Peach pdev sleep: %d\n", ret);
+		return ret;
+	}
+
 	ret = ath12k_core_resume(ab);
 	if (ret)
 		ath12k_warn(ab, "failed to resume core: %d\n", ret);
@@ -1848,6 +1867,15 @@ static __maybe_unused int ath12k_pci_pm_suspend_late(struct device *dev)
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	int ret;
 
+	if (ath12k_peach_pdev_sleep_pending(ab)) {
+		ret = ath12k_core_peach_suspend_late(ab);
+		if (ret)
+			ath12k_warn(ab,
+				    "failed to late suspend Peach pdev sleep: %d\n",
+				    ret);
+		return ret;
+	}
+
 	ret = ath12k_core_suspend_late(ab);
 	if (ret)
 		ath12k_warn(ab, "failed to late suspend core: %d\n", ret);
@@ -1859,6 +1887,12 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
 {
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	int ret;
+
+	if (ath12k_peach_pdev_sleep_pending(ab)) {
+		ath12k_dbg(ab, ATH12K_DBG_PCI,
+			   "Peach pdev sleep: keep MHI in M3 over early resume\n");
+		return 0;
+	}
 
 	ret = ath12k_core_resume_early(ab);
 	if (ret)

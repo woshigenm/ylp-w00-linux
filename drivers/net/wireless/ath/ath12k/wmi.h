@@ -3444,6 +3444,11 @@ struct wmi_pdev_resume_cmd {
 	__le32 pdev_id;
 } __packed;
 
+struct wmi_pdev_resume_event {
+	__le32 tlv_header;
+	__le32 pdev_id;
+} __packed;
+
 struct wmi_pdev_bss_chan_info_req_cmd {
 	__le32 tlv_header;
 	/* ref wmi_bss_chan_info_req_type */

@@ -39,6 +39,7 @@ struct ath12k_base;
 #define HTC_SVC_RESP_MSG_SERVICEMETALENGTH   GENMASK(7, 0)
 
 #define HTC_MSG_MESSAGEID                        GENMASK(15, 0)
+#define HTC_MSG_METADATA                         GENMASK(23, 16)
 #define HTC_SETUP_COMPLETE_EX_MSG_SETUPFLAGS     GENMASK(31, 0)
 #define HTC_SETUP_COMPLETE_EX_MSG_MAXMSGSPERBUNDLEDRECV      GENMASK(7, 0)
 #define HTC_SETUP_COMPLETE_EX_MSG_RSVD0          GENMASK(15, 8)
@@ -297,6 +298,9 @@ struct ath12k_htc {
 	/* protects endpoints */
 	spinlock_t tx_lock;
 
+	/* Owns the outstanding HTC suspend handshake. Protected by tx_lock. */
+	bool suspend_pending;
+
 	u8 control_resp_buffer[ATH12K_HTC_MAX_CTRL_MSG_LEN];
 	int control_resp_len;
 
@@ -320,5 +324,8 @@ int ath12k_htc_send(struct ath12k_htc *htc, enum ath12k_htc_ep_id eid,
 struct sk_buff *ath12k_htc_alloc_skb(struct ath12k_base *ab, int size);
 void ath12k_htc_rx_completion_handler(struct ath12k_base *ab,
 				      struct sk_buff *skb);
+void ath12k_htc_suspend_arm(struct ath12k_htc *htc);
+void ath12k_htc_suspend_disarm(struct ath12k_htc *htc);
+int ath12k_htc_suspend_wait(struct ath12k_htc *htc, unsigned long timeout);
 
 #endif

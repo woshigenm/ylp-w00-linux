@@ -267,4 +267,5 @@ void ath12k_dp_init_rx_tid_rxq(struct ath12k_dp_rx_tid_rxq *rx_tid_rxq,
 			       struct ath12k_dp_rx_tid *rx_tid,
 			       bool active);
 void ath12k_dp_mark_tid_as_inactive(struct ath12k_dp *dp, int peer_id, u8 tid);
+bool ath12k_dp_rx_frags_pending(struct ath12k_base *ab);
 #endif /* ATH12K_DP_RX_H */

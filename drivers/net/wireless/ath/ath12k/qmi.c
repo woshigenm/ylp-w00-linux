@@ -4823,14 +4823,23 @@ static int ath12k_qmi_ops_new_server(struct qmi_handle *qmi_hdl,
 	ret = kernel_connect(qmi_hdl->sock, (struct sockaddr_unsized *)sq,
 			     sizeof(*sq), 0);
 	if (ret) {
+		spin_lock_bh(&qmi->event_lock);
+		qmi->generation++;
+		qmi->online = false;
+		spin_unlock_bh(&qmi->event_lock);
 		ath12k_warn(ab, "qmi failed to connect to remote service %d\n", ret);
 		return ret;
 	}
 
+	spin_lock_bh(&qmi->event_lock);
+	qmi->generation++;
+	qmi->online = true;
+	spin_unlock_bh(&qmi->event_lock);
+
 	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi wifi fw qmi service connected\n");
 	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_SERVER_ARRIVE, NULL);
 
-	return ret;
+	return 0;
 }
 
 static void ath12k_qmi_ops_del_server(struct qmi_handle *qmi_hdl,
@@ -4839,8 +4848,54 @@ static void ath12k_qmi_ops_del_server(struct qmi_handle *qmi_hdl,
 	struct ath12k_qmi *qmi = container_of(qmi_hdl, struct ath12k_qmi, handle);
 	struct ath12k_base *ab = qmi->ab;
 
+	spin_lock_bh(&qmi->event_lock);
+	qmi->generation++;
+	qmi->online = false;
+	spin_unlock_bh(&qmi->event_lock);
+
 	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi wifi fw del server\n");
 	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_SERVER_EXIT, NULL);
+}
+
+static bool ath12k_qmi_peach_state_locked(struct ath12k_base *ab, u32 generation)
+{
+	struct ath12k_qmi *qmi = &ab->qmi;
+
+	if (!qmi->online || !qmi->generation)
+		return false;
+	if (generation && qmi->generation != generation)
+		return false;
+
+	return test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags) &&
+	       !test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags) &&
+	       !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
+	       !test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+}
+
+bool ath12k_qmi_peach_snapshot(struct ath12k_base *ab, u32 *generation)
+{
+	struct ath12k_qmi *qmi = &ab->qmi;
+	bool current;
+
+	spin_lock_bh(&qmi->event_lock);
+	current = ath12k_qmi_peach_state_locked(ab, 0);
+	if (current)
+		*generation = qmi->generation;
+	spin_unlock_bh(&qmi->event_lock);
+
+	return current;
+}
+
+bool ath12k_qmi_peach_current(struct ath12k_base *ab, u32 generation)
+{
+	struct ath12k_qmi *qmi = &ab->qmi;
+	bool current;
+
+	spin_lock_bh(&qmi->event_lock);
+	current = ath12k_qmi_peach_state_locked(ab, generation);
+	spin_unlock_bh(&qmi->event_lock);
+
+	return current;
 }
 
 static const struct qmi_ops ath12k_qmi_ops = {
@@ -4972,6 +5027,8 @@ int ath12k_qmi_init_service(struct ath12k_base *ab)
 
 	INIT_LIST_HEAD(&ab->qmi.event_list);
 	spin_lock_init(&ab->qmi.event_lock);
+	ab->qmi.online = false;
+	ab->qmi.generation = 0;
 	INIT_WORK(&ab->qmi.event_work, ath12k_qmi_driver_event_work);
 
 	ret = qmi_add_lookup(&ab->qmi.handle, QMI_SERVICE_ID_WLFW,
@@ -4998,6 +5055,11 @@ void ath12k_qmi_deinit_service(struct ath12k_base *ab)
 {
 	if (!ab->qmi.ab)
 		return;
+
+	spin_lock_bh(&ab->qmi.event_lock);
+	ab->qmi.generation++;
+	ab->qmi.online = false;
+	spin_unlock_bh(&ab->qmi.event_lock);
 
 	qmi_handle_release(&ab->qmi.handle);
 	cancel_work_sync(&ab->qmi.event_work);

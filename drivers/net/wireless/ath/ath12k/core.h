@@ -273,6 +273,44 @@ enum ath12k_hw_group_flags {
 	ATH12K_GROUP_FLAG_UNREGISTER,
 };
 
+enum ath12k_peach_sleep_state {
+	ATH12K_PEACH_SLEEP_IDLE,
+	ATH12K_PEACH_SLEEP_ARMED,
+	ATH12K_PEACH_SLEEP_FAULT,
+};
+
+enum ath12k_peach_stage {
+	ATH12K_PEACH_STAGE_IDLE,
+	ATH12K_PEACH_STAGE_GATE,
+	ATH12K_PEACH_STAGE_WMI_SUSPEND,
+	ATH12K_PEACH_STAGE_HTC_SUSPEND,
+	ATH12K_PEACH_STAGE_IRQ_DISABLE,
+	ATH12K_PEACH_STAGE_DP_RX,
+	ATH12K_PEACH_STAGE_MHI_SUSPEND,
+	ATH12K_PEACH_STAGE_ARMED,
+	ATH12K_PEACH_STAGE_LATE,
+	ATH12K_PEACH_STAGE_RESUME_PCI,
+	ATH12K_PEACH_STAGE_RESUME_QMI,
+	ATH12K_PEACH_STAGE_RESUME_CE,
+	ATH12K_PEACH_STAGE_RESUME_MHI,
+	ATH12K_PEACH_STAGE_WMI_RESUME,
+	ATH12K_PEACH_STAGE_EXT_IRQ,
+	ATH12K_PEACH_STAGE_RECOVERY,
+};
+
+struct ath12k_peach_sleep {
+	enum ath12k_peach_sleep_state state;
+	enum ath12k_peach_stage stage;
+	u32 generation;
+	int last_error;
+
+	/* Protects the PDEV resume event handshake with WMI RX. */
+	spinlock_t lock;
+	bool resume_event_pending;
+	int resume_event_rc;
+	struct completion resume_event;
+};
+
 enum ath12k_dev_flags {
 	ATH12K_FLAG_CAC_RUNNING,
 	ATH12K_FLAG_CRASH_FLUSH,
@@ -1106,6 +1144,7 @@ struct ath12k_base {
 	u32 num_db_cap;
 
 	struct completion htc_suspend;
+	struct ath12k_peach_sleep peach_sleep;
 
 	u64 fw_soc_drop_count;
 	bool static_window_map;
@@ -1461,6 +1500,13 @@ static inline struct ath12k_base *ath12k_ag_to_ab(struct ath12k_hw_group *ag,
 {
 	return ag->ab[device_id];
 }
+
+int ath12k_core_peach_pdev_suspend(struct ath12k_base *ab);
+bool ath12k_peach_pdev_sleep_pending(struct ath12k_base *ab);
+bool ath12k_peach_pdev_sleep_armed(struct ath12k_base *ab);
+int ath12k_core_peach_suspend_late(struct ath12k_base *ab);
+int ath12k_peach_pdev_resume(struct ath12k_base *ab);
+void ath12k_peach_pdev_resume_event(struct ath12k_base *ab, int rc);
 
 static inline bool ath12k_is_11be_enabled(struct ath12k_base *ab)
 {

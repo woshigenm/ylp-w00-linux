@@ -1454,6 +1454,44 @@ static void ath12k_dp_rx_frag_timer(struct timer_list *timer)
 	spin_unlock_bh(&rx_tid->dp->dp_lock);
 }
 
+bool ath12k_dp_rx_frags_pending(struct ath12k_base *ab)
+{
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+	struct ath12k_dp_peer *dp_peer;
+	struct ath12k_dp_link_peer *peer;
+	struct ath12k_dp_rx_tid *rx_tid;
+	bool pending = false;
+	int i;
+
+	if (!dp)
+		return false;
+
+	spin_lock_bh(&dp->dp_lock);
+	list_for_each_entry(peer, &dp->peers, list) {
+		dp_peer = peer->dp_peer;
+		if (!dp_peer)
+			continue;
+
+		for (i = 0; i <= IEEE80211_NUM_TIDS; i++) {
+			rx_tid = &dp_peer->rx_tid[i];
+			if (rx_tid->dp != dp)
+				continue;
+
+			if (!skb_queue_empty(&rx_tid->rx_frags) ||
+			    rx_tid->rx_frag_bitmap || rx_tid->dst_ring_desc) {
+				pending = true;
+				break;
+			}
+		}
+		if (pending)
+			break;
+	}
+	spin_unlock_bh(&dp->dp_lock);
+
+	return pending;
+}
+EXPORT_SYMBOL(ath12k_dp_rx_frags_pending);
+
 int ath12k_dp_rx_peer_frag_setup(struct ath12k *ar, const u8 *peer_mac, int vdev_id)
 {
 	struct ath12k_base *ab = ar->ab;

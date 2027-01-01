@@ -10776,6 +10776,44 @@ static void ath12k_wmi_cumac_device_id_confirmation_event(struct ath12k_base *ab
 	}
 }
 
+static void ath12k_wmi_pdev_resume_event(struct ath12k_base *ab,
+					 struct sk_buff *skb)
+{
+	const struct wmi_pdev_resume_event *ev = (const void *)skb->data;
+	u32 pdev_id;
+	int ret = -EINVAL;
+
+	if (ab->hw_rev != ATH12K_HW_WCN7861_HW20)
+		return;
+
+	if (skb->len != sizeof(*ev)) {
+		ath12k_warn(ab, "invalid PDEV resume event length %u\n",
+			    skb->len);
+		goto out;
+	}
+
+	if (ev->tlv_header != ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_RESUME_EVENT,
+						      sizeof(*ev))) {
+		ath12k_warn(ab, "invalid PDEV resume event tlv 0x%08x\n",
+			    le32_to_cpu(ev->tlv_header));
+		goto out;
+	}
+
+	pdev_id = le32_to_cpu(ev->pdev_id);
+	if (pdev_id != WMI_PDEV_ID_SOC) {
+		ath12k_warn(ab, "invalid PDEV resume event pdev id %u\n",
+			    pdev_id);
+		goto out;
+	}
+
+	ath12k_dbg(ab, ATH12K_DBG_WMI, "WMI PDEV resume event pdev_id %u\n",
+		   pdev_id);
+	ret = 0;
+
+out:
+	ath12k_peach_pdev_resume_event(ab, ret);
+}
+
 static void ath12k_wmi_op_rx(struct ath12k_base *ab, struct sk_buff *skb)
 {
 	struct wmi_cmd_hdr *cmd_hdr;
@@ -10894,6 +10932,9 @@ static void ath12k_wmi_op_rx(struct ath12k_base *ab, struct sk_buff *skb)
 		break;
 	case WMI_DIAG_EVENTID:
 		ath12k_wmi_diag_event(ab, skb);
+		break;
+	case WMI_PDEV_RESUME_EVENTID:
+		ath12k_wmi_pdev_resume_event(ab, skb);
 		break;
 	case WMI_WOW_WAKEUP_HOST_EVENTID:
 		ath12k_wmi_event_wow_wakeup_host(ab, skb);

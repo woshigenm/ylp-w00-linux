@@ -14,6 +14,7 @@
 #include "pci.h"
 
 #define MHI_TIMEOUT_DEFAULT_MS	90000
+#define ATH12K_MHI_PM_TIMEOUT_MS	5000
 #define OTP_INVALID_BOARD_ID	0xFFFF
 #define OTP_VALID_DUALMAC_BOARD_ID_MASK		0x1000
 #define MHI_CB_INVALID	0xff
@@ -515,14 +516,76 @@ void ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
 	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
 }
 
-void ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
+static u32 ath12k_mhi_pm_cap_timeout(struct mhi_controller *mhi_ctrl)
 {
-	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);
+	u32 saved = mhi_ctrl->timeout_ms;
+
+	if (!saved || saved > ATH12K_MHI_PM_TIMEOUT_MS)
+		mhi_ctrl->timeout_ms = ATH12K_MHI_PM_TIMEOUT_MS;
+
+	return saved;
 }
 
-void ath12k_mhi_resume(struct ath12k_pci *ab_pci)
+static void ath12k_mhi_pm_restore_timeout(struct mhi_controller *mhi_ctrl,
+					  u32 saved)
 {
-	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
+	mhi_ctrl->timeout_ms = saved;
+}
+
+int ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
+{
+	struct mhi_controller *mhi_ctrl = ab_pci->mhi_ctrl;
+	u32 saved_timeout;
+	int ret;
+
+	saved_timeout = ath12k_mhi_pm_cap_timeout(mhi_ctrl);
+	ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);
+	ath12k_mhi_pm_restore_timeout(mhi_ctrl, saved_timeout);
+
+	return ret;
+}
+
+int ath12k_mhi_resume(struct ath12k_pci *ab_pci)
+{
+	struct mhi_controller *mhi_ctrl = ab_pci->mhi_ctrl;
+	u32 saved_timeout;
+	int ret;
+
+	saved_timeout = ath12k_mhi_pm_cap_timeout(mhi_ctrl);
+	ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
+	ath12k_mhi_pm_restore_timeout(mhi_ctrl, saved_timeout);
+
+	return ret;
+}
+
+void ath12k_mhi_recover(struct ath12k_pci *ab_pci)
+{
+	struct ath12k_base *ab = ab_pci->ab;
+	struct mhi_controller *mhi_ctrl = ab_pci->mhi_ctrl;
+	u32 saved_timeout;
+	bool was_init;
+
+	if (!mhi_ctrl)
+		return;
+
+	saved_timeout = ath12k_mhi_pm_cap_timeout(mhi_ctrl);
+	was_init = test_bit(ATH12K_MHI_INIT, &ab_pci->mhi_state);
+
+	ath12k_warn(ab,
+		    "Peach MHI fault recovery: state=0x%lx dev_state=%d pm_state=0x%x\n",
+		    ab_pci->mhi_state, mhi_ctrl->dev_state, mhi_ctrl->pm_state);
+
+	if (was_init) {
+		mhi_power_down(mhi_ctrl, true);
+		mhi_unprepare_after_power_down(mhi_ctrl);
+	}
+
+	ath12k_mhi_pm_restore_timeout(mhi_ctrl, saved_timeout);
+
+	/* The controller was torn down above; reset the glue state so that a
+	 * later power_down/power_up starts from a clean INIT -> POWER_ON pair.
+	 */
+	ab_pci->mhi_state = 0;
 }
 
 void ath12k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic)

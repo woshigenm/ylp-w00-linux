@@ -232,9 +232,71 @@ static int ath12k_htc_process_trailer(struct ath12k_htc *htc,
 	return status;
 }
 
-static void ath12k_htc_suspend_complete(struct ath12k_base *ab, bool ack)
+void ath12k_htc_suspend_arm(struct ath12k_htc *htc)
 {
-	ath12k_dbg(ab, ATH12K_DBG_BOOT, "boot suspend complete %d\n", ack);
+	struct ath12k_base *ab = htc->ab;
+
+	clear_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags);
+	reinit_completion(&ab->htc_suspend);
+
+	spin_lock_bh(&htc->tx_lock);
+	htc->suspend_pending = true;
+	spin_unlock_bh(&htc->tx_lock);
+}
+
+void ath12k_htc_suspend_disarm(struct ath12k_htc *htc)
+{
+	spin_lock_bh(&htc->tx_lock);
+	htc->suspend_pending = false;
+	spin_unlock_bh(&htc->tx_lock);
+}
+
+int ath12k_htc_suspend_wait(struct ath12k_htc *htc, unsigned long timeout)
+{
+	struct ath12k_base *ab = htc->ab;
+	unsigned long time_left;
+
+	time_left = wait_for_completion_timeout(&ab->htc_suspend, timeout);
+	if (!time_left) {
+		ath12k_htc_suspend_disarm(htc);
+		return -ETIMEDOUT;
+	}
+
+	if (!test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags))
+		return -EIO;
+
+	return 0;
+}
+
+static void ath12k_htc_suspend_complete(struct ath12k_base *ab, __le32 word)
+{
+	struct ath12k_htc *htc = &ab->htc;
+	u32 msg_id = le32_get_bits(word, HTC_MSG_MESSAGEID);
+	u8 meta = le32_get_bits(word, HTC_MSG_METADATA);
+	bool ack, owned;
+
+	if (msg_id != ATH12K_HTC_MSG_SEND_SUSPEND_COMPLETE &&
+	    msg_id != ATH12K_HTC_MSG_NACK_SUSPEND) {
+		ath12k_warn(ab, "invalid HTC suspend response id %u\n", msg_id);
+		return;
+	}
+	ack = msg_id == ATH12K_HTC_MSG_SEND_SUSPEND_COMPLETE;
+
+	spin_lock_bh(&htc->tx_lock);
+	owned = htc->suspend_pending;
+	if (owned)
+		htc->suspend_pending = false;
+	spin_unlock_bh(&htc->tx_lock);
+
+	if (!owned) {
+		ath12k_warn(ab,
+			    "unsolicited HTC suspend response word=%08x meta=%u\n",
+			    le32_to_cpu(word), meta);
+		return;
+	}
+
+	ath12k_dbg(ab, ATH12K_DBG_BOOT,
+		   "boot suspend complete %d meta=%u\n", ack, meta);
 
 	assign_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags, ack);
 
@@ -258,6 +320,12 @@ void ath12k_htc_rx_completion_handler(struct ath12k_base *ab,
 	size_t min_len;
 	u8 eid;
 	bool trailer_present;
+
+	if (skb->len < sizeof(*hdr)) {
+		ath12k_warn(ab, "HTC Rx: frame shorter than header (%u)\n",
+			    skb->len);
+		goto out;
+	}
 
 	hdr = (struct ath12k_htc_hdr *)skb->data;
 	skb_pull(skb, sizeof(*hdr));
@@ -321,6 +389,15 @@ void ath12k_htc_rx_completion_handler(struct ath12k_base *ab,
 
 	if (eid == ATH12K_HTC_EP_0) {
 		struct ath12k_htc_msg *msg = (struct ath12k_htc_msg *)skb->data;
+		u16 msg_len = payload_len - trailer_len;
+
+		if (skb->len < sizeof(msg->msg_svc_id) ||
+		    msg_len < sizeof(msg->msg_svc_id)) {
+			ath12k_warn(ab,
+				    "HTC Rx: short EP0 message len %u payload %u\n",
+				    skb->len, msg_len);
+			goto out;
+		}
 
 		switch (le32_get_bits(msg->msg_svc_id, HTC_MSG_MESSAGEID)) {
 		case ATH12K_HTC_MSG_READY_ID:
@@ -345,10 +422,8 @@ void ath12k_htc_rx_completion_handler(struct ath12k_base *ab,
 			complete(&htc->ctl_resp);
 			break;
 		case ATH12K_HTC_MSG_SEND_SUSPEND_COMPLETE:
-			ath12k_htc_suspend_complete(ab, true);
-			break;
 		case ATH12K_HTC_MSG_NACK_SUSPEND:
-			ath12k_htc_suspend_complete(ab, false);
+			ath12k_htc_suspend_complete(ab, msg->msg_svc_id);
 			break;
 		case ATH12K_HTC_MSG_WAKEUP_FROM_SUSPEND_ID:
 			ath12k_htc_wakeup_from_suspend(ab);
