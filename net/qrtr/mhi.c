@@ -14,7 +14,28 @@ struct qrtr_mhi_dev {
 	struct qrtr_endpoint ep;
 	struct mhi_device *mhi_dev;
 	struct device *dev;
+	spinlock_t lock;
+	bool refill_pending;
 };
+
+static void qcom_mhi_qrtr_set_refill(struct qrtr_mhi_dev *qdev, bool pending)
+{
+	spin_lock_bh(&qdev->lock);
+	qdev->refill_pending = pending;
+	spin_unlock_bh(&qdev->lock);
+}
+
+static bool qcom_mhi_qrtr_take_refill(struct qrtr_mhi_dev *qdev)
+{
+	bool pending;
+
+	spin_lock_bh(&qdev->lock);
+	pending = qdev->refill_pending;
+	qdev->refill_pending = false;
+	spin_unlock_bh(&qdev->lock);
+
+	return pending;
+}
 
 /* From MHI to QRTR */
 static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
@@ -40,8 +61,15 @@ static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
 	/* Done with the buffer, now recycle it for future use */
 	rc = mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, mhi_res->buf_addr,
 			   mhi_dev->mhi_cntrl->buffer_len, MHI_EOT);
-	if (rc)
+	if (rc) {
+		if (rc == -EHOSTDOWN) {
+			/* Controller is quiescing/M3; refill after resume. */
+			devm_kfree(&mhi_dev->dev, mhi_res->buf_addr);
+			qcom_mhi_qrtr_set_refill(qdev, true);
+			return;
+		}
 		dev_err(&mhi_dev->dev, "Failed to recycle the buffer: %d\n", rc);
+	}
 }
 
 /* From QRTR to MHI */
@@ -83,13 +111,16 @@ free_skb:
 	return rc;
 }
 
-static int qcom_mhi_qrtr_queue_dl_buffers(struct mhi_device *mhi_dev)
+static int qcom_mhi_qrtr_queue_dl_buffers(struct qrtr_mhi_dev *qdev)
 {
-	u32 free_desc;
+	struct mhi_device *mhi_dev = qdev->mhi_dev;
+	int free_desc, ret;
 	void *buf;
-	int ret;
 
 	free_desc = mhi_get_free_desc_count(mhi_dev, DMA_FROM_DEVICE);
+	if (free_desc < 0)
+		return free_desc;
+
 	while (free_desc--) {
 		buf = devm_kmalloc(&mhi_dev->dev, mhi_dev->mhi_cntrl->buffer_len, GFP_KERNEL);
 		if (!buf)
@@ -98,6 +129,11 @@ static int qcom_mhi_qrtr_queue_dl_buffers(struct mhi_device *mhi_dev)
 		ret = mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, buf, mhi_dev->mhi_cntrl->buffer_len,
 				    MHI_EOT);
 		if (ret) {
+			devm_kfree(&mhi_dev->dev, buf);
+			if (ret == -EHOSTDOWN) {
+				qcom_mhi_qrtr_set_refill(qdev, true);
+				return ret;
+			}
 			dev_err(&mhi_dev->dev, "Failed to queue buffer: %d\n", ret);
 			return ret;
 		}
@@ -116,6 +152,7 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 	if (!qdev)
 		return -ENOMEM;
 
+	spin_lock_init(&qdev->lock);
 	qdev->mhi_dev = mhi_dev;
 	qdev->dev = &mhi_dev->dev;
 	qdev->ep.xmit = qcom_mhi_qrtr_send;
@@ -131,7 +168,7 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 	if (rc)
 		goto err_unprepare;
 
-	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+	rc = qcom_mhi_qrtr_queue_dl_buffers(qdev);
 	if (rc)
 		goto err_unregister;
 
@@ -202,16 +239,44 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 		return rc;
 	}
 
-	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+	rc = qcom_mhi_qrtr_queue_dl_buffers(qdev);
+	if (rc == -EHOSTDOWN)
+		return 0;
 	if (rc)
 		return rc;
 
+	qcom_mhi_qrtr_set_refill(qdev, false);
 	qrtr_endpoint_hello(&qdev->ep);
 
 	return 0;
 }
 
+/* A failed suspend can skip resume_early; refill dropped RX buffers once
+ * the parent transport is back in mission mode.
+ */
+static void __maybe_unused qcom_mhi_qrtr_pm_complete(struct device *dev)
+{
+	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
+	enum mhi_state state;
+	int rc;
+
+	if (!qdev || !qcom_mhi_qrtr_take_refill(qdev))
+		return;
+
+	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
+	if (state != MHI_STATE_M0 && state != MHI_STATE_M2) {
+		qcom_mhi_qrtr_set_refill(qdev, true);
+		return;
+	}
+
+	rc = qcom_mhi_qrtr_queue_dl_buffers(qdev);
+	if (rc && rc != -EHOSTDOWN)
+		dev_err_ratelimited(dev, "Failed to refill receive ring: %d\n", rc);
+}
+
 static const struct dev_pm_ops qcom_mhi_qrtr_pm_ops = {
+	.complete = qcom_mhi_qrtr_pm_complete,
 	SET_LATE_SYSTEM_SLEEP_PM_OPS(qcom_mhi_qrtr_pm_suspend_late,
 				     qcom_mhi_qrtr_pm_resume_early)
 };
