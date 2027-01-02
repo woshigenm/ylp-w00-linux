@@ -1551,7 +1551,30 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 		ath12k_warn(ab,
 			    "recovering stale MHI state before power up: state=0x%lx\n",
 			    ab_pci->mhi_state);
-		ath12k_mhi_recover(ab_pci);
+		ret = ath12k_mhi_recover(ab_pci);
+		if (ret) {
+			ath12k_err(ab, "failed to recover MHI before power up: %d\n",
+				   ret);
+			set_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
+			return ret;
+		}
+	}
+
+	if (test_bit(ATH12K_PCI_MASTER_CLEARED, &ab_pci->flags)) {
+		u16 command;
+
+		pci_set_master(ab_pci->pdev);
+		ret = pci_read_config_word(ab_pci->pdev, PCI_COMMAND, &command);
+		if (ret) {
+			ret = pcibios_err_to_errno(ret);
+			goto err_master;
+		}
+		if (PCI_POSSIBLE_ERROR(command) ||
+		    !(command & PCI_COMMAND_MASTER)) {
+			ret = -EIO;
+			goto err_master;
+		}
+		clear_bit(ATH12K_PCI_MASTER_CLEARED, &ab_pci->flags);
 	}
 
 	ab_pci->register_window = 0;
@@ -1593,6 +1616,11 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 
 	return 0;
 
+err_master:
+	ath12k_err(ab, "failed to restore PCI bus master: %d\n", ret);
+	set_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
+	return ret;
+
 err_unwind:
 	ath12k_pci_msi_disable(ab_pci);
 	ath12k_pci_aspm_restore(ab_pci);
@@ -1615,7 +1643,14 @@ int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 	ath12k_pci_force_wake(ab_pci->ab);
 	ath12k_pci_msi_disable(ab_pci);
 	if (test_and_clear_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags)) {
-		ath12k_mhi_recover(ab_pci);
+		ret = ath12k_mhi_recover(ab_pci);
+		if (ret) {
+			ath12k_err(ab,
+				   "failed to recover MHI during power down: %d\n",
+				   ret);
+			set_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
+			return ret;
+		}
 		pm->state = ATH12K_PEACH_SLEEP_IDLE;
 		pm->armed = false;
 		pm->pdev_sleep = false;
@@ -1623,6 +1658,8 @@ int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 		pm->mhi_m3 = false;
 		pm->generation = 0;
 	} else {
+		int recover_ret;
+
 		ret = ath12k_mhi_stop(ab_pci, is_suspend);
 		if (ret) {
 			ath12k_err(ab,
@@ -1633,7 +1670,13 @@ int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 			/* Bounded non-graceful teardown so a subsequent
 			 * power_up/power_down cannot wedge on stale INIT/POWER_ON.
 			 */
-			ath12k_mhi_recover(ab_pci);
+			recover_ret = ath12k_mhi_recover(ab_pci);
+			if (recover_ret) {
+				set_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
+				ath12k_err(ab,
+					   "failed to recover MHI after stop failure: %d\n",
+					   recover_ret);
+			}
 			return ret;
 		}
 	}

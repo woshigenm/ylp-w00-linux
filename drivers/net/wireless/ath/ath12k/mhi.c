@@ -196,6 +196,34 @@ static void ath12k_mhi_op_write_reg(struct mhi_controller *mhi_cntrl,
 	writel(val, addr);
 }
 
+static int ath12k_mhi_quiesce_dma(struct mhi_controller *mhi_cntrl)
+{
+	struct ath12k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
+	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+	u16 command;
+	int ret;
+
+	if (!pdev)
+		return -ENODEV;
+
+	/* Reset was not confirmed. Clear bus master and wait for pending
+	 * transactions to drain before MHI mappings can be released.
+	 */
+	pci_clear_master(pdev);
+	ret = pci_read_config_word(pdev, PCI_COMMAND, &command);
+	if (ret)
+		return pcibios_err_to_errno(ret);
+	if (PCI_POSSIBLE_ERROR(command) || (command & PCI_COMMAND_MASTER))
+		return -EIO;
+	if (!pci_wait_for_pending_transaction(pdev))
+		return -ETIMEDOUT;
+
+	set_bit(ATH12K_PCI_MASTER_CLEARED, &ab_pci->flags);
+	ath12k_info(ab, "Peach MHI DMA quiesced (BME clear)\n");
+	return 0;
+}
+
 int ath12k_mhi_register(struct ath12k_pci *ab_pci)
 {
 	struct ath12k_base *ab = ab_pci->ab;
@@ -272,6 +300,8 @@ int ath12k_mhi_register(struct ath12k_pci *ab_pci)
 	mhi_ctrl->fbc_download = true;
 	mhi_ctrl->runtime_get = ath12k_mhi_op_runtime_get;
 	mhi_ctrl->runtime_put = ath12k_mhi_op_runtime_put;
+	if (ath12k_is_ylp_w00_peach(ab))
+		mhi_ctrl->quiesce_dma = ath12k_mhi_quiesce_dma;
 	mhi_ctrl->status_cb = ath12k_mhi_op_status_cb;
 	mhi_ctrl->read_reg = ath12k_mhi_op_read_reg;
 	mhi_ctrl->write_reg = ath12k_mhi_op_write_reg;
@@ -460,16 +490,13 @@ static int ath12k_mhi_set_state(struct ath12k_pci *ab_pci,
 		ret = mhi_sync_power_up(ab_pci->mhi_ctrl);
 		break;
 	case ATH12K_MHI_POWER_OFF:
-		mhi_power_down(ab_pci->mhi_ctrl, true);
-		ret = 0;
+		ret = mhi_power_down(ab_pci->mhi_ctrl, true);
 		break;
 	case ATH12K_MHI_POWER_OFF_KEEP_DEV:
-		mhi_power_down_keep_dev(ab_pci->mhi_ctrl, true);
-		ret = 0;
+		ret = mhi_power_down_keep_dev(ab_pci->mhi_ctrl, true);
 		break;
 	case ATH12K_MHI_FORCE_POWER_OFF:
-		mhi_power_down(ab_pci->mhi_ctrl, false);
-		ret = 0;
+		ret = mhi_power_down(ab_pci->mhi_ctrl, false);
 		break;
 	case ATH12K_MHI_SUSPEND:
 		ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
@@ -642,16 +669,17 @@ int ath12k_mhi_resume(struct ath12k_pci *ab_pci)
 	return ret;
 }
 
-void ath12k_mhi_recover(struct ath12k_pci *ab_pci)
+int ath12k_mhi_recover(struct ath12k_pci *ab_pci)
 {
 	struct ath12k_base *ab = ab_pci->ab;
 	struct mhi_controller *mhi_ctrl = ab_pci->mhi_ctrl;
 	unsigned long old_state;
 	u32 saved_timeout;
 	bool was_init;
+	int ret = 0;
 
 	if (!mhi_ctrl)
-		return;
+		return 0;
 
 	old_state = ab_pci->mhi_state;
 	saved_timeout = ath12k_mhi_pm_cap_timeout(mhi_ctrl);
@@ -664,11 +692,17 @@ void ath12k_mhi_recover(struct ath12k_pci *ab_pci)
 		    mhi_ctrl->pm_state);
 
 	if (was_init) {
-		/* Non-graceful power down forces a bounded LD_ERR -> DISABLE
-		 * transition from M3/M3_ENTER/M3_EXIT/error without waiting for
-		 * a device reset acknowledgement, then releases MHI contexts.
+		/* Do not release MHI contexts unless the controller confirmed
+		 * that endpoint DMA stopped (reset ack or DMA quiesce).
 		 */
-		mhi_power_down(mhi_ctrl, false);
+		ret = mhi_power_down(mhi_ctrl, false);
+		if (ret) {
+			ath12k_err(ab,
+				   "Peach MHI recovery refused: DMA stop not confirmed: %d\n",
+				   ret);
+			ath12k_mhi_pm_restore_timeout(mhi_ctrl, saved_timeout);
+			return ret;
+		}
 		mhi_unprepare_after_power_down(mhi_ctrl);
 	}
 
@@ -678,6 +712,7 @@ void ath12k_mhi_recover(struct ath12k_pci *ab_pci)
 	 * later power_down/power_up starts from a clean INIT -> POWER_ON pair.
 	 */
 	ab_pci->mhi_state = 0;
+	return 0;
 }
 
 void ath12k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic)
