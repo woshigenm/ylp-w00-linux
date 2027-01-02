@@ -1112,6 +1112,9 @@ int mhi_prepare_for_power_up(struct mhi_controller *mhi_cntrl)
 	u32 bhi_off, bhie_off;
 	int ret;
 
+	if (mhi_cntrl->quiesce_error)
+		return mhi_cntrl->quiesce_error;
+
 	mutex_lock(&mhi_cntrl->pm_mutex);
 
 	ret = mhi_init_dev_ctxt(mhi_cntrl);
@@ -1190,6 +1193,13 @@ EXPORT_SYMBOL_GPL(mhi_prepare_for_power_up);
 
 void mhi_unprepare_after_power_down(struct mhi_controller *mhi_cntrl)
 {
+	if (mhi_cntrl->quiesce_error) {
+		dev_err(&mhi_cntrl->mhi_dev->dev,
+			"Skipping MHI context release; DMA stop not confirmed: %d\n",
+			mhi_cntrl->quiesce_error);
+		return;
+	}
+
 	if (mhi_cntrl->fbc_image) {
 		mhi_free_bhie_table(mhi_cntrl, mhi_cntrl->fbc_image);
 		mhi_cntrl->fbc_image = NULL;

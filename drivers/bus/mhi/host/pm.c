@@ -137,7 +137,7 @@ enum mhi_pm_state __must_check mhi_tryset_pm_state(struct mhi_controller *mhi_cn
 	return mhi_cntrl->pm_state;
 }
 
-void mhi_set_mhi_state(struct mhi_controller *mhi_cntrl, enum mhi_state state)
+int mhi_set_mhi_state(struct mhi_controller *mhi_cntrl, enum mhi_state state)
 {
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	int ret;
@@ -153,6 +153,8 @@ void mhi_set_mhi_state(struct mhi_controller *mhi_cntrl, enum mhi_state state)
 	if (ret)
 		dev_err(dev, "Failed to set MHI state to: %s\n",
 			mhi_state_str(state));
+
+	return ret;
 }
 
 /* NOP for backward compatibility, host allowed to ring DB in M2 state */
@@ -478,7 +480,8 @@ static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 	struct mhi_cmd *mhi_cmd;
 	struct mhi_event_ctxt *er_ctxt;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
-	int ret, i;
+	bool reset_confirmed = false;
+	int ret = 0, i;
 
 	dev_dbg(dev, "Processing disable transition with PM state: %s\n",
 		to_mhi_pm_state_str(mhi_cntrl->pm_state));
@@ -492,13 +495,17 @@ static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 			goto skip_mhi_reset;
 
 		dev_dbg(dev, "Triggering MHI Reset in device\n");
-		mhi_set_mhi_state(mhi_cntrl, MHI_STATE_RESET);
-
-		/* Wait for the reset bit to be cleared by the device */
-		ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
-				 MHICTRL_RESET_MASK, 0, 25000, mhi_cntrl->timeout_ms);
-		if (ret)
-			dev_err(dev, "Device failed to clear MHI Reset\n");
+		ret = mhi_set_mhi_state(mhi_cntrl, MHI_STATE_RESET);
+		if (ret) {
+			dev_err(dev, "Failed to set MHI reset state: %d\n", ret);
+		} else {
+			/* Wait for the reset bit to be cleared by the device */
+			ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
+						 MHICTRL_RESET_MASK, 0, 25000,
+						 mhi_cntrl->timeout_ms);
+			if (ret)
+				dev_err(dev, "Device failed to clear MHI Reset\n");
+		}
 
 		/*
 		 * Device will clear BHI_INTVEC as a part of RESET processing,
@@ -506,7 +513,7 @@ static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 		 */
 		mhi_write_reg(mhi_cntrl, mhi_cntrl->bhi, BHI_INTVEC, 0);
 
-		if (!MHI_IN_PBL(mhi_get_exec_env(mhi_cntrl))) {
+		if (!ret && !MHI_IN_PBL(mhi_get_exec_env(mhi_cntrl))) {
 			/* wait for ready to be set */
 			ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs,
 						 MHISTATUS, MHISTATUS_READY_MASK,
@@ -514,6 +521,8 @@ static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 			if (ret)
 				dev_err(dev, "Device failed to enter READY state\n");
 		}
+
+		reset_confirmed = !ret;
 	}
 
 skip_mhi_reset:
@@ -526,6 +535,23 @@ skip_mhi_reset:
 		disable_irq(mhi_cntrl->irq[mhi_event->irq]);
 		tasklet_kill(&mhi_event->task);
 	}
+
+	/*
+	 * A forced or failed reset does not guarantee that the endpoint has
+	 * stopped DMA. Confirm DMA stopped before destroying clients or
+	 * releasing MHI mappings, and fail closed if it cannot be confirmed.
+	 */
+	if (!reset_confirmed && mhi_cntrl->quiesce_dma) {
+		ret = mhi_cntrl->quiesce_dma(mhi_cntrl);
+		if (ret) {
+			mhi_cntrl->quiesce_error = ret;
+			dev_err(dev, "Cannot confirm DMA stop: %d\n", ret);
+			mutex_unlock(&mhi_cntrl->pm_mutex);
+			return;
+		}
+		dev_info(dev, "MHI reset unconfirmed; DMA quiesced\n");
+	}
+	mhi_cntrl->dma_quiesced = reset_confirmed || mhi_cntrl->quiesce_dma;
 
 	/* Release lock and wait for all pending threads to complete */
 	mutex_unlock(&mhi_cntrl->pm_mutex);
@@ -1147,6 +1173,12 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
 	u32 interval_us = 25000; /* poll register field every 25 milliseconds */
 	int ret, i;
 
+	if (mhi_cntrl->quiesce_error) {
+		dev_err(dev, "DMA stop was not confirmed: %d\n",
+			mhi_cntrl->quiesce_error);
+		return mhi_cntrl->quiesce_error;
+	}
+
 	dev_info(dev, "Requested to power ON\n");
 
 	/* Supply default wake routines if not provided by controller driver */
@@ -1165,6 +1197,7 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	mhi_write_reg(mhi_cntrl, mhi_cntrl->bhi, BHI_INTVEC, 0);
 	mhi_cntrl->pm_state = MHI_PM_POR;
+	mhi_cntrl->dma_quiesced = false;
 	mhi_cntrl->ee = MHI_EE_MAX;
 	current_ee = mhi_get_exec_env(mhi_cntrl);
 	write_unlock_irq(&mhi_cntrl->pm_lock);
@@ -1228,8 +1261,8 @@ error_exit:
 }
 EXPORT_SYMBOL_GPL(mhi_async_power_up);
 
-static void __mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful,
-			     bool destroy_device)
+static int __mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful,
+			    bool destroy_device)
 {
 	enum mhi_pm_state cur_state, transition_state;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
@@ -1237,10 +1270,12 @@ static void __mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful,
 	mutex_lock(&mhi_cntrl->pm_mutex);
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	cur_state = mhi_cntrl->pm_state;
-	if (cur_state == MHI_PM_DISABLE) {
+	if (cur_state == MHI_PM_DISABLE || mhi_cntrl->quiesce_error) {
+		int ret = mhi_cntrl->quiesce_error;
+
 		write_unlock_irq(&mhi_cntrl->pm_lock);
 		mutex_unlock(&mhi_cntrl->pm_mutex);
-		return; /* Already powered down */
+		return ret;
 	}
 
 	/* If it's not a graceful shutdown, force MHI to linkdown state */
@@ -1278,18 +1313,20 @@ static void __mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful,
 	flush_work(&mhi_cntrl->st_worker);
 
 	disable_irq(mhi_cntrl->irq[0]);
+
+	return READ_ONCE(mhi_cntrl->quiesce_error);
 }
 
-void mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful)
+int mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful)
 {
-	__mhi_power_down(mhi_cntrl, graceful, true);
+	return __mhi_power_down(mhi_cntrl, graceful, true);
 }
 EXPORT_SYMBOL_GPL(mhi_power_down);
 
-void mhi_power_down_keep_dev(struct mhi_controller *mhi_cntrl,
-			       bool graceful)
+int mhi_power_down_keep_dev(struct mhi_controller *mhi_cntrl,
+			    bool graceful)
 {
-	__mhi_power_down(mhi_cntrl, graceful, false);
+	return __mhi_power_down(mhi_cntrl, graceful, false);
 }
 EXPORT_SYMBOL_GPL(mhi_power_down_keep_dev);
 

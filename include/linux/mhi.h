@@ -345,6 +345,8 @@ struct mhi_controller_config {
  * @pm_lock: Lock for protecting MHI power management state
  * @timeout_ms: Timeout in ms for state transitions
  * @ready_timeout_ms: Timeout in ms for waiting device to be ready (optional)
+ * @dma_quiesced: Controller shutdown has confirmed that device DMA stopped
+ * @quiesce_error: Controller could not confirm that DMA stopped
  * @pm_state: MHI power management state
  * @db_access: DB access states
  * @ee: MHI device execution environment
@@ -371,6 +373,7 @@ struct mhi_controller_config {
  * @unmap_single: CB function to destroy TRE buffer
  * @read_reg: Read a MHI register via the physical link (required)
  * @write_reg: Write a MHI register via the physical link (required)
+ * @quiesce_dma: Stop DMA if an MHI reset was not confirmed (optional)
  * @reset: Controller specific reset function (optional)
  * @edl_trigger: CB function to trigger EDL mode (optional)
  * @buffer_len: Bounce buffer length
@@ -426,6 +429,8 @@ struct mhi_controller {
 	rwlock_t pm_lock;
 	u32 timeout_ms;
 	u32 ready_timeout_ms;
+	bool dma_quiesced;
+	int quiesce_error;
 	u32 pm_state;
 	u32 db_access;
 	enum mhi_ee_type ee;
@@ -456,6 +461,7 @@ struct mhi_controller {
 			u32 *out);
 	void (*write_reg)(struct mhi_controller *mhi_cntrl, void __iomem *addr,
 			  u32 val);
+	int (*quiesce_dma)(struct mhi_controller *mhi_cntrl);
 	void (*reset)(struct mhi_controller *mhi_cntrl);
 	int (*edl_trigger)(struct mhi_controller *mhi_cntrl);
 
@@ -596,9 +602,11 @@ void mhi_driver_unregister(struct mhi_driver *mhi_drv);
  * mhi_set_mhi_state - Set MHI device state
  * @mhi_cntrl: MHI controller
  * @state: State to set
+ *
+ * Return: 0 on success or a negative errno on failure.
  */
-void mhi_set_mhi_state(struct mhi_controller *mhi_cntrl,
-		       enum mhi_state state);
+int mhi_set_mhi_state(struct mhi_controller *mhi_cntrl,
+		      enum mhi_state state);
 
 /**
  * mhi_notify - Notify the MHI client driver about client device status
@@ -647,8 +655,10 @@ int mhi_sync_power_up(struct mhi_controller *mhi_cntrl);
  *                  (useful during suspend/hibernation).
  * @mhi_cntrl: MHI controller
  * @graceful: Link is still accessible, so do a graceful shutdown process
+ *
+ * Return: 0 on success or a negative errno on failure.
  */
-void mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful);
+int mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful);
 
 /**
  * mhi_power_down_keep_dev - Power down the MHI device but keep the 'struct
@@ -659,8 +669,10 @@ void mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful);
  *                           needed.
  * @mhi_cntrl: MHI controller
  * @graceful: Link is still accessible, so do a graceful shutdown process
+ *
+ * Return: 0 on success or a negative errno on failure.
  */
-void mhi_power_down_keep_dev(struct mhi_controller *mhi_cntrl, bool graceful);
+int mhi_power_down_keep_dev(struct mhi_controller *mhi_cntrl, bool graceful);
 
 /**
  * mhi_unprepare_after_power_down - Free any allocated memory after power down

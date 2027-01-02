@@ -1124,19 +1124,51 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
 	struct mhi_chan *mhi_chan = (dir == DMA_TO_DEVICE) ? mhi_dev->ul_chan :
 							     mhi_dev->dl_chan;
 	struct mhi_ring *tre_ring = &mhi_chan->tre_ring;
+	bool reserve = mhi_cntrl->quiesce_dma;
 	unsigned long flags;
 	int ret;
 
-	if (unlikely(MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)))
+	/* Controllers retaining channels across system sleep must exclude
+	 * M3 entry before mapping the buffer and advancing WP. Reserve
+	 * against the final pending check in mhi_pm_suspend().
+	 */
+	if (reserve) {
+		read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
+		/* The RDDM execution environment can precede SYS_ERR. */
+		if (unlikely(mhi_cntrl->ee == MHI_EE_RDDM)) {
+			read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+			return -EIO;
+		}
+		if (unlikely(!(mhi_cntrl->pm_state & (MHI_PM_M0 | MHI_PM_M2)))) {
+			ret = mhi_cntrl->pm_state & (MHI_PM_M3_ENTER | MHI_PM_M3 |
+						    MHI_PM_M3_EXIT) ? -EHOSTDOWN : -EIO;
+			read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+			return ret;
+		}
+		atomic_inc(&mhi_cntrl->pending_pkts);
+		mhi_cntrl->runtime_get(mhi_cntrl);
+		read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+	} else if (unlikely(MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))) {
 		return -EIO;
+	}
 
 	ret = mhi_is_ring_full(mhi_cntrl, tre_ring);
-	if (unlikely(ret))
+	if (unlikely(ret)) {
+		if (reserve) {
+			atomic_dec(&mhi_cntrl->pending_pkts);
+			mhi_cntrl->runtime_put(mhi_cntrl);
+		}
 		return -EAGAIN;
+	}
 
 	ret = mhi_gen_tre(mhi_cntrl, mhi_chan, buf_info, mflags);
-	if (unlikely(ret))
+	if (unlikely(ret)) {
+		if (reserve) {
+			atomic_dec(&mhi_cntrl->pending_pkts);
+			mhi_cntrl->runtime_put(mhi_cntrl);
+		}
 		return ret;
+	}
 
 	read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
 
@@ -1144,19 +1176,23 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
 	 * for host->device buffer, balanced put is done on buffer completion
 	 * for device->host buffer, balanced put is after ringing the DB
 	 */
-	mhi_cntrl->runtime_get(mhi_cntrl);
+	if (!reserve)
+		mhi_cntrl->runtime_get(mhi_cntrl);
 
 	/* Assert dev_wake (to exit/prevent M1/M2)*/
 	mhi_cntrl->wake_toggle(mhi_cntrl);
 
-	if (mhi_chan->dir == DMA_TO_DEVICE)
+	if (!reserve && mhi_chan->dir == DMA_TO_DEVICE)
 		atomic_inc(&mhi_cntrl->pending_pkts);
 
 	if (likely(MHI_DB_ACCESS_VALID(mhi_cntrl)))
 		mhi_ring_chan_db(mhi_cntrl, mhi_chan);
 
-	if (dir == DMA_FROM_DEVICE)
+	if (dir == DMA_FROM_DEVICE) {
+		if (reserve)
+			atomic_dec(&mhi_cntrl->pending_pkts);
 		mhi_cntrl->runtime_put(mhi_cntrl);
+	}
 
 	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
 
@@ -1401,6 +1437,12 @@ static void mhi_unprepare_channel(struct mhi_controller *mhi_cntrl,
 	int ret;
 	struct device *dev = &mhi_chan->mhi_dev->dev;
 
+	if (mhi_cntrl->quiesce_error) {
+		dev_dbg(dev, "%d: keeping channel mapped; DMA stop not confirmed: %d\n",
+			mhi_chan->chan, mhi_cntrl->quiesce_error);
+		return;
+	}
+
 	mutex_lock(&mhi_chan->mutex);
 
 	if (!(BIT(mhi_cntrl->ee) & mhi_chan->ee_mask)) {
@@ -1435,6 +1477,12 @@ static int mhi_prepare_channel(struct mhi_controller *mhi_cntrl,
 {
 	int ret = 0;
 	struct device *dev = &mhi_chan->mhi_dev->dev;
+
+	if (mhi_cntrl->quiesce_error) {
+		dev_err(dev, "%d: cannot prepare channel; DMA stop not confirmed: %d\n",
+			mhi_chan->chan, mhi_cntrl->quiesce_error);
+		return mhi_cntrl->quiesce_error;
+	}
 
 	if (!(BIT(mhi_cntrl->ee) & mhi_chan->ee_mask)) {
 		dev_err(dev, "Current EE: %s Required EE Mask: 0x%x\n",
