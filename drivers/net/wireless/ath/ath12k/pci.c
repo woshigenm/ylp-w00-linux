@@ -1560,23 +1560,6 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 		}
 	}
 
-	if (test_bit(ATH12K_PCI_MASTER_CLEARED, &ab_pci->flags)) {
-		u16 command;
-
-		pci_set_master(ab_pci->pdev);
-		ret = pci_read_config_word(ab_pci->pdev, PCI_COMMAND, &command);
-		if (ret) {
-			ret = pcibios_err_to_errno(ret);
-			goto err_master;
-		}
-		if (PCI_POSSIBLE_ERROR(command) ||
-		    !(command & PCI_COMMAND_MASTER)) {
-			ret = -EIO;
-			goto err_master;
-		}
-		clear_bit(ATH12K_PCI_MASTER_CLEARED, &ab_pci->flags);
-	}
-
 	ab_pci->register_window = 0;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 	clear_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
@@ -1615,11 +1598,6 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 		ath12k_pci_select_static_window(ab_pci);
 
 	return 0;
-
-err_master:
-	ath12k_err(ab, "failed to restore PCI bus master: %d\n", ret);
-	set_bit(ATH12K_PCI_FLAG_MHI_FAULT, &ab_pci->flags);
-	return ret;
 
 err_unwind:
 	ath12k_pci_msi_disable(ab_pci);

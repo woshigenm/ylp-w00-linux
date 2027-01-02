@@ -199,29 +199,15 @@ static void ath12k_mhi_op_write_reg(struct mhi_controller *mhi_cntrl,
 static int ath12k_mhi_quiesce_dma(struct mhi_controller *mhi_cntrl)
 {
 	struct ath12k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
-	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
-	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
-	u16 command;
-	int ret;
 
-	if (!pdev)
-		return -ENODEV;
-
-	/* Reset was not confirmed. Clear bus master and wait for pending
-	 * transactions to drain before MHI mappings can be released.
+	/* Clearing PCI bus mastering was observed not to prevent the WCN7861
+	 * endpoint from issuing DMA to the MHI fbc image buffers released
+	 * during teardown, causing an SMMU translation fault. Without a
+	 * confirmed MHI reset we cannot safely release DMA mappings, so fail
+	 * closed and keep them in place.
 	 */
-	pci_clear_master(pdev);
-	ret = pci_read_config_word(pdev, PCI_COMMAND, &command);
-	if (ret)
-		return pcibios_err_to_errno(ret);
-	if (PCI_POSSIBLE_ERROR(command) || (command & PCI_COMMAND_MASTER))
-		return -EIO;
-	if (!pci_wait_for_pending_transaction(pdev))
-		return -ETIMEDOUT;
-
-	set_bit(ATH12K_PCI_MASTER_CLEARED, &ab_pci->flags);
-	ath12k_info(ab, "Peach MHI DMA quiesced (BME clear)\n");
-	return 0;
+	ath12k_err(ab, "Peach MHI reset unconfirmed; retaining DMA mappings\n");
+	return -EIO;
 }
 
 int ath12k_mhi_register(struct ath12k_pci *ab_pci)
@@ -692,10 +678,12 @@ int ath12k_mhi_recover(struct ath12k_pci *ab_pci)
 		    mhi_ctrl->pm_state);
 
 	if (was_init) {
-		/* Do not release MHI contexts unless the controller confirmed
-		 * that endpoint DMA stopped (reset ack or DMA quiesce).
+		/* Prefer a graceful shutdown: it performs a confirmed MHI
+		 * reset before teardown. If the reset cannot be confirmed the
+		 * quiesce hook refuses to release mappings and recovery fails
+		 * closed.
 		 */
-		ret = mhi_power_down(mhi_ctrl, false);
+		ret = mhi_power_down(mhi_ctrl, true);
 		if (ret) {
 			ath12k_err(ab,
 				   "Peach MHI recovery refused: DMA stop not confirmed: %d\n",

@@ -481,6 +481,7 @@ static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 	struct mhi_event_ctxt *er_ctxt;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	bool reset_confirmed = false;
+	bool dma_stopped;
 	int ret = 0, i;
 
 	dev_dbg(dev, "Processing disable transition with PM state: %s\n",
@@ -551,7 +552,8 @@ skip_mhi_reset:
 		}
 		dev_info(dev, "MHI reset unconfirmed; DMA quiesced\n");
 	}
-	mhi_cntrl->dma_quiesced = reset_confirmed || mhi_cntrl->quiesce_dma;
+	dma_stopped = reset_confirmed || mhi_cntrl->quiesce_dma;
+	mhi_cntrl->dma_quiesced = dma_stopped;
 
 	/* Release lock and wait for all pending threads to complete */
 	mutex_unlock(&mhi_cntrl->pm_mutex);
