@@ -877,6 +877,7 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 	 * no error happens thus suspend_late/resume_early get called,
 	 * because it will be reinitialized in ath12k_core_resume_early().
 	 */
+	WRITE_ONCE(ab->restart_error, 0);
 	complete(&ab->restart_completed);
 
 	return 0;
@@ -950,8 +951,10 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 	reinit_completion(&ab->restart_completed);
 	ath12k_qmi_prepare_restart(ab);
 	ret = ath12k_hif_power_up(ab);
-	if (ret)
+	if (ret) {
+		ath12k_core_restart_failed(ab, ret);
 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
+	}
 
 	return ret;
 }
@@ -972,7 +975,7 @@ int ath12k_core_resume(struct ath12k_base *ab)
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
-		return ret;
+		return READ_ONCE(ab->restart_error) ?: ret;
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
 						ATH12K_RESET_TIMEOUT_HZ);
@@ -981,7 +984,7 @@ int ath12k_core_resume(struct ath12k_base *ab)
 		return -ETIMEDOUT;
 	}
 
-	return 0;
+	return READ_ONCE(ab->restart_error);
 }
 EXPORT_SYMBOL(ath12k_core_resume);
 
@@ -2505,6 +2508,20 @@ static void ath12k_core_reset_complete(struct ath12k_base *ab)
 	ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset success\n");
 }
 
+void ath12k_core_restart_failed(struct ath12k_base *ab, int error)
+{
+	if (cmpxchg(&ab->restart_error, 0, error))
+		return;
+
+	if (xchg(&ab->is_reset, false)) {
+		atomic_inc(&ab->fail_cont_count);
+		ab->reset_fail_timeout = jiffies + ATH12K_RESET_FAIL_TIMEOUT_HZ;
+		atomic_dec_if_positive(&ab->reset_count);
+		complete(&ab->reset_complete);
+	}
+	complete(&ab->restart_completed);
+}
+
 static void ath12k_core_restart(struct work_struct *work)
 {
 	struct ath12k_base *ab = container_of(work, struct ath12k_base, restart_work);
@@ -2515,14 +2532,8 @@ static void ath12k_core_restart(struct work_struct *work)
 	ret = ath12k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath12k_err(ab, "failed to reconfigure driver on crash recovery\n");
-		if (ath12k_is_peach_hw(ab)) {
-			if (xchg(&ab->is_reset, false)) {
-				atomic_dec_if_positive(&ab->reset_count);
-				complete(&ab->reset_complete);
-			}
-			atomic_inc(&ab->fail_cont_count);
-			complete(&ab->restart_completed);
-		}
+		if (ath12k_is_peach_hw(ab))
+			ath12k_core_restart_failed(ab, ret);
 		return;
 	}
 
@@ -2636,8 +2647,7 @@ static void ath12k_core_reset(struct work_struct *work)
 	if (ret) {
 		ath12k_err(ab, "failed to power down hif during reset: %d\n",
 			   ret);
-		ath12k_core_reset_complete(ab);
-		atomic_inc(&ab->fail_cont_count);
+		ath12k_core_restart_failed(ab, ret);
 		mutex_lock(&ag->mutex);
 		ath12k_core_to_group_ref_put(ab);
 		mutex_unlock(&ag->mutex);
@@ -2666,7 +2676,13 @@ static void ath12k_core_reset(struct work_struct *work)
 		if (!ab)
 			continue;
 
-		ath12k_hif_power_up(ab);
+		ret = ath12k_hif_power_up(ab);
+		if (ret) {
+			ath12k_err(ab, "failed to power up for recovery: %d\n",
+				   ret);
+			ath12k_core_restart_failed(ab, ret);
+			break;
+		}
 		ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset started\n");
 	}
 
